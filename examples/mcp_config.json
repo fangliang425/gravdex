@@ -1,9 +1,9 @@
 {
   "mcpServers": {
     "codex": {
-      "command": "python",
+      "command": "python3",
       "args": [
-        "C:/path/to/antigravity-codex-mcp/run_server.py"
+        "/path/to/antigravity-codex-mcp/run_server.py"
       ],
       "enabled": true,
       "tools": {
@@ -22,10 +22,19 @@
         "codex_task_status": {
           "approval_mode": "approve"
         },
+        "codex_wait_task": {
+          "approval_mode": "approve"
+        },
+        "codex_list_jobs": {
+          "approval_mode": "approve"
+        },
         "codex_cancel_task": {
           "approval_mode": "approve"
         },
         "codex_manage_threads": {
+          "approval_mode": "approve"
+        },
+        "codex_open_live_app": {
           "approval_mode": "approve"
         },
         "codex_open_monitor": {
