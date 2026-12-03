@@ -2,6 +2,18 @@
 
 All notable changes to `antigravity-codex-mcp` will be documented in this file.
 
+## [3.0.0] - 2026-12-03
+
+### Added
+- **Atomic Disk-Backed Job Store & Zero-Polling Waiter (`codex_mcp/job_store.py`, `run_server.py --wait <job_id>`, `codex_wait_task`)**: Every async task persists atomic JSON state plus a fine-grained `.events.jsonl` stream under `~/.gemini/config/codex-jobs/`, with automatic PID orphan detection and server-shutdown interruption handling. Agents can now block via a single zero-token background `--wait` process and wake within ~0.3s of completion—eliminating chat spam, polling timers, and MCP 3-minute call timeouts.
+- **Standalone Real-Time Web Console (`codex_mcp/live_server.py`, `ui/src/live.ts`, `codex_open_live_app`, `Codex Live.command`)**: Zero-dependency localhost-only (`127.0.0.1:18923`) HTTP + Server-Sent Events (SSE) **Codex Live Command Center** featuring the 7-state particle orb, millisecond-streamed command/file step log, 5h/weekly quota bars, searchable job rail, inline cancel/reset controls, and Dark/Light themes.
+- **Workspace Hard Policy Engine (`codex_mcp/policy.py`, `.codex-mcp-policy.json`)**: Supports pinning a workspace `thread_id` (hard-rejecting attempts to open/switch threads), enforcing default model/reasoning effort, restricting sandbox modes, and preventing concurrent `workspace-write` writers on the same repository.
+- **Self-Updating Live Inline Task Card (`ui/src/card.ts`, `ui://codex/card.html`)**: Bound directly to `codex_start_task` / `codex_run_task` / `codex_ask` / `codex_task_status` / `codex_wait_task`; running cards auto-refresh in place every 1.5s with live steps, particle orb, elapsed timer, and cancel button before transitioning smoothly to final diff/summary.
+- **Fine-Grained Event Extraction & Secret Redaction (`codex_mcp/client.py`)**: Surfaces actual commands, exit codes, edited filenames, search queries, and `service_tier` (`priority` / `ultrafast`) while redacting sensitive tokens/keys/passwords.
+
+### Fixed
+- **macOS Python 3.14 Discovery Compatibility**: Fixed `shutil.which` and `Path.is_file` cross-platform mocking edge cases on Python 3.14.
+
 ## [2.2.0] - 2026-12-02
 
 ### Added

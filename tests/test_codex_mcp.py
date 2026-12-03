@@ -47,7 +47,7 @@ class TestCodexDiscoveryAndConfig(unittest.TestCase):
     def test_find_codex_exe_prefers_config_windowsapps_over_glob(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fake_root = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1120.6357.0_x64__abc"
-            expected_exe = os.path.normpath(fake_root + r"\app\resources\codex.exe")
+            expected_exe = os.path.normpath(str(Path(fake_root) / "app" / "resources" / "codex.exe"))
 
             cfg_file = Path(tmp) / "config.toml"
             cfg_file.write_text(
@@ -58,7 +58,11 @@ class TestCodexDiscoveryAndConfig(unittest.TestCase):
             with (
                 mock.patch.dict(os.environ, {"CODEX_BIN": ""}),
                 mock.patch("codex_mcp.discovery.sys.platform", "win32"),
-                mock.patch("codex_mcp.discovery.os.path.isfile", side_effect=lambda p: os.path.normpath(p) == expected_exe),
+                mock.patch("codex_mcp.discovery.shutil.which", return_value=None),
+                mock.patch(
+                    "codex_mcp.discovery.os.path.isfile",
+                    side_effect=lambda p: os.path.normpath(str(p)) in {expected_exe, os.path.normpath(str(cfg_file))},
+                ),
             ):
                 resolved = codex_client.find_codex_exe(
                     None,
@@ -364,7 +368,9 @@ class TestAppServerClient(unittest.TestCase):
     def test_doctor_reports_bundle_health_and_model_metadata(self) -> None:
         dist = Path(self.tmp) / "ui" / "dist"
         dist.mkdir(parents=True)
+        (dist / "card.html").write_bytes(b"card")
         (dist / "sidebar.html").write_bytes(b"side")
+        (dist / "live.html").write_bytes(b"live")
         models = {
             "user_agent": "codex/test", "account": {"type": "chatgpt"},
             "configured_default_model": "test-model", "configured_default_reasoning_effort": "high",
@@ -516,8 +522,11 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 "codex_run_task",
                 "codex_start_task",
                 "codex_task_status",
+                "codex_wait_task",
+                "codex_list_jobs",
                 "codex_cancel_task",
                 "codex_manage_threads",
+                "codex_open_live_app",
                 "codex_open_monitor",
                 "codex_open_status",
                 "codex_get_telemetry",
@@ -528,10 +537,8 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 "codex_app_threads",
             ],
         )
-        self.assertNotIn("_meta", by_name["codex_ask"])
-        self.assertNotIn("_meta", by_name["codex_run_task"])
-        self.assertNotIn("_meta", by_name["codex_start_task"])
-        self.assertNotIn("_meta", by_name["codex_task_status"])
+        for card_tool in ("codex_ask", "codex_run_task", "codex_start_task", "codex_task_status", "codex_wait_task"):
+            self.assertEqual(by_name[card_tool]["_meta"]["ui"]["resourceUri"], run_server.CARD_URI)
         self.assertEqual(by_name["codex_open_monitor"]["_meta"]["ui"]["resourceUri"], run_server.DASHBOARD_URI)
         self.assertEqual(
             [ep["type"] for ep in by_name["codex_open_monitor"]["_meta"]["com.google.antigravity/ui"]["entrypoints"]],
@@ -554,7 +561,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
             {"jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {}},
         )
         uris = [r["uri"] for r in res_list["resources"]]
-        self.assertEqual(uris, [run_server.SIDEBAR_URI, run_server.DASHBOARD_URI])
+        self.assertEqual(uris, [run_server.CARD_URI, run_server.SIDEBAR_URI, run_server.DASHBOARD_URI])
 
     def test_app_tools_dispatch_and_format_output(self) -> None:
         client = mock.Mock()

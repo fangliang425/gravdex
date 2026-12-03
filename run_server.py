@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import sys
 import threading
+import time
 from typing import Any
 
-from codex_mcp import CodexAppServerClient, __version__
+from codex_mcp import CodexAppServerClient, LiveCommandServer, __version__
+from codex_mcp.job_store import run_wait_cli
+from codex_mcp.live_server import live_disabled, open_in_browser, resolve_live_port
 
 
 SERVER_INFO = {"name": "codex-mcp", "version": __version__}
@@ -23,9 +27,16 @@ MAX_STRUCTURED_BYTES = 512 * 1024
 
 RESOURCES: list[dict[str, Any]] = [
     {
+        "uri": CARD_URI,
+        "name": "Codex Live Task Card",
+        "description": "Self-updating inline task card with live progress, step stream, cancel button, and final diff/summary.",
+        "mimeType": MIME_MCP_APP,
+        "_meta": {"ui": {"prefersBorder": False}},
+    },
+    {
         "uri": SIDEBAR_URI,
         "name": "Codex Execution Status",
-        "description": "Minimalist right-pane execution monitor showing live 4-state morphing particle orb, progress, and step checklist.",
+        "description": "Minimalist right-pane execution monitor showing live 7-state morphing particle orb, progress, and step checklist.",
         "mimeType": MIME_MCP_APP,
         "_meta": {"ui": {"prefersBorder": False}},
     },
@@ -38,12 +49,14 @@ RESOURCES: list[dict[str, Any]] = [
     },
 ]
 
+_CARD_META = {"ui": {"resourceUri": CARD_URI}}
+
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "codex_list_models",
         "description": (
             "List locally available OpenAI Codex models, supported reasoning efforts, "
-            "configured default model/effort, and detected codex.exe path."
+            "configured default model/effort, and detected codex binary path."
         ),
         "inputSchema": {
             "type": "object",
@@ -85,6 +98,7 @@ TOOLS: list[dict[str, Any]] = [
             "destructiveHint": False,
             "openWorldHint": True,
         },
+        "_meta": _CARD_META,
     },
     {
         "name": "codex_run_task",
@@ -120,12 +134,14 @@ TOOLS: list[dict[str, Any]] = [
             "destructiveHint": False,
             "openWorldHint": True,
         },
+        "_meta": _CARD_META,
     },
     {
         "name": "codex_start_task",
         "description": (
             "Start a long-running local Codex coding task asynchronously in the background. "
-            "Returns job_id immediately so progress can be polled via codex_task_status."
+            "Returns job_id, a zero-polling wait_command (`run_server.py --wait <job_id>`), "
+            "and a self-updating live inline card."
         ),
         "inputSchema": {
             "type": "object",
@@ -153,16 +169,56 @@ TOOLS: list[dict[str, Any]] = [
             "destructiveHint": False,
             "openWorldHint": True,
         },
+        "_meta": _CARD_META,
     },
     {
         "name": "codex_task_status",
-        "description": "Check the status, active Codex model/effort, progress, or final result of an async job.",
+        "description": "Check the status, active Codex model/effort, fine-grained progress steps, or final result of an async job.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "job_id": {"type": "string", "minLength": 1},
             },
             "required": ["job_id"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "openWorldHint": False,
+        },
+        "_meta": _CARD_META,
+    },
+    {
+        "name": "codex_wait_task",
+        "description": (
+            "Zero-polling event wait for an async Codex job (up to max_wait_sec, default 120s). "
+            "Wakes immediately when the job finishes; for longer jobs run wait_command in background shell."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "minLength": 1},
+                "max_wait_sec": {"type": "number", "minimum": 1, "maximum": 300, "default": 120},
+            },
+            "required": ["job_id"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "openWorldHint": False,
+        },
+        "_meta": _CARD_META,
+    },
+    {
+        "name": "codex_list_jobs",
+        "description": "List running and recent persisted async Codex jobs with model, phase, elapsed time, and summary.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+            },
             "additionalProperties": False,
         },
         "annotations": {
@@ -202,6 +258,25 @@ TOOLS: list[dict[str, Any]] = [
         },
         "annotations": {
             "readOnlyHint": False,
+            "destructiveHint": False,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "codex_open_live_app",
+        "description": (
+            "Ensure the standalone localhost Codex Live Command Center (HTTP + SSE real-time console) is running "
+            "and return its URL (optionally opening it in the default browser)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "open_browser": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": True,
             "destructiveHint": False,
             "openWorldHint": False,
         },
@@ -318,7 +393,10 @@ TOOLS: list[dict[str, Any]] = [
     },
 ]
 
-for public_name, app_name in (("codex_list_models", "codex_app_models"), ("codex_manage_threads", "codex_app_threads")):
+for public_name, app_name in (
+    ("codex_list_models", "codex_app_models"),
+    ("codex_manage_threads", "codex_app_threads"),
+):
     public_tool = next(tool for tool in TOOLS if tool["name"] == public_name)
     TOOLS.append({**public_tool, "name": app_name, "_meta": {"ui": {"visibility": ["app"]}}})
 
@@ -354,6 +432,10 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
         )
     elif tool_name in {"codex_manage_threads", "codex_app_threads"}:
         header = f"[Codex Threads Action: {data.get('action')}]"
+    elif tool_name == "codex_list_jobs":
+        header = f"[Codex Jobs | Total: {data.get('count', 0)} | Running: {data.get('running_count', 0)}]"
+    elif tool_name == "codex_open_live_app":
+        header = f"[Codex Live Command Center | URL: {data.get('live_url')}]"
     elif tool_name in {"codex_open_monitor", "codex_open_status", "codex_get_telemetry"}:
         stats = data.get("stats") or {}
         active = data.get("active_calls") or []
@@ -374,9 +456,11 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
     else:
         model = data.get("model") or "unknown"
         effort = data.get("reasoning_effort") or "unknown"
+        tier = data.get("service_tier")
         sandbox = data.get("sandbox") or "unknown"
         thread_id = data.get("thread_id") or "pending"
-        header = f"[Codex Model: {model} | Reasoning: {effort} | Sandbox: {sandbox} | Thread: {thread_id}]"
+        tier_part = f" | Tier: {tier}" if tier else ""
+        header = f"[Codex Model: {model} | Reasoning: {effort}{tier_part} | Sandbox: {sandbox} | Thread: {thread_id}]"
 
     compact = {k: v for k, v in data.items() if k != "steps"}
     return f"{header}\n{json.dumps(compact, ensure_ascii=False, separators=(',', ':'))}"
@@ -416,6 +500,22 @@ def _optional_timeout(args: dict[str, Any], maximum: float) -> float | None:
     return float(raw)
 
 
+def _ensure_live_server(client: CodexAppServerClient) -> str | None:
+    if live_disabled():
+        return None
+    if client._live_server is not None and client._live_server.is_running():
+        client.live_url = client._live_server.url
+        return client.live_url
+    try:
+        live = LiveCommandServer(client, port=resolve_live_port())
+        url = live.start(allow_fallback_port=True)
+        client._live_server = live
+        client.live_url = url
+        return url
+    except OSError:
+        return None
+
+
 def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name in {"codex_list_models", "codex_app_models"}:
         return client.list_models()
@@ -450,6 +550,23 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
         )
     if name == "codex_task_status":
         return client.task_status(job_id=_require_str(args, "job_id"))
+    if name == "codex_wait_task":
+        raw_wait = args.get("max_wait_sec", 120)
+        if isinstance(raw_wait, bool) or not isinstance(raw_wait, (int, float)) or raw_wait < 1 or raw_wait > 300:
+            raise ValueError("Parameter 'max_wait_sec' must be a number between 1 and 300.")
+        return client.wait_task(job_id=_require_str(args, "job_id"), max_wait_sec=float(raw_wait))
+    if name == "codex_list_jobs":
+        raw_limit = args.get("limit", 20)
+        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1 or raw_limit > 100:
+            raise ValueError("Parameter 'limit' must be an integer between 1 and 100.")
+        jobs = client.list_jobs(limit=raw_limit)
+        running = sum(1 for j in jobs if j.get("status") == "running")
+        return {
+            "count": len(jobs),
+            "running_count": running,
+            "live_url": client.live_url,
+            "jobs": jobs,
+        }
     if name == "codex_cancel_task":
         return client.cancel_task(job_id=_require_str(args, "job_id"))
     if name in {"codex_manage_threads", "codex_app_threads"}:
@@ -457,6 +574,16 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
             action=_require_str(args, "action"),
             thread_id=args.get("thread_id"),
         )
+    if name == "codex_open_live_app":
+        url = _ensure_live_server(client)
+        opened = bool(url and args.get("open_browser") and open_in_browser(url))
+        jobs = client.list_jobs(limit=20)
+        return {
+            "live_url": url,
+            "opened_browser": opened,
+            "running_count": sum(1 for j in jobs if j.get("status") == "running"),
+            "total_jobs": len(jobs),
+        }
     if name in {"codex_open_monitor", "codex_open_status", "codex_get_telemetry"}:
         raw_limit = args.get("limit")
         if raw_limit is None:
@@ -537,13 +664,46 @@ def _dispatch_request(client: CodexAppServerClient, message: dict[str, Any]) -> 
 
 
 def main(argv: list[str] | None = None) -> int:
+    args_list = sys.argv[1:] if argv is None else argv
+
+    if "--wait" in args_list:
+        parser = argparse.ArgumentParser(prog="run_server.py")
+        parser.add_argument("--wait", required=True, metavar="JOB_ID")
+        parser.add_argument("--timeout", type=float, default=3600.0)
+        parser.add_argument("--interval", type=float, default=0.3)
+        parsed = parser.parse_args(args_list)
+        return run_wait_cli(parsed.wait, timeout_sec=parsed.timeout, poll_interval_sec=parsed.interval)
+
     client = CodexAppServerClient()
-    if "--doctor" in (sys.argv[1:] if argv is None else argv):
+
+    if "--doctor" in args_list:
         report = client.run_doctor()
-        print(json.dumps(report, indent=2))
+        print(json.dumps(report, indent=2, ensure_ascii=False))
         return 0 if report["ok"] else 1
 
-    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-worker") as pool:
+    if "--live" in args_list:
+        parser = argparse.ArgumentParser(prog="run_server.py")
+        parser.add_argument("--live", action="store_true")
+        parser.add_argument("--port", type=int, default=resolve_live_port())
+        parser.add_argument("--open", action="store_true", dest="open_browser")
+        parsed = parser.parse_args(args_list)
+        live = LiveCommandServer(client, port=parsed.port)
+        url = live.start(allow_fallback_port=True)
+        client._live_server = live
+        client.live_url = url
+        print(f"Codex Live Command Center running at {url}", flush=True)
+        if parsed.open_browser:
+            open_in_browser(url)
+        try:
+            while True:
+                time.sleep(1.0)
+        except KeyboardInterrupt:
+            live.stop()
+            return 0
+
+    _ensure_live_server(client)
+
+    with ThreadPoolExecutor(max_workers=6, thread_name_prefix="mcp-worker") as pool:
         for raw_line in sys.stdin.buffer:
             line = raw_line.strip()
             if not line:

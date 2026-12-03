@@ -16,6 +16,15 @@
 
 ---
 
+## v3.0 架构跃迁 · 零轮询阻塞引擎 + 独立实时控制台 + 硬策略护栏
+
+- **零轮询文件阻塞等待（`run_server.py --wait <job_id>` / `codex_wait_task`）**：每个异步任务实时原子落盘至 `~/.gemini/config/codex-jobs/<job_id>.json` 与 `.events.jsonl`，自动检测僵尸进程并自愈；通过一条后台 `--wait` 进程在 0.3 秒内单次精准唤醒，彻底告别聊天刷屏、定时轮询与 3 分钟 MCP 超时。
+- **独立实时 Web 控制台（`Codex Live Command Center`，`http://127.0.0.1:18923`）**：零依赖纯标准库 HTTP + SSE 毫秒级推送驾驶舱（支持 `codex_open_live_app`、`run_server.py --live` 或双击 `Codex Live.command`），提供 7 态粒子球、真实命令与文件修改实时终端流、5h/周配额条、全量历史任务检索与一键中断/重载。
+- **单卡原地自刷新（`ui://codex/card.html`）**：聊天内联任务卡在运行中每 1.5s 原地静默刷新粒子球、实时步骤与取消按钮，完成后原地平滑切换为变更文件、彩色 Diff 与交付摘要。
+- **项目级物理硬策略（`.codex-mcp-policy.json`）**：支持强绑定固定 `thread_id`（拒绝另开或切换他会话）、兜底默认 `model`/`reasoning_effort`、自动透传 `service_tier`（如 `priority` 快速模式）并物理阻止同 `cwd` 并发双写。
+
+---
+
 ## 官方协议直连 · 无风控与封号风险说明
 
 > [!IMPORTANT]

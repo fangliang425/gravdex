@@ -11,6 +11,8 @@ import json
 import os
 from pathlib import Path
 from queue import Empty, Queue
+import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -24,6 +26,8 @@ import uuid
 from codex_mcp.__version__ import __version__
 from codex_mcp.discovery import find_codex_exe, read_codex_defaults
 from codex_mcp.git_audit import compute_git_delta, get_git_status_map
+from codex_mcp.job_store import JobStore, MAX_STEP_HISTORY, TERMINAL_STATUSES
+from codex_mcp.policy import apply_policy
 from codex_mcp.telemetry import TelemetryStore, _normalize_token_usage
 
 
@@ -36,9 +40,120 @@ _ITEM_LABELS = {
     "dynamicToolCall": "dynamic tool call",
     "webSearch": "web search",
     "plan": "plan",
+    "contextCompaction": "context compaction",
 }
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+_SECRET_RE = re.compile(
+    r"(?i)("
+    r"(?:bearer|token|api[_-]?key|secret|password|passwd|authorization|signature)\s*[:=]\s*[^\s\"'&;,]+"
+    r"|sk-[a-z0-9_-]{12,}"
+    r"|gh[pousr]_[a-z0-9_]{16,}"
+    r")"
+)
+
+
+def _redact_sensitive(text: str) -> str:
+    if not text:
+        return ""
+    return _SECRET_RE.sub(lambda m: m.group(0).split("=")[0].split(":")[0] + "=***" if ("=" in m.group(0) or ":" in m.group(0)) else "***", text)
+
+
+def _compact_cmd(raw_cmd: Any) -> str:
+    if isinstance(raw_cmd, list):
+        cmd_str = " ".join(str(x) for x in raw_cmd if x is not None)
+    elif isinstance(raw_cmd, str):
+        cmd_str = raw_cmd
+    else:
+        return ""
+    cmd_str = " ".join(cmd_str.strip().split())
+    # Unwrap common `zsh -lc "..."` / `bash -lc "..."` wrappers so the actual command shines.
+    for prefix in ("/bin/zsh -lc ", "zsh -lc ", "/bin/bash -lc ", "bash -lc ", "sh -c "):
+        if cmd_str.startswith(prefix):
+            inner = cmd_str[len(prefix) :].strip()
+            if len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in {"'", '"'}:
+                inner = inner[1:-1]
+            cmd_str = inner.strip()
+            break
+    cmd_str = _redact_sensitive(cmd_str)
+    return cmd_str[:110] + ("…" if len(cmd_str) > 110 else "")
+
+
+def _extract_file_paths(item: dict[str, Any]) -> list[str]:
+    paths: list[str] = []
+    for key in ("changes", "files", "edits"):
+        val = item.get(key)
+        if isinstance(val, list):
+            for entry in val:
+                if isinstance(entry, str) and entry:
+                    paths.append(entry)
+                elif isinstance(entry, dict):
+                    p = entry.get("path") or entry.get("file") or entry.get("filename")
+                    if isinstance(p, str) and p:
+                        paths.append(p)
+        elif isinstance(val, dict):
+            paths.extend(str(k) for k in val.keys() if k)
+    single = item.get("path") or item.get("file")
+    if isinstance(single, str) and single:
+        paths.append(single)
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for p in paths:
+        name = Path(p).name or p
+        if name not in seen:
+            seen.add(name)
+            deduped.append(name)
+    return deduped
+
+
+def _describe_item(kind: str, item: dict[str, Any], completed: bool) -> str:
+    base = f"{'Completed' if completed else 'Started'} {_ITEM_LABELS.get(kind, kind)}"
+    if kind == "commandExecution":
+        cmd = _compact_cmd(item.get("command") or item.get("cmd") or item.get("parsedCmd"))
+        if cmd:
+            exit_code = item.get("exitCode")
+            if completed and exit_code is not None:
+                return f"Done ({exit_code}): {cmd}"
+            return f"{'Done' if completed else 'Run'}: {cmd}"
+        return base
+    if kind == "fileChange":
+        names = _extract_file_paths(item)
+        if names:
+            shown = ", ".join(names[:2])
+            more = f" (+{len(names) - 2})" if len(names) > 2 else ""
+            return f"{'Edited' if completed else 'Editing'}: {shown}{more}"
+        return base
+    if kind == "webSearch":
+        q = _redact_sensitive(str(item.get("query") or "")).strip()
+        if q:
+            return f"{'Searched' if completed else 'Searching'}: {q[:80]}"
+        return base
+    if kind == "mcpToolCall":
+        tool = item.get("tool") or item.get("name")
+        if isinstance(tool, str) and tool:
+            return f"{'Done MCP' if completed else 'MCP'}: {tool}"
+        return base
+    return base
+
+
+def _resolve_phase(status: str, steps: list[dict[str, Any]]) -> str:
+    if status in {"completed", "failed", "cancelled", "interrupted", "orphaned"}:
+        return "completed" if status == "completed" else "failed"
+    if not steps:
+        return "connecting"
+    kind = str(steps[-1].get("kind") or "")
+    if kind == "fileChange":
+        return "coding"
+    if kind in {"commandExecution", "mcpToolCall", "dynamicToolCall", "webSearch"}:
+        return "executing"
+    return "thinking"
+
+
+def _build_wait_command(job_id: str) -> str:
+    server_py = str(_PROJECT_ROOT / "run_server.py")
+    py_exe = sys.executable or "python3"
+    return f"{shlex.quote(py_exe)} {shlex.quote(server_py)} --wait {shlex.quote(job_id)}"
 
 
 def _resolve_timeout(explicit: float | None, fallback: float) -> float:
@@ -64,7 +179,7 @@ class _PendingRequest:
 class CodexAppServerClient:
     """Thread-safe persistent wrapper around official `codex app-server --stdio`."""
 
-    def __init__(self, codex_exe: str | None = None) -> None:
+    def __init__(self, codex_exe: str | None = None, *, jobs_dir: Path | None = None) -> None:
         self._explicit_exe = codex_exe
         self._resolved_exe: str | None = None
         self._proc: subprocess.Popen[str] | None = None
@@ -77,15 +192,20 @@ class CodexAppServerClient:
         self._threads: dict[str, dict[str, Any]] = {}
         self._thread_locks: dict[str, threading.Lock] = {}
         self._thread_lock_users: dict[str, int] = {}
+        self._active_writers: dict[str, dict[str, Any]] = {}
         self._stderr_tail: deque[str] = deque(maxlen=60)
         self._stderr_thread: threading.Thread | None = None
         self._jobs: dict[str, dict[str, Any]] = {}
+        self._job_events: dict[str, threading.Event] = {}
         self._user_agent: str | None = None
         self._account: dict[str, Any] = {}
         self._ask_cwd: str | None = None
         self._quota_cache: tuple[float, dict[str, Any]] | None = None
         self._quota_refreshing = False
         self.telemetry = TelemetryStore()
+        self.job_store = JobStore(jobs_dir)
+        self.live_url: str | None = None
+        self._live_server: Any = None
         self._quota_cache_path = self.telemetry.path.parent / "codex-mcp-quota-cache.json"
         self._load_quota_disk_cache()
         atexit.register(self.shutdown)
@@ -306,6 +426,24 @@ class CodexAppServerClient:
                         pass
 
     def shutdown(self) -> None:
+        interrupted: list[dict[str, Any]] = []
+        with self._state_lock:
+            for job in self._jobs.values():
+                if job.get("status") == "running":
+                    job["status"] = "interrupted"
+                    job["error"] = "MCP server shut down while job was running."
+                    job["progress_note"] = "Server shut down"
+                    interrupted.append(self._serialize_job_locked(job))
+            for ev in self._job_events.values():
+                ev.set()
+        for snap in interrupted:
+            self.job_store.write_job(snap)
+        if self._live_server is not None:
+            try:
+                self._live_server.stop()
+            except Exception:
+                pass
+            self._live_server = None
         with self._lifecycle_lock:
             self._terminate_proc_locked()
             with self._state_lock:
@@ -375,6 +513,8 @@ class CodexAppServerClient:
             "account": {},
             "configured_default_model": defaults.get("default_model"),
             "configured_default_reasoning_effort": defaults.get("default_reasoning_effort"),
+            "configured_service_tier": defaults.get("service_tier"),
+            "live_url": self.live_url,
             "model_count": 0,
             "ui_bundles": {},
         }
@@ -382,7 +522,7 @@ class CodexAppServerClient:
         if sys.version_info < (3, 11):
             errors.append("Python 3.11 or newer is required.")
 
-        for name in ("sidebar", "dashboard"):
+        for name in ("card", "sidebar", "dashboard", "live"):
             path = _PROJECT_ROOT / "ui" / "dist" / f"{name}.html"
             exists = False
             size = 0
@@ -635,15 +775,14 @@ class CodexAppServerClient:
                     if not kind:
                         continue
                     completed = method == "item/completed"
-                    item_label = _ITEM_LABELS.get(kind, kind)
-                    label = f"{'Completed' if completed else 'Started'} {item_label}"
+                    label = _describe_item(kind, item, completed)
                     if completed and kind == "agentMessage":
                         text = item.get("text") or ""
                         if text:
                             all_messages.append(text)
                             if item.get("phase") == "final_answer":
                                 final_messages.append(text)
-                            label = text[:200]
+                            label = _redact_sensitive(text[:200])
                     last_step = label[:120]
                     if progress_cb:
                         progress_cb(tid, turn_id, effective_model, effective_effort, "inProgress", label)
@@ -675,6 +814,7 @@ class CodexAppServerClient:
                         "turn_id": turn.get("id") or turn_id,
                         "model": effective_model,
                         "reasoning_effort": effective_effort,
+                        "service_tier": read_codex_defaults().get("service_tier"),
                         "sandbox": meta.get("sandbox") or sandbox,
                         "cwd": cwd,
                         "duration_ms": int((time.monotonic() - t0) * 1000),
@@ -694,6 +834,56 @@ class CodexAppServerClient:
         except RuntimeError:
             pass
 
+    def _serialize_job_locked(self, job: dict[str, Any]) -> dict[str, Any]:
+        snapshot = dict(job)
+        snapshot["steps"] = [dict(s) for s in job.get("steps") or []]
+        started = snapshot.pop("started_at", None)
+        if snapshot.get("status") == "running" and isinstance(started, (int, float)):
+            snapshot["elapsed_ms"] = max(0, int((time.monotonic() - started) * 1000))
+        elif snapshot.get("elapsed_ms") is None and isinstance(started, (int, float)):
+            snapshot["elapsed_ms"] = max(0, int((time.monotonic() - started) * 1000))
+        snapshot["phase"] = _resolve_phase(str(snapshot.get("status") or "running"), snapshot["steps"])
+        return snapshot
+
+    @contextmanager
+    def _workspace_write_guard(
+        self,
+        *,
+        cwd: str,
+        sandbox: str,
+        prevent_concurrent: bool,
+        owner_id: str,
+        already_held_owner: str | None = None,
+    ) -> Iterator[None]:
+        if sandbox != "workspace-write" or not prevent_concurrent:
+            yield
+            return
+        canon = os.path.realpath(cwd)
+        acquired = False
+        with self._state_lock:
+            existing = self._active_writers.get(canon)
+            if existing is not None:
+                if already_held_owner and existing.get("owner_id") == already_held_owner:
+                    pass
+                else:
+                    elapsed_s = max(0, int(time.monotonic() - float(existing.get("started_at") or time.monotonic())))
+                    raise RuntimeError(
+                        f"Workspace '{cwd}' already has an active writer "
+                        f"(job_id={existing.get('owner_id')}, elapsed={elapsed_s}s). "
+                        "Wait for it to finish or cancel it before starting another workspace-write task."
+                    )
+            else:
+                self._active_writers[canon] = {"owner_id": owner_id, "started_at": time.monotonic()}
+                acquired = True
+        try:
+            yield
+        finally:
+            if acquired:
+                with self._state_lock:
+                    cur = self._active_writers.get(canon)
+                    if cur is not None and cur.get("owner_id") == owner_id:
+                        self._active_writers.pop(canon, None)
+
     def ask(
         self,
         *,
@@ -706,6 +896,13 @@ class CodexAppServerClient:
     ) -> dict[str, Any]:
         effective_timeout = _resolve_timeout(timeout_sec, 600.0)
         target_cwd = cwd or self._get_ask_cwd()
+        model, reasoning_effort, thread_id, _policy = apply_policy(
+            cwd=cwd,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            sandbox="read-only",
+            thread_id=thread_id,
+        )
         defaults = read_codex_defaults()
         call_id = self.telemetry.start_call(
             tool="codex_ask",
@@ -774,6 +971,15 @@ class CodexAppServerClient:
         if sandbox not in {"read-only", "workspace-write"}:
             raise ValueError("sandbox must be 'read-only' or 'workspace-write'.")
         effective_timeout = _resolve_timeout(timeout_sec, 900.0)
+        model, reasoning_effort, thread_id, policy = apply_policy(
+            cwd=cwd,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            sandbox=sandbox,
+            thread_id=thread_id,
+        )
+        prevent_concurrent = bool(policy.get("prevent_concurrent_writers", True))
+        writer_owner = _job_id or f"run-{uuid.uuid4().hex[:8]}"
 
         defaults = read_codex_defaults()
         call_id = self.telemetry.start_call(
@@ -799,20 +1005,27 @@ class CodexAppServerClient:
                 milestone_cb(kind, label)
 
         try:
-            with self._thread_turn_lock(thread_id):
-                before_map = get_git_status_map(cwd)
-                result = self._execute_turn(
-                    prompt=prompt,
-                    cwd=cwd,
-                    sandbox=sandbox,
-                    model=model,
-                    reasoning_effort=reasoning_effort,
-                    thread_id=thread_id,
-                    timeout_sec=effective_timeout,
-                    progress_cb=_combined_progress,
-                    milestone_cb=_combined_milestone,
-                )
-                result.update(compute_git_delta(cwd, before_map))
+            with self._workspace_write_guard(
+                cwd=cwd,
+                sandbox=sandbox,
+                prevent_concurrent=prevent_concurrent,
+                owner_id=writer_owner,
+                already_held_owner=_job_id,
+            ):
+                with self._thread_turn_lock(thread_id):
+                    before_map = get_git_status_map(cwd)
+                    result = self._execute_turn(
+                        prompt=prompt,
+                        cwd=cwd,
+                        sandbox=sandbox,
+                        model=model,
+                        reasoning_effort=reasoning_effort,
+                        thread_id=thread_id,
+                        timeout_sec=effective_timeout,
+                        progress_cb=_combined_progress,
+                        milestone_cb=_combined_milestone,
+                    )
+                    result.update(compute_git_delta(cwd, before_map))
             self.telemetry.finish_call(
                 call_id,
                 status="completed",
@@ -853,11 +1066,22 @@ class CodexAppServerClient:
         if sandbox not in {"read-only", "workspace-write"}:
             raise ValueError("sandbox must be 'read-only' or 'workspace-write'.")
         effective_timeout = _resolve_timeout(timeout_sec, 1800.0)
+        model, reasoning_effort, thread_id, policy = apply_policy(
+            cwd=cwd,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            sandbox=sandbox,
+            thread_id=thread_id,
+        )
+        prevent_concurrent = bool(policy.get("prevent_concurrent_writers", True))
 
         defaults = read_codex_defaults()
         expected_model = model or defaults.get("default_model")
         expected_effort = reasoning_effort or defaults.get("default_reasoning_effort")
+        service_tier = defaults.get("service_tier")
         job_id = uuid.uuid4().hex[:10]
+        started_ts = time.time()
+        canon_cwd = os.path.realpath(cwd)
 
         job: dict[str, Any] = {
             "job_id": job_id,
@@ -866,18 +1090,43 @@ class CodexAppServerClient:
             "sandbox": sandbox,
             "model": expected_model,
             "reasoning_effort": expected_effort,
+            "service_tier": service_tier,
             "thread_id": thread_id,
             "turn_id": None,
+            "prompt_preview": (prompt or "")[:240],
             "started_at": time.monotonic(),
+            "started_at_ts": started_ts,
+            "started_at_iso": datetime.now().astimezone().isoformat(timespec="seconds"),
             "progress_note": "starting",
             "steps": [],
             "result": None,
             "error": None,
+            "wait_command": _build_wait_command(job_id),
+            "live_url": self.live_url,
+            "server_pid": os.getpid(),
         }
+        done_event = threading.Event()
         with self._state_lock:
+            if sandbox == "workspace-write" and prevent_concurrent:
+                existing = self._active_writers.get(canon_cwd)
+                if existing is not None:
+                    elapsed_s = max(0, int(time.monotonic() - float(existing.get("started_at") or time.monotonic())))
+                    raise RuntimeError(
+                        f"Workspace '{cwd}' already has an active writer "
+                        f"(job_id={existing.get('owner_id')}, elapsed={elapsed_s}s). "
+                        "Wait for it to finish or cancel it before starting another workspace-write task."
+                    )
+                self._active_writers[canon_cwd] = {"owner_id": job_id, "started_at": time.monotonic()}
             self._jobs[job_id] = job
+            self._job_events[job_id] = done_event
+            initial_snap = self._serialize_job_locked(job)
+
+        self.job_store.write_job(initial_snap)
+        self.job_store.append_event(job_id, {"kind": "lifecycle", "label": "Task started", "status": "running"})
+        self.job_store.prune_old()
 
         def _on_progress(tid: str, turn_id: str | None, m: str | None, e: str | None, st: str, note: str | None) -> None:
+            snap: dict[str, Any] | None = None
             with self._state_lock:
                 j = self._jobs.get(job_id)
                 if not j:
@@ -891,19 +1140,33 @@ class CodexAppServerClient:
                     j["reasoning_effort"] = e
                 if note:
                     j["progress_note"] = note
+                snap = self._serialize_job_locked(j)
+            if snap is not None:
+                self.job_store.write_job(snap)
 
         def _on_milestone(kind: str, label: str) -> None:
+            snap: dict[str, Any] | None = None
+            step_item = {
+                "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "kind": kind,
+                "label": label,
+            }
             with self._state_lock:
                 j = self._jobs.get(job_id)
                 if not j:
                     return
                 steps: list[dict[str, str]] = j["steps"]
-                steps.append(
-                    {"ts": datetime.now().astimezone().isoformat(timespec="seconds"), "kind": kind, "label": label}
-                )
-                del steps[:-12]
+                steps.append(step_item)
+                del steps[:-MAX_STEP_HISTORY]
+                j["progress_note"] = label
+                snap = self._serialize_job_locked(j)
+            self.job_store.append_event(job_id, {"kind": kind, "label": label})
+            if snap is not None:
+                self.job_store.write_job(snap)
 
         def _worker() -> None:
+            final_snap: dict[str, Any] | None = None
+            final_event: dict[str, Any] | None = None
             try:
                 res = self.run_task(
                     prompt=prompt,
@@ -924,40 +1187,100 @@ class CodexAppServerClient:
                         j["status"] = "completed"
                         j["model"] = res.get("model")
                         j["reasoning_effort"] = res.get("reasoning_effort")
+                        j["service_tier"] = res.get("service_tier") or j.get("service_tier")
                         j["thread_id"] = res.get("thread_id")
                         j["turn_id"] = res.get("turn_id")
+                        j["elapsed_ms"] = res.get("duration_ms")
+                        j["token_usage"] = res.get("token_usage")
+                        j["changed_files"] = res.get("changed_files")
+                        j["diff_stat"] = res.get("diff_stat")
+                        j["progress_note"] = (res.get("text") or "Completed")[:200]
                         j["result"] = res
+                        final_snap = self._serialize_job_locked(j)
+                        final_event = {"kind": "lifecycle", "label": "Task completed", "status": "completed"}
             except Exception as exc:
                 with self._state_lock:
                     j = self._jobs.get(job_id)
                     if j and j["status"] != "cancelled":
                         j["status"] = "failed"
                         j["error"] = str(exc)
+                        j["progress_note"] = str(exc)[:200]
+                        final_snap = self._serialize_job_locked(j)
+                        final_event = {"kind": "lifecycle", "label": f"Task failed: {str(exc)[:160]}", "status": "failed"}
+            finally:
+                with self._state_lock:
+                    cur = self._active_writers.get(canon_cwd)
+                    if cur is not None and cur.get("owner_id") == job_id:
+                        self._active_writers.pop(canon_cwd, None)
+                    ev = self._job_events.get(job_id)
+                if final_event is not None:
+                    self.job_store.append_event(job_id, final_event)
+                if final_snap is not None:
+                    self.job_store.write_job(final_snap)
+                if ev is not None:
+                    ev.set()
 
         threading.Thread(target=_worker, daemon=True).start()
         return {
             "job_id": job_id,
             "status": "running",
+            "phase": "connecting",
             "model": expected_model,
             "reasoning_effort": expected_effort,
+            "service_tier": service_tier,
             "sandbox": sandbox,
             "thread_id": thread_id,
             "cwd": cwd,
             "progress_note": "starting",
             "steps": [],
+            "wait_command": _build_wait_command(job_id),
+            "live_url": self.live_url,
         }
 
     def task_status(self, job_id: str) -> dict[str, Any]:
         with self._state_lock:
             job = self._jobs.get(job_id)
-            if not job:
-                raise ValueError(f"Unknown job_id: {job_id}")
-            snapshot = dict(job)
-            snapshot["steps"] = [dict(s) for s in job.get("steps") or []]
-        snapshot["elapsed_ms"] = int((time.monotonic() - snapshot.pop("started_at")) * 1000)
-        return snapshot
+            if job is not None:
+                return self._serialize_job_locked(job)
+        persisted = self.job_store.read_job(job_id, check_orphan=True)
+        if persisted is not None:
+            return persisted
+        raise ValueError(f"Unknown job_id: {job_id}")
+
+    def wait_task(self, job_id: str, *, max_wait_sec: float = 120.0) -> dict[str, Any]:
+        """Wait for an in-process async job using a zero-polling threading.Event."""
+        with self._state_lock:
+            job = self._jobs.get(job_id)
+            ev = self._job_events.get(job_id)
+        if job is None:
+            persisted = self.job_store.read_job(job_id, check_orphan=True)
+            if persisted is not None:
+                return persisted
+            raise ValueError(f"Unknown job_id: {job_id}")
+        if ev is not None and job.get("status") not in TERMINAL_STATUSES:
+            ev.wait(timeout=max(1.0, min(300.0, float(max_wait_sec))))
+        return self.task_status(job_id)
+
+    def list_jobs(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        merged: dict[str, dict[str, Any]] = {}
+        for item in self.job_store.list_jobs(limit=limit, check_orphan=True):
+            jid = item.get("job_id")
+            if isinstance(jid, str) and jid:
+                merged[jid] = item
+        with self._state_lock:
+            for jid, job in self._jobs.items():
+                merged[jid] = self._serialize_job_locked(job)
+        items = list(merged.values())
+        items.sort(
+            key=lambda x: (
+                0 if x.get("status") == "running" else 1,
+                -(float(x.get("updated_at_ts") or x.get("started_at_ts") or 0)),
+            )
+        )
+        return items[:limit]
 
     def cancel_task(self, job_id: str) -> dict[str, Any]:
+        snap: dict[str, Any] | None = None
         with self._state_lock:
             job = self._jobs.get(job_id)
             if not job:
@@ -966,8 +1289,16 @@ class CodexAppServerClient:
             turn_id = job.get("turn_id")
             if job["status"] == "running":
                 job["status"] = "cancelled"
+                job["progress_note"] = "Cancelled by user"
+                snap = self._serialize_job_locked(job)
+            ev = self._job_events.get(job_id)
         if tid and turn_id:
             self._try_interrupt(tid, turn_id)
+        if snap is not None:
+            self.job_store.append_event(job_id, {"kind": "lifecycle", "label": "Task cancelled", "status": "cancelled"})
+            self.job_store.write_job(snap)
+        if ev is not None:
+            ev.set()
         return self.task_status(job_id)
 
     def manage_threads(self, action: str, thread_id: str | None = None) -> dict[str, Any]:
@@ -1011,7 +1342,9 @@ class CodexAppServerClient:
             defaults={
                 "default_model": defaults.get("default_model"),
                 "default_reasoning_effort": defaults.get("default_reasoning_effort"),
+                "service_tier": defaults.get("service_tier"),
                 "codex_exe": exe_path,
+                "live_url": self.live_url,
             },
         )
         cached_quota = self.get_cached_rate_limits()

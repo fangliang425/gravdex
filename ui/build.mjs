@@ -19,7 +19,7 @@ async function buildSingleHtml(entryFile, title, outFile) {
 
   const jsCode = res.outputFiles[0].text.replaceAll("</script>", "<\\/script>");
   const html = `<!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -38,5 +38,7 @@ ${jsCode}
   console.log(`Built ${outFile} (${Buffer.byteLength(html, "utf-8")} bytes)`);
 }
 
+await buildSingleHtml("card.ts", "Codex Live Task Card", "card.html");
 await buildSingleHtml("sidebar.ts", "Codex Status", "sidebar.html");
 await buildSingleHtml("dashboard.ts", "Codex Monitor", "dashboard.html");
+await buildSingleHtml("live.ts", "Codex Live Command Center", "live.html");

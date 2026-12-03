@@ -61,7 +61,8 @@ def _extract_windowsapps_root_from_config(config_path: Path) -> str | None:
     match = _WINDOWS_APPX_RE.search(raw)
     if not match:
         return None
-    return os.path.normpath(match.group(1))
+    cleaned = re.sub(r"\\{2,}", r"\\", match.group(1))
+    return os.path.normpath(cleaned)
 
 
 def find_codex_exe(
@@ -94,7 +95,10 @@ def find_codex_exe(
         candidates.extend(sorted(glob_hits, key=_parse_version_tuple, reverse=True))
         candidates.append(str(Path.home() / ".codex" / ".sandbox-bin" / "codex.exe"))
 
-    which_bin = shutil.which("codex")
+    try:
+        which_bin = shutil.which("codex")
+    except (AttributeError, OSError):
+        which_bin = None
     if which_bin:
         candidates.append(which_bin)
     if sys.platform == "darwin":

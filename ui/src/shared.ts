@@ -41,11 +41,13 @@ export interface TelemetryDay {
 export interface CodexCallPayload {
   tool?: string;
   status?: string;
+  phase?: string;
   job_id?: string;
   thread_id?: string;
   turn_id?: string;
   model?: string;
   reasoning_effort?: string;
+  service_tier?: string | null;
   sandbox?: string;
   cwd?: string;
   duration_ms?: number;
@@ -59,6 +61,8 @@ export interface CodexCallPayload {
   changed_files?: ChangedFile[];
   diff_stat?: string;
   error?: string;
+  wait_command?: string;
+  live_url?: string | null;
   result?: CodexCallPayload | null;
 }
 
@@ -120,7 +124,9 @@ export interface TelemetrySnapshot {
   defaults: {
     default_model?: string | null;
     default_reasoning_effort?: string | null;
+    service_tier?: string | null;
     codex_exe?: string | null;
+    live_url?: string | null;
   };
 }
 

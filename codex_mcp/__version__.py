@@ -1,3 +1,3 @@
-"""Single source of truth for antigravity-codex-mcp version."""
+"""Package version for antigravity-codex-mcp."""
 
-__version__ = "2.2.0"
+__version__ = "3.0.0"
