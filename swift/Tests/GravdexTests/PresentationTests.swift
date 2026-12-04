@@ -1,0 +1,196 @@
+import AppKit
+import Combine
+import SwiftUI
+import Testing
+@testable import GravdexCore
+
+@Suite struct PresentationTests {
+    private func luminance(_ color: Color) throws -> Double {
+        let rgb = try #require(NSColor(color).usingColorSpace(.sRGB))
+        func linear(_ c: CGFloat) -> Double {
+            c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linear(rgb.redComponent) + 0.7152 * linear(rgb.greenComponent) + 0.0722 * linear(rgb.blueComponent)
+    }
+
+    @Test(arguments: [true, false]) func semanticContrast(dark: Bool) throws {
+        let p = GravdexPalette(isDark: dark)
+        for background in [p.surface, p.surfaceSoft] {
+            for color in [p.accent, p.cyan, p.ok, p.warn, p.err, p.purple, p.text, p.muted, p.subtle] {
+                let a = try luminance(color), b = try luminance(background)
+                #expect((max(a, b) + 0.05) / (min(a, b) + 0.05) >= 4.5)
+            }
+        }
+    }
+
+    @MainActor @Test func connectedWireAtMinimumWindowSize() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (vm, store) = isolatedModel(in: dir)
+        let wire = try store.upsertBinding(agyId: "a", agyTitle: "交易工作台", codexId: "b", codexTitle: "Codex",
+                                           cwd: dir.path, model: nil, effort: nil)
+        vm.activeTab = .topology
+        vm.appearanceMode = "dark"
+        vm.bindings = [wire]
+        vm.agySessions = store.listAgySessions()
+        vm.codexThreads = [CodexThreadInfo(id: "b", name: "Codex", preview: "", cwd: dir.path,
+                                           project_name: "工作区", model: "test", reasoning_effort: "high",
+                                           branch: "", updated_at: 1, active_in_memory: false)]
+
+        var bounds: [String: CGRect] = [:]
+        func capture(_ anchors: [String: Anchor<CGRect>], in geo: GeometryProxy) -> Color {
+            bounds = anchors.mapValues { geo[$0] }
+            return .clear
+        }
+        let root = GravdexRootView(vm: vm).frame(width: 940, height: 640)
+            .overlayPreferenceValue(PortAnchorKey.self) { anchors in
+                GeometryReader { geo in capture(anchors, in: geo) }
+            }
+        let renderer = ImageRenderer(content: root)
+        renderer.scale = 2
+        let rendered = try #require(renderer.cgImage)
+        let left = try #require(bounds["leftViewport"]), right = try #require(bounds["rightViewport"])
+        let start = try #require(bounds["agy:a"]), end = try #require(bounds["codex:b"])
+        #expect(left.height >= 150 && right.height >= 150)
+        let x = Int((start.midX + end.midX) * renderer.scale / 2)
+        let y = Int((start.midY + end.midY) * renderer.scale / 2)
+        // The symmetric cubic crosses halfway between the two visible port centers.
+        func hasWirePixel(_ image: CGImage) -> Bool {
+            let bitmap = NSBitmapImageRep(cgImage: image)
+            let pixels = [y, image.height - 1 - y].flatMap { row in
+                (row-2...row+2).compactMap { bitmap.colorAt(x: x, y: $0)?.usingColorSpace(.sRGB) }
+            }
+            return pixels.contains { $0.blueComponent > 0.7 && $0.blueComponent - $0.redComponent > 0.3 }
+        }
+        #expect(hasWirePixel(rendered))
+        vm.bindings[0].enabled = false
+        let pausedRenderer = ImageRenderer(content: root)
+        pausedRenderer.scale = renderer.scale
+        let paused = try #require(pausedRenderer.cgImage)
+        #expect(!hasWirePixel(paused))
+    }
+
+    @Test func quotaWindowTitles() {
+        for (minutes, expected) in [(300, "5 小时额度"), (10080, "周额度 (7 天)"), (1440, "1 天额度"),
+                                    (2880, "2 天额度"), (45, "45 分钟额度"), (90, "90 分钟额度"), (0, "备用"), (-1, "备用")] {
+            let win = QuotaWindow(used_percent: 22, remaining_percent: 78, window_minutes: minutes)
+            #expect(GravdexFmt.quotaWindowTitle(win, fallback: "备用") == expected)
+        }
+        #expect(GravdexFmt.quotaWindowTitle(nil, fallback: "备用") == "备用")
+    }
+
+    @Test func secondaryQuotaAndProResetCredits() {
+        let week = QuotaWindow(used_percent: 22, remaining_percent: 78, window_minutes: 10080)
+        let short = QuotaWindow(used_percent: 0, remaining_percent: 100, window_minutes: 300)
+        var quota = QuotaPayload(available: true, mode: "chatgpt_official", plan_type: "pro",
+                                 primary: week, secondary: nil, reset_credits_available: 1)
+        #expect(SecondaryQuotaCard(quota: quota) == .resetCredits(1))
+        quota.secondary = short
+        #expect(SecondaryQuotaCard(quota: quota) == .window("5 小时额度", short))
+        quota.secondary = nil
+        quota.reset_credits_available = 0
+        #expect(SecondaryQuotaCard(quota: quota) == .window("短期额度", nil))
+        quota.primary = short
+        #expect(SecondaryQuotaCard(quota: quota) == .window("周额度 (7 天)", nil))
+    }
+
+    @Test func jobStatusLabels() {
+        for (status, label) in [("running", "运行中"), ("completed", "已完成"), ("failed", "失败"),
+                                ("cancelled", "已取消"), ("interrupted", "已中断"), ("needs_input", "等待确认"),
+                                ("custom", "custom")] {
+            #expect(GravdexFmt.jobStatusLabel(status) == label)
+        }
+    }
+
+    @Test func oneLineMarkdownPreviews() {
+        let text = "  **完成** [检查](https://example.org/check)\r\n__更新__\n`job_id`  "
+        #expect(GravdexFmt.plainPreview(text) == "完成 检查 更新 job_id")
+        #expect(GravdexFmt.plainPreview("a_b  *  b\t c") == "a_b * b c")
+        #expect(GravdexFmt.plainPreview("") == "")
+    }
+
+    @Test func wiredSessionDisplayTitle() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sessions = dir.appendingPathComponent("sessions.json")
+        let store = BindingStore(bindingsURL: dir.appendingPathComponent("bindings.json"), agySessionsURL: sessions,
+                                 messagesURL: dir.appendingPathComponent("messages"), runtimeCtxURL: dir.appendingPathComponent("ctx"),
+                                 projectsDir: dir.appendingPathComponent("projects"))
+        let project = "auto-trading-system"
+        let rows = [("project", project), ("blank", ""), ("custom", "独立会话"), ("unwired", project)]
+        let data = rows.map { ["id": $0.0, "title": $0.1, "project_name": project, "summary": "最近消息"] }
+        try JSONSerialization.data(withJSONObject: ["conversations": data]).write(to: sessions)
+        for id in ["project", "blank", "custom"] {
+            _ = try store.upsertBinding(agyId: id, agyTitle: "交易工作台", codexId: id, codexTitle: "", cwd: dir.path, model: nil, effort: nil)
+        }
+        let loaded = Dictionary(uniqueKeysWithValues: store.listAgySessions().map { ($0.id, $0) })
+        #expect(loaded["project"]?.title == "交易工作台")
+        #expect(loaded["project"]?.project_name == project)
+        #expect(loaded["blank"]?.title == "交易工作台")
+        #expect(loaded["custom"]?.title == "独立会话")
+        #expect(loaded["unwired"]?.title == project)
+    }
+
+    @Test func orbAnimationGates() {
+        for phase: OrbPhase in [.connecting, .thinking, .coding, .executing, .waiting] {
+            #expect(ParticleOrbView.animates(phase, visible: true, reduced: false, lowPower: false))
+            #expect(!ParticleOrbView.animates(phase, visible: false, reduced: false, lowPower: false))
+            #expect(!ParticleOrbView.animates(phase, visible: true, reduced: true, lowPower: false))
+            #expect(!ParticleOrbView.animates(phase, visible: true, reduced: false, lowPower: true))
+        }
+        for phase: OrbPhase in [.idle, .completed, .failed] {
+            #expect(!ParticleOrbView.animates(phase, visible: true, reduced: false, lowPower: false))
+        }
+    }
+
+    @Test func barGeometry() {
+        let palette = GravdexPalette(isDark: false)
+        for width: CGFloat in [0, 1, 2, 3, 4, 27, 100, 4096] {
+            let segments = TokenVialBar.widths(width: width, input: 200, cached: 50, output: 100)
+            let gaps = max(0, segments.filter { $0 > 0 }.count - 1)
+            #expect(segments.reduce(0, +) + 1.5 * CGFloat(gaps) <= width + 0.00001)
+            let normal = DottedProgressBar.layout(width: width, progress: 0.55, terminal: false, idle: false)
+            #expect(normal.pill + CGFloat(normal.dots) * 8 <= width)
+            let failed = DottedProgressBar.layout(width: width, progress: 0.88, terminal: true, idle: false)
+            #expect(failed.pill == width && failed.dots == 0)
+        }
+        #expect(DottedProgressBar(progress: 0.88, isCompleted: false, isIdle: false, palette: palette, isFailed: true).barColor == palette.err)
+    }
+
+    @MainActor private func isolatedModel(in dir: URL) -> (GravdexViewModel, BindingStore) {
+        let bindings = BindingStore(bindingsURL: dir.appendingPathComponent("b"), agySessionsURL: dir.appendingPathComponent("a"), messagesURL: dir.appendingPathComponent("m"), runtimeCtxURL: dir.appendingPathComponent("r"), projectsDir: dir)
+        let engine = CodexEngine(jobStore: JobFileStore(dir: dir), telemetryStore: TelemetryStore(fileURL: dir.appendingPathComponent("t")), bindingStore: bindings, quotaURL: dir.appendingPathComponent("q"), configURL: dir.appendingPathComponent("c"), binaryLookup: { nil })
+        return (GravdexViewModel(engine: engine), bindings)
+    }
+
+    @MainActor @Test func refreshGates() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (vm, _) = isolatedModel(in: dir)
+        vm.startRefreshTimer()
+        defer { vm.stopObserving() }
+        #expect(vm.scheduledRefreshInterval == 60)
+        vm.isPopoverShown = true
+        #expect(vm.scheduledRefreshInterval == 1)
+        vm.isPopoverShown = false
+        vm.isMainWindowVisible = true
+        var rt = RuntimeSnapshot()
+        rt.appUptimeSec = 120
+        rt.appRssMb = 25
+        let snapshot = UIStateSnapshot(stats: TelemetryStats(), jobs: [], quota: nil, sampledProcess: true, runtime: rt, bindings: [], sessions: [], messages: [])
+        vm.apply(snapshot)
+        #expect(vm.runtime.appUptimeSec == 0)
+        vm.activeTab = .runtime
+        vm.apply(snapshot)
+        #expect(vm.runtime.appUptimeSec == 120)
+        var changes = 0
+        let subscription = vm.objectWillChange.sink { changes += 1 }
+        withExtendedLifetime(subscription) { vm.apply(snapshot) }
+        #expect(changes == 0)
+        vm.isMainWindowVisible = false
+        #expect(vm.scheduledRefreshInterval == 60)
+        let job = try JSONDecoder().decode(JobRecord.self, from: Data(#"{"job_id":"busy","status":"running"}"#.utf8))
+        vm.apply(UIStateSnapshot(stats: snapshot.stats, jobs: [job], quota: nil, sampledProcess: true, runtime: rt, bindings: [], sessions: [], messages: []))
+        #expect(vm.scheduledRefreshInterval == 1)
+    }
+}

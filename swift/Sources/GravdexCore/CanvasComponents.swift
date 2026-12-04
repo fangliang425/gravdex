@@ -2,6 +2,9 @@
 
 import SwiftUI
 
+// Select the SwiftUI.State property wrapper on SDKs that also publish a State macro.
+typealias ViewState<Value> = SwiftUI.State<Value>
+
 // MARK: - Frosted Graphite Color Tokens (Aligned with Codex Monitor Dark & Light)
 
 struct GravdexPalette {
@@ -15,14 +18,17 @@ struct GravdexPalette {
     var borderStrong: Color { isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.16) }
     var text: Color { isDark ? Color(red: 0.92, green: 0.95, blue: 0.98) : Color(red: 0.07, green: 0.10, blue: 0.16) }
     var muted: Color { isDark ? Color(red: 0.58, green: 0.65, blue: 0.74) : Color(red: 0.36, green: 0.42, blue: 0.51) }
-    var subtle: Color { isDark ? Color(red: 0.42, green: 0.49, blue: 0.58) : Color(red: 0.51, green: 0.57, blue: 0.65) }
-
-    var accent: Color { Color(red: 0.184, green: 0.506, blue: 0.969) }     // #2f81f7 electric blue
-    var cyan: Color { Color(red: 0.220, green: 0.741, blue: 0.973) }       // #38bdf8 ice cyan
-    var ok: Color { Color(red: 0.063, green: 0.725, blue: 0.506) }         // #10b981 emerald
-    var warn: Color { Color(red: 0.961, green: 0.620, blue: 0.043) }       // #f59e0b amber
-    var err: Color { Color(red: 0.945, green: 0.345, blue: 0.345) }        // #f15858 coral
-    var purple: Color { Color(red: 0.506, green: 0.549, blue: 0.973) }     // #818cf8 indigo
+    private func tone(_ dark: Int, _ light: Int) -> Color {
+        let rgb = isDark ? dark : light
+        return Color(.sRGB, red: Double(rgb >> 16) / 255, green: Double((rgb >> 8) & 255) / 255, blue: Double(rgb & 255) / 255)
+    }
+    var subtle: Color { tone(0x8c9aae, 0x475569) }
+    var accent: Color { tone(0x599cff, 0x1d4ed8) }
+    var cyan: Color { tone(0x38bdf8, 0x03699e) }
+    var ok: Color { tone(0x10b981, 0x04734f) }
+    var warn: Color { tone(0xf59e0b, 0xa74d08) }
+    var err: Color { tone(0xff7171, 0xc62222) }
+    var purple: Color { tone(0x999ffa, 0x6d28d9) }
 }
 
 // MARK: - Brand Logo Mark (Antigravity Master Apex -> Codex Hex Dot Matrix)
@@ -78,12 +84,16 @@ struct GravdexLogoMark: View {
     }
 }
 
-// MARK: - 120Hz Metal 3D Fibonacci Particle Orb (7-State Phase-Aware)
+// MARK: - Adaptive Metal 3D Fibonacci Particle Orb (7-State Phase-Aware)
 
 struct ParticleOrbView: View {
     let phase: OrbPhase
     var size: CGFloat = 42
     let palette: GravdexPalette
+
+    var isVisible = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ViewState private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
 
     private static let points: [(x: Double, y: Double, z: Double, r: Double)] = {
         let count = 26
@@ -98,46 +108,26 @@ struct ParticleOrbView: View {
     }()
 
     private var shouldAnimate: Bool {
-        phase != .completed && phase != .failed
+        Self.animates(phase, visible: isVisible, reduced: reduceMotion, lowPower: lowPower)
+    }
+
+    static func animates(_ phase: OrbPhase, visible: Bool, reduced: Bool, lowPower: Bool) -> Bool {
+        visible && !reduced && !lowPower && [.connecting, .thinking, .coding, .executing, .waiting].contains(phase)
     }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !shouldAnimate)) { timeline in
-            let t = timeline.date.timeIntervalSinceReferenceDate
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !shouldAnimate)) { timeline in
+            let t = shouldAnimate ? timeline.date.timeIntervalSinceReferenceDate : 0.8
             Canvas { ctx, sz in
                 let center = CGPoint(x: sz.width / 2, y: sz.height / 2)
                 let radius = min(sz.width, sz.height) * 0.39
-
-                if phase == .completed || phase == .failed {
-                    let ringColor = phase == .completed ? palette.ok : palette.err
-                    let dotCount = 24
-                    for i in 0..<dotCount {
-                        let ang = (Double(i) / Double(dotCount)) * Double.pi * 2.0
-                        let px = center.x + CGFloat(cos(ang)) * radius
-                        let py = center.y + CGFloat(sin(ang)) * radius
-                        ctx.fill(Path(ellipseIn: CGRect(x: px - 1.15, y: py - 1.15, width: 2.3, height: 2.3)),
-                                 with: .color(ringColor.opacity(0.65)))
-                    }
-                    var icon = Path()
-                    if phase == .completed {
-                        icon.move(to: CGPoint(x: center.x - radius * 0.34, y: center.y + radius * 0.02))
-                        icon.addLine(to: CGPoint(x: center.x - radius * 0.06, y: center.y + radius * 0.30))
-                        icon.addLine(to: CGPoint(x: center.x + radius * 0.38, y: center.y - radius * 0.24))
-                    } else {
-                        let d = radius * 0.28
-                        icon.move(to: CGPoint(x: center.x - d, y: center.y - d))
-                        icon.addLine(to: CGPoint(x: center.x + d, y: center.y + d))
-                        icon.move(to: CGPoint(x: center.x + d, y: center.y - d))
-                        icon.addLine(to: CGPoint(x: center.x - d, y: center.y + d))
-                    }
-                    ctx.stroke(icon, with: .color(ringColor), style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
-                    return
-                }
 
                 let speed: Double
                 let primaryColor: Color
                 let secondaryColor: Color
                 switch phase {
+                case .completed, .failed:
+                    speed = 0; primaryColor = phase == .failed ? palette.err : palette.ok; secondaryColor = palette.muted
                 case .idle:
                     speed = 0.35; primaryColor = palette.muted; secondaryColor = palette.accent
                 case .connecting:
@@ -155,14 +145,12 @@ struct ParticleOrbView: View {
                 let cosY = cos(rotY), sinY = sin(rotY)
                 let cosX = cos(rotX), sinX = sin(rotX)
 
-                if phase == .connecting {
-                    let ripple = (t.truncatingRemainder(dividingBy: 1.4)) / 1.4
-                    let rr = radius * CGFloat(0.45 + ripple * 0.65)
-                    ctx.stroke(Path(ellipseIn: CGRect(x: center.x - rr, y: center.y - rr, width: rr * 2, height: rr * 2)),
-                               with: .color(palette.cyan.opacity(0.42 * (1.0 - ripple))), lineWidth: 1.2)
-                }
+                let shell = Path(ellipseIn: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2))
+                ctx.fill(shell, with: .radialGradient(Gradient(colors: [secondaryColor.opacity(0.23), primaryColor.opacity(0.045), primaryColor.opacity(0.16)]),
+                    center: CGPoint(x: center.x - radius * 0.22, y: center.y - radius * 0.28), startRadius: 0, endRadius: radius * 1.3))
 
                 var proj: [(CGPoint, Double, CGFloat, Bool)] = []
+                proj.reserveCapacity(Self.points.count)
                 for (idx, pt) in Self.points.enumerated() {
                     let x1 = pt.x * cosY - pt.z * sinY
                     let z1 = pt.x * sinY + pt.z * cosY
@@ -176,23 +164,28 @@ struct ParticleOrbView: View {
                 }
 
                 // Subtle neural filaments when thinking/coding
-                if phase != .idle {
+                do {
                     let maxDist = radius * 0.72
+                    var paths = [Path(), Path(), Path()]
                     for i in 0..<proj.count {
                         for j in (i + 1)..<proj.count {
                             let d = hypot(proj[i].0.x - proj[j].0.x, proj[i].0.y - proj[j].0.y)
                             if d < maxDist {
                                 let depth = ((proj[i].1 + proj[j].1) * 0.5 + 1.0) * 0.5
-                                var p = Path()
-                                p.move(to: proj[i].0)
-                                p.addLine(to: proj[j].0)
-                                ctx.stroke(p, with: .color(primaryColor.opacity(0.26 * depth * Double(1 - d / maxDist))), lineWidth: 0.75)
+                                let intensity = depth * Double(1 - d / maxDist)
+                                let band = min(2, max(0, Int(intensity * 3)))
+                                paths[band].move(to: proj[i].0)
+                                paths[band].addLine(to: proj[j].0)
                             }
                         }
                     }
+                    for (index, path) in paths.enumerated() {
+                        ctx.stroke(path, with: .color(primaryColor.opacity(0.05 + 0.09 * Double(index))), lineWidth: 0.75)
+                    }
                 }
 
-                for item in proj.sorted(by: { $0.1 < $1.1 }) {
+                proj.sort { $0.1 < $1.1 }
+                for item in proj {
                     let depth = (item.1 + 1.0) * 0.5
                     let col = item.3 ? secondaryColor : primaryColor
                     let r = item.2
@@ -200,6 +193,9 @@ struct ParticleOrbView: View {
                              with: .color(col.opacity(0.28 + 0.72 * depth)))
                 }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
+            lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
         }
         .frame(width: size, height: size)
     }
@@ -213,28 +209,23 @@ struct DottedProgressBar: View {
     let isIdle: Bool
     let palette: GravdexPalette
 
-    var body: some View {
-        GeometryReader { geo in
-            let w = geo.size.width
-            let pillWidth = isCompleted ? w : max(28, w * CGFloat(isIdle ? 0.16 : min(0.88, max(0.18, progress))))
-            HStack(spacing: 8) {
-                Capsule()
-                    .fill(isCompleted ? palette.ok : (isIdle ? palette.borderStrong : palette.accent))
-                    .frame(width: pillWidth, height: 6)
-                    .animation(.easeOut(duration: 0.3), value: pillWidth)
+    var isFailed = false
 
-                if !isCompleted {
-                    HStack {
-                        ForEach(0..<11, id: \.self) { _ in
-                            Spacer(minLength: 2)
-                            Circle()
-                                .fill(palette.borderStrong)
-                                .frame(width: 3.5, height: 3.5)
-                        }
-                    }
-                }
+    static func layout(width: CGFloat, progress: Double, terminal: Bool, idle: Bool) -> (pill: CGFloat, dots: Int) {
+        let w = max(0, width)
+        let pill = terminal ? w : min(w, max(28, w * (idle ? 0.16 : min(0.88, max(0.18, progress)))))
+        return (pill, Int(max(0, w - pill) / 8))
+    }
+
+    var barColor: Color { isFailed ? palette.err : (isCompleted ? palette.ok : (isIdle ? palette.borderStrong : palette.accent)) }
+
+    var body: some View {
+        Canvas { ctx, size in
+            let parts = Self.layout(width: size.width, progress: progress, terminal: isCompleted || isFailed, idle: isIdle)
+            ctx.fill(Path(roundedRect: CGRect(x: 0, y: 1, width: parts.pill, height: 6), cornerRadius: 3), with: .color(barColor))
+            for i in 0..<parts.dots {
+                ctx.fill(Path(ellipseIn: CGRect(x: parts.pill + CGFloat(i * 8 + 4), y: 2, width: 3, height: 3)), with: .color(palette.borderStrong))
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(height: 8)
     }
@@ -276,23 +267,21 @@ struct TokenVialBar: View {
     let outputTokens: Int
     let palette: GravdexPalette
 
+    static func widths(width: CGFloat, input: Int, cached: Int, output: Int) -> [CGFloat] {
+        let hit = min(max(0, input), max(0, cached))
+        let counts = [max(0, input) - hit, hit, max(0, output)].map { CGFloat($0) }
+        let gaps = max(0, counts.filter { $0 > 0 }.count - 1)
+        let usable = max(0, width - CGFloat(gaps) * 1.5)
+        return counts.map { usable * ($0 / max(1, counts.reduce(0, +))) }
+    }
     var body: some View {
         GeometryReader { geo in
-            let uncached = max(0, inputTokens - cachedTokens)
-            let tot = max(1, uncached + cachedTokens + outputTokens)
-            let w = geo.size.width
+            let widths = Self.widths(width: geo.size.width, input: inputTokens, cached: cachedTokens, output: outputTokens)
             HStack(spacing: 1.5) {
-                if uncached > 0 {
-                    Rectangle().fill(palette.accent)
-                        .frame(width: max(3, w * CGFloat(uncached) / CGFloat(tot)))
-                }
-                if cachedTokens > 0 {
-                    Rectangle().fill(palette.cyan.opacity(0.75))
-                        .frame(width: max(3, w * CGFloat(cachedTokens) / CGFloat(tot)))
-                }
-                if outputTokens > 0 {
-                    Rectangle().fill(palette.ok)
-                        .frame(width: max(3, w * CGFloat(outputTokens) / CGFloat(tot)))
+                ForEach(0..<3) { i in
+                    if widths[i] > 0 {
+                        Rectangle().fill([palette.accent, palette.cyan, palette.ok][i]).frame(width: widths[i])
+                    }
                 }
             }
             .clipShape(Capsule())
@@ -343,12 +332,13 @@ struct EffortSignalBars: View {
 struct TrendBarChartView: View {
     let days: [DailyTrendItem]
     @Binding var mode: String // "calls" | "tokens"
-    @Binding var hoveredDate: String?
+    @ViewState private var hoveredDate: String?
     let palette: GravdexPalette
 
-    private var todayStr: String { GravdexFmt.todayString() }
+
 
     var body: some View {
+        let todayStr = GravdexFmt.todayString()
         let maxVal = max(1, days.map { mode == "calls" ? $0.calls : $0.tokens }.max() ?? 1)
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -356,6 +346,9 @@ struct TrendBarChartView: View {
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundColor(palette.text)
                 Spacer()
+                if let d = days.first(where: { $0.date == hoveredDate }) {
+                    Text("\(d.label) · \(d.calls) 次 · \(GravdexFmt.tokens(d.tokens)) tokens").font(.caption).foregroundColor(palette.muted)
+                }
                 HStack(spacing: 2) {
                     segButton("调用数", id: "calls")
                     segButton("Token 量", id: "tokens")
@@ -369,8 +362,9 @@ struct TrendBarChartView: View {
                 // Subtle horizontal dashed gridlines
                 VStack {
                     ForEach(0..<3, id: \.self) { _ in
-                        Rectangle()
-                            .fill(palette.border.opacity(0.65))
+                        Path { p in p.move(to: .zero); p.addLine(to: CGPoint(x: 2000, y: 0)) }
+                            .stroke(palette.border, style: StrokeStyle(lineWidth: 1, dash: [3, 4]))
+                            .clipped()
                             .frame(height: 1)
                         Spacer()
                     }
@@ -419,26 +413,10 @@ struct TrendBarChartView: View {
                         .onHover { inside in
                             hoveredDate = inside ? d.date : (hoveredDate == d.date ? nil : hoveredDate)
                         }
-                        .overlay(alignment: .top) {
-                            if isHovered {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(d.date).font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                                    Text("调用 \(d.calls) 次 · \(GravdexFmt.tokens(d.tokens))")
-                                        .font(.system(size: 10.5))
-                                        .foregroundColor(palette.muted)
-                                }
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 6)
-                                .background(RoundedRectangle(cornerRadius: 9).fill(palette.surface).shadow(color: .black.opacity(0.28), radius: 10, y: 4))
-                                .overlay(RoundedRectangle(cornerRadius: 9).stroke(palette.borderStrong, lineWidth: 1))
-                                .fixedSize()
-                                .offset(y: -26)
-                                .allowsHitTesting(false)
-                            }
-                        }
                     }
                 }
             }
+            .overlay { if days.allSatisfy({ $0.calls == 0 && $0.tokens == 0 }) { Text("暂无趋势数据").foregroundColor(palette.muted) } }
             .frame(minHeight: 196)
         }
         .padding(16)
@@ -473,13 +451,13 @@ struct StatusPill: View {
             if dot {
                 Circle().fill(color).frame(width: 6, height: 6)
             }
-            Text(text)
+            Text(text).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(color)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
         .background(Capsule().fill(color.opacity(0.13)))
-        .overlay(Capsule().stroke(color.opacity(0.32), lineWidth: 1))
+        .overlay(Capsule().strokeBorder(color.opacity(0.32), lineWidth: 1))
     }
 }

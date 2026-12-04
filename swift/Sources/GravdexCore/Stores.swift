@@ -7,7 +7,8 @@ import Foundation
 
 enum GravdexPaths {
     static var configDir: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/config", isDirectory: true)
+        if let path = ProcessInfo.processInfo.environment["GRAVDEX_CONFIG_DIR"] { return URL(fileURLWithPath: path) }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/config", isDirectory: true)
     }
     static var jobsDir: URL {
         if let env = ProcessInfo.processInfo.environment["CODEX_JOBS_DIR"], !env.isEmpty {
@@ -52,7 +53,8 @@ enum GravdexPaths {
         configDir.appendingPathComponent("projects", isDirectory: true)
     }
     static var codexConfigToml: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/config.toml")
+        if let path = ProcessInfo.processInfo.environment["GRAVDEX_CODEX_CONFIG_TOML"] { return URL(fileURLWithPath: path) }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/config.toml")
     }
 
     static func atomicWrite(_ data: Data, to url: URL) throws {
@@ -60,10 +62,13 @@ enum GravdexPaths {
         try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let tmp = url.deletingLastPathComponent()
             .appendingPathComponent(".\(url.lastPathComponent).\(getpid()).\(UUID().uuidString.prefix(6)).tmp")
-        try data.write(to: tmp, options: [])
-        if rename(tmp.path, url.path) != 0 {
-            try? fm.removeItem(at: tmp)
-            try data.write(to: url, options: [.atomic])
+        defer { try? fm.removeItem(at: tmp) }
+        try data.write(to: tmp)
+        let fd = open(tmp.path, O_RDWR | O_CLOEXEC)
+        guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        guard fsync(fd) == 0, rename(tmp.path, url.path) == 0 else {
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
         }
     }
 
@@ -96,29 +101,31 @@ enum GravdexPaths {
 
     static func processRssMB(_ pid: Int32) -> Double? {
         guard pid > 0 else { return nil }
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/ps")
-        proc.arguments = ["-o", "rss=", "-p", "\(pid)"]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
-        do {
-            try proc.run()
-            proc.waitUntilExit()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            if let s = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-               let kb = Double(s) {
-                return round((kb / 1024.0) * 10.0) / 10.0
-            }
-        } catch {}
-        return nil
+        var info = proc_taskinfo()
+        let size = Int32(MemoryLayout.size(ofValue: info))
+        guard proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, size) == size else { return nil }
+        return Double(info.pti_resident_size) / 1048576
     }
 }
 
 // MARK: - Codex Discovery & ~/.codex/config.toml Reader
 
 enum CodexDiscovery {
+    private static let lock = NSLock()
+    private static var binary: (time: Double, value: String?)?
+    private static var defaults: (url: URL, stamp: FileStamp?, value: CodexDefaults)?
+
     static func findCodexBinary() -> String? {
+        lock.withLock {
+            let now = ProcessInfo.processInfo.systemUptime
+            if let binary, now - binary.time < 60 { return binary.value }
+            let found = discoverBinary()
+            binary = (now, found)
+            return found
+        }
+    }
+
+    private static func discoverBinary() -> String? {
         if let env = ProcessInfo.processInfo.environment["CODEX_BIN"]?.trimmingCharacters(in: .whitespaces),
            !env.isEmpty, FileManager.default.isExecutableFile(atPath: env) {
             return env
@@ -142,13 +149,18 @@ enum CodexDiscovery {
         return nil
     }
 
-    static func readCodexDefaults() -> CodexDefaults {
+    static func readCodexDefaults(url: URL = GravdexPaths.codexConfigToml) -> CodexDefaults {
+        lock.lock()
+        defer { lock.unlock() }
+        let stamp = FileStamp(url)
+        if let defaults, defaults.url == url && defaults.stamp == stamp { return defaults.value }
         var defs = CodexDefaults()
-        guard let raw = try? String(contentsOf: GravdexPaths.codexConfigToml, encoding: .utf8) else {
+        defer { defaults = (url, stamp, defs) }
+        guard let raw = try? String(contentsOf: url, encoding: .utf8) else {
             return defs
         }
         var inTable = false
-        for rawLine in raw.split(separator: "\n", omittingEmptySubsequences: false) {
+        for rawLine in raw.split(whereSeparator: \.isNewline) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             if line.isEmpty || line.hasPrefix("#") { continue }
             if line.hasPrefix("[") {
@@ -159,8 +171,20 @@ enum CodexDiscovery {
             guard let eq = line.firstIndex(of: "=") else { continue }
             let key = line[..<eq].trimmingCharacters(in: .whitespaces)
             var val = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
-            if let hash = val.firstIndex(of: "#") {
-                val = val[..<hash].trimmingCharacters(in: .whitespaces)
+            var quote: Character?
+            var escaped = false
+            for index in val.indices {
+                let char = val[index]
+                if escaped { escaped = false; continue }
+                if quote == "\"" && char == "\\" { escaped = true; continue }
+                if let current = quote {
+                    if char == current { quote = nil }
+                } else if char == "\"" || char == "'" {
+                    quote = char
+                } else if char == "#" {
+                    val = val[..<index].trimmingCharacters(in: .whitespaces)
+                    break
+                }
             }
             if val.hasPrefix("\""), val.hasSuffix("\""), val.count >= 2 {
                 val = String(val.dropFirst().dropLast())
@@ -181,25 +205,31 @@ enum CodexDiscovery {
 // MARK: - Workspace Policy Loader
 
 enum PolicyEngine {
-    static func loadPolicy(cwd: String?) -> WorkspacePolicy? {
-        guard let cwd = cwd, !cwd.isEmpty else { return nil }
-        var dir = URL(fileURLWithPath: GravdexFmt.normPath(cwd), isDirectory: true)
-        let fm = FileManager.default
-        for _ in 0..<12 {
-            let candidate = dir.appendingPathComponent(".codex-mcp-policy.json")
-            if fm.isReadableFile(atPath: candidate.path),
-               let data = try? Data(contentsOf: candidate),
-               let pol = try? JSONDecoder().decode(WorkspacePolicy.self, from: data) {
-                return pol
+    static func loadPolicy(cwd: String?, globalURL: URL = GravdexPaths.configDir.appendingPathComponent("codex-mcp-policy.json")) throws -> WorkspacePolicy? {
+        func read(_ url: URL) throws -> [String: Any]? {
+            do {
+                let data = try Data(contentsOf: url)
+                _ = try JSONDecoder().decode(WorkspacePolicy.self, from: data)
+                return try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+                return nil
             }
-            if fm.fileExists(atPath: dir.appendingPathComponent(".git").path) {
-                break
-            }
-            let parent = dir.deletingLastPathComponent()
-            if parent.path == dir.path { break }
-            dir = parent
         }
-        return nil
+        var merged = try read(globalURL) ?? [:]
+        if let cwd, !cwd.isEmpty {
+            var dir = URL(fileURLWithPath: GravdexFmt.normPath(cwd))
+            while true {
+                if let local = try read(dir.appendingPathComponent(".codex-mcp-policy.json")) {
+                    merged.merge(local) { _, new in new }
+                    break
+                }
+                if dir.path == "/" || FileManager.default.fileExists(atPath: dir.appendingPathComponent(".git").path) { break }
+                let parent = dir.deletingLastPathComponent()
+                if parent.path == dir.path || parent.path.isEmpty { break }
+                dir = parent
+            }
+        }
+        return try JSONDecoder().decode(WorkspacePolicy.self, from: JSONSerialization.data(withJSONObject: merged))
     }
 
     static func apply(
@@ -207,9 +237,10 @@ enum PolicyEngine {
         model: String?,
         effort: String?,
         sandbox: String,
-        threadId: String?
+        threadId: String?,
+        globalURL: URL = GravdexPaths.configDir.appendingPathComponent("codex-mcp-policy.json")
     ) throws -> (model: String?, effort: String?, threadId: String?, preventConcurrent: Bool) {
-        guard let pol = loadPolicy(cwd: cwd) else {
+        guard let pol = try loadPolicy(cwd: cwd, globalURL: globalURL) else {
             return (model, effort, threadId, true)
         }
         if pol.codex_disabled == true {
@@ -224,7 +255,7 @@ enum PolicyEngine {
         }
         var effThread = threadId?.trimmingCharacters(in: .whitespaces)
         if effThread?.isEmpty == true { effThread = nil }
-        if let pinned = pol.pinned_thread_id?.trimmingCharacters(in: .whitespaces), !pinned.isEmpty {
+        if pol.use_gravdex_bindings != true, let pinned = pol.pinned_thread_id?.trimmingCharacters(in: .whitespaces), !pinned.isEmpty {
             if effThread == nil {
                 effThread = pinned
             } else if pol.enforce_pinned_thread == true, effThread != pinned {
@@ -233,8 +264,8 @@ enum PolicyEngine {
                 ])
             }
         }
-        let effModel = (model?.isEmpty == false ? model : nil) ?? pol.default_model
-        let effEffort = (effort?.isEmpty == false ? effort : nil) ?? pol.default_reasoning_effort
+        let effModel = (model?.isEmpty == false ? model : nil) ?? (pol.default_model?.isEmpty == false ? pol.default_model : nil)
+        let effEffort = (effort?.isEmpty == false ? effort : nil) ?? (pol.default_reasoning_effort?.isEmpty == false ? pol.default_reasoning_effort : nil)
         return (effModel, effEffort, effThread, pol.prevent_concurrent_writers ?? true)
     }
 }
@@ -242,7 +273,7 @@ enum PolicyEngine {
 // MARK: - Git Audit Helper
 
 enum GitAudit {
-    private static func runGit(_ args: [String], cwd: String) -> (Int32, String) {
+    private static func runGit(_ args: [String], cwd: String, timeout: TimeInterval = 10) -> (Int32, String) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
         p.arguments = args
@@ -252,8 +283,36 @@ enum GitAudit {
         p.standardError = FileHandle.nullDevice
         do {
             try p.run()
+            let timer = DispatchWorkItem {
+                guard p.isRunning else { return }
+                p.terminate()
+                Thread.sleep(forTimeInterval: 0.2)
+                if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
+            defer { timer.cancel() }
+            // A descendant may keep stdout open even after git exits.
+            let deadline = ProcessInfo.processInfo.systemUptime + timeout
+            let fd = outPipe.fileHandleForReading.fileDescriptor
+            var readable = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            var bytes = [UInt8](repeating: 0, count: 32768)
+            var data = Data()
+            var eof = false
+            while true {
+                let ms = Int32(max(0, min(Double(Int32.max), (deadline - ProcessInfo.processInfo.systemUptime) * 1000)))
+                if ms == 0 { break }
+                let ready = poll(&readable, 1, ms)
+                if ready < 0 && errno == EINTR { continue }
+                guard ready > 0 else { break }
+                let n = Darwin.read(fd, &bytes, bytes.count)
+                if n < 0 && errno == EINTR { continue }
+                if n == 0 { eof = true; break }
+                guard n > 0 else { break }
+                data.append(contentsOf: bytes.prefix(n))
+            }
+            try? outPipe.fileHandleForReading.close()
             p.waitUntilExit()
-            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            guard eof else { return (1, "") }
             return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
         } catch {
             return (1, "")
@@ -261,19 +320,19 @@ enum GitAudit {
     }
 
     static func snapshotStatus(cwd: String) -> [String: (status: String, mtime: TimeInterval, size: Int64)]? {
-        let (rcRoot, _) = runGit(["rev-parse", "--is-inside-work-tree"], cwd: cwd)
+        let (rcRoot, root) = runGit(["rev-parse", "--show-toplevel"], cwd: cwd)
         guard rcRoot == 0 else { return nil }
-        let (rc, out) = runGit(["status", "--porcelain=v1", "-uall"], cwd: cwd)
-        guard rc == 0 else { return [:] }
+        let cwd = String(root.dropLast())
+        let (rc, out) = runGit(["status", "--porcelain=v1", "-uall", "-z"], cwd: cwd)
+        guard rc == 0 else { return nil }
         var map: [String: (String, TimeInterval, Int64)] = [:]
         let fm = FileManager.default
-        for line in out.split(separator: "\n") {
-            guard line.count >= 4 else { continue }
+        var entries = out.split(separator: "\0").makeIterator()
+        while let line = entries.next() {
+            guard line.utf8.count > 3 else { continue }
             let st = String(line.prefix(2)).trimmingCharacters(in: .whitespaces)
-            var rel = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
-            if let arrow = rel.range(of: " -> ") {
-                rel = String(rel[arrow.upperBound...])
-            }
+            let rel = String(decoding: line.utf8.dropFirst(3), as: UTF8.self)
+            if st.contains("R") || st.contains("C") { _ = entries.next() }
             let full = URL(fileURLWithPath: cwd).appendingPathComponent(rel).path
             var mtime: TimeInterval = 0
             var size: Int64 = 0
@@ -300,11 +359,15 @@ enum GitAudit {
                 changed.append(ChangedFile(path: path, status: cur.status))
             }
         }
+        let (code, root) = runGit(["rev-parse", "--show-toplevel"], cwd: cwd)
+        guard code == 0 else { return ([], "") }
+        let base = String(root.dropLast())
         for (path, _) in before where after[path] == nil {
-            changed.append(ChangedFile(path: path, status: "D"))
+            changed.append(ChangedFile(path: path, status: FileManager.default.fileExists(atPath: URL(fileURLWithPath: base).appendingPathComponent(path).path) ? "reverted_or_committed" : "D"))
         }
         changed.sort { $0.path < $1.path }
-        let (rcDiff, diffOut) = runGit(["diff", "--stat", "--no-color"], cwd: cwd)
+        guard !changed.isEmpty else { return ([], "") }
+        let (rcDiff, diffOut) = runGit(["--literal-pathspecs", "diff", "--stat", "--no-color", "--"] + changed.map(\.path), cwd: base)
         let stat = rcDiff == 0 ? diffOut.trimmingCharacters(in: .whitespacesAndNewlines) : ""
         return (changed, stat)
     }
@@ -316,12 +379,22 @@ final class JobFileStore {
     let dir: URL
     private let lock = NSLock()
 
+    private var terminalCache: [String: (FileStamp, JobRecord)] = [:]
+    private let pruneQueue = DispatchQueue(label: "Gravdex.prune", qos: .utility)
+
     init(dir: URL = GravdexPaths.jobsDir) {
         self.dir = dir
     }
 
-    func jobURL(_ jobId: String) -> URL {
-        dir.appendingPathComponent("\(jobId).json")
+    static func validID(_ id: String) -> Bool {
+        (1...64).contains(id.utf8.count) && id.utf8.allSatisfy {
+            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
+        }
+    }
+
+    func jobURL(_ jobId: String) throws -> URL {
+        guard Self.validID(jobId) else { throw POSIXError(.EINVAL) }
+        return dir.appendingPathComponent("\(jobId).json")
     }
 
     func writeJob(_ job: JobRecord) {
@@ -331,22 +404,30 @@ final class JobFileStore {
     }
 
     func readJob(_ jobId: String, checkOrphan: Bool = true) -> JobRecord? {
-        guard let data = try? Data(contentsOf: jobURL(jobId)),
+        lock.lock()
+        defer { lock.unlock() }
+        guard let url = try? jobURL(jobId), let stamp = FileStamp(url) else {
+            terminalCache.removeValue(forKey: jobId)
+            return nil
+        }
+        if let cached = terminalCache[jobId], cached.0 == stamp { return cached.1 }
+        guard let data = try? Data(contentsOf: url),
               var job = try? JSONDecoder().decode(JobRecord.self, from: data) else {
             return nil
         }
-        if checkOrphan, job.status == "running", job.server_pid > 1, !GravdexPaths.pidIsAlive(Int32(job.server_pid)) {
+        if checkOrphan, job.status == "running", job.server_pid > 1, !GravdexPaths.pidIsAlive(Int32(clamping: job.server_pid)) {
             job.status = "orphaned"
             job.phase = "failed"
             job.error = "Gravdex process (pid \(job.server_pid)) exited before job finished."
             job.progress_note = "Server exited"
-            writeJob(job)
+            try? GravdexPaths.atomicWriteJSON(job, to: jobURL(jobId))
         }
+        if job.isTerminal { terminalCache[jobId] = (stamp, job) }
         return job
     }
 
     func listJobs(limit: Int = 60) -> [JobRecord] {
-        guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+        guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]) else {
             return []
         }
         var items: [JobRecord] = []
@@ -357,14 +438,27 @@ final class JobFileStore {
             }
         }
         items.sort { $0.started_at_ts > $1.started_at_ts }
-        return Array(items.prefix(limit))
+        return Array(items.prefix(max(0, limit)))
     }
 
     func pruneOld(maxKeep: Int = 150) {
-        let all = listJobs(limit: 500)
-        guard all.count > maxKeep else { return }
-        for old in all.dropFirst(maxKeep) where old.isTerminal {
-            try? FileManager.default.removeItem(at: jobURL(old.job_id))
+        pruneQueue.async {
+            let fm = FileManager.default
+            guard let files = try? fm.contentsOfDirectory(at: self.dir, includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
+            let ordered = files.filter { $0.pathExtension == "json" }.map {
+                ($0, (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast)
+            }.sorted { $0.1 > $1.1 }
+            for (url, _) in ordered.dropFirst(max(0, maxKeep)) {
+                let id = url.deletingPathExtension().lastPathComponent
+                if self.readJob(id)?.isTerminal == true {
+                    try? fm.removeItem(at: url)
+                    self.lock.withLock { _ = self.terminalCache.removeValue(forKey: id) }
+                }
+            }
+            for file in files where file.lastPathComponent.hasSuffix(".events.jsonl") {
+                let job = file.deletingPathExtension().deletingPathExtension().appendingPathExtension("json")
+                if !fm.fileExists(atPath: job.path) { try? fm.removeItem(at: file) }
+            }
         }
     }
 }
@@ -407,6 +501,7 @@ final class TelemetryStore {
             "model": model,
             "reasoning_effort": effort,
             "sandbox": sandbox,
+            "effective_sandbox": sandbox == "read-only" ? "read-only" : "danger-full-access",
             "cwd": cwd,
             "duration_ms": durationMs,
             "prompt_preview": String(promptPreview.prefix(240)),
@@ -420,64 +515,52 @@ final class TelemetryStore {
         if let tok = tokenUsage { rec["token_usage"] = tok.toDict() }
         if let err = error { rec["error"] = err }
 
-        guard let data = try? JSONSerialization.data(withJSONObject: rec),
-              var line = String(data: data, encoding: .utf8) else { return }
-        line += "\n"
-        lock.lock()
-        defer { lock.unlock() }
-        try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if let fh = try? FileHandle(forWritingTo: fileURL) {
-            fh.seekToEndOfFile()
-            fh.write(Data(line.utf8))
-            try? fh.close()
-        } else {
-            try? Data(line.utf8).write(to: fileURL)
-        }
+        guard let data = try? JSONSerialization.data(withJSONObject: rec) else { return }
+        lock.withLock { try? records.append(data, to: fileURL, maximum: 2000) }
     }
+
+    private let records = LineCache<[String: Any]> { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+    private var cached: (stamp: FileStamp?, day: String, limit: Int, stats: TelemetryStats, history: [JobRecord])?
 
     func clear() -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        let count = loadRawRecordsLocked().count
-        try? FileManager.default.removeItem(at: fileURL)
-        return count
-    }
-
-    private func loadRawRecordsLocked() -> [[String: Any]] {
-        guard let text = try? String(contentsOf: fileURL, encoding: .utf8) else { return [] }
-        var out: [[String: Any]] = []
-        for line in text.split(separator: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { continue }
-            if let data = trimmed.data(using: .utf8),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                out.append(obj)
-            }
+        lock.withLock {
+            (try? GravdexPaths.withFileLock(url: fileURL) {
+                let count = try records.read(fileURL).count
+                try? FileManager.default.removeItem(at: fileURL)
+                cached = nil
+                return count
+            }) ?? 0
         }
-        return out
     }
 
     func computeStatsAndHistory(limit: Int = 60) -> (TelemetryStats, [JobRecord]) {
         lock.lock()
-        let raw = loadRawRecordsLocked()
-        lock.unlock()
+        defer { lock.unlock() }
+        let stamp = FileStamp(fileURL)
+        let now = Date()
+        let today = GravdexFmt.todayString(now)
+        if let cached, cached.stamp == stamp, cached.day == today, cached.limit == limit { return (cached.stats, cached.history) }
+        let raw = stamp == nil ? [] : (try? GravdexPaths.withFileLock(url: fileURL) { try records.read(fileURL) }) ?? []
 
         var stats = TelemetryStats()
-        let today = GravdexFmt.todayString()
         var durations: [Int] = []
         var modelMap: [String: (calls: Int, tokens: Int, efforts: [String: Int])] = [:]
 
         // Build last 7 calendar days
-        let cal = Calendar.current
+        let cal = Calendar(identifier: .gregorian)
         let dfDate = DateFormatter()
+        dfDate.locale = Locale(identifier: "en_US_POSIX")
+        dfDate.calendar = cal
         dfDate.dateFormat = "yyyy-MM-dd"
         let dfShort = DateFormatter()
+        dfShort.locale = Locale(identifier: "en_US_POSIX")
+        dfShort.calendar = cal
         dfShort.dateFormat = "MM-dd"
         var dayKeys: [String] = []
         var dayLabels: [String: String] = [:]
         var dayBuckets: [String: (calls: Int, tokens: Int, failed: Int)] = [:]
         for offset in stride(from: -6, through: 0, by: 1) {
-            if let d = cal.date(byAdding: .day, value: offset, to: Date()) {
+            if let d = cal.date(byAdding: .day, value: offset, to: now) {
                 let k = dfDate.string(from: d)
                 dayKeys.append(k)
                 dayLabels[k] = dfShort.string(from: d)
@@ -485,6 +568,10 @@ final class TelemetryStore {
             }
         }
 
+        func add(_ lhs: Int, _ rhs: Int) -> Int {
+            let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+            return overflow ? Int.max : sum
+        }
         for r in raw {
             stats.totalCalls += 1
             let st = (r["status"] as? String) ?? "completed"
@@ -496,15 +583,15 @@ final class TelemetryStore {
 
             let tok = TokenUsage.fromAny(r["token_usage"])
             let totTok = tok?.total_tokens ?? 0
-            stats.totalTokens += totTok
-            stats.inputTokens += tok?.input_tokens ?? 0
-            stats.cachedInputTokens += tok?.cached_input_tokens ?? 0
-            stats.outputTokens += tok?.output_tokens ?? 0
-            stats.reasoningOutputTokens += tok?.reasoning_output_tokens ?? 0
+            stats.totalTokens = add(stats.totalTokens, totTok)
+            stats.inputTokens = add(stats.inputTokens, tok?.input_tokens ?? 0)
+            stats.cachedInputTokens = add(stats.cachedInputTokens, tok?.cached_input_tokens ?? 0)
+            stats.outputTokens = add(stats.outputTokens, tok?.output_tokens ?? 0)
+            stats.reasoningOutputTokens = add(stats.reasoningOutputTokens, tok?.reasoning_output_tokens ?? 0)
 
             if var bucket = dayBuckets[dateStr] {
                 bucket.calls += 1
-                bucket.tokens += totTok
+                bucket.tokens = add(bucket.tokens, totTok)
                 if st != "completed" { bucket.failed += 1 }
                 dayBuckets[dateStr] = bucket
             }
@@ -514,13 +601,13 @@ final class TelemetryStore {
             let eff = (r["reasoning_effort"] as? String) ?? ""
             var mb = modelMap[mKey] ?? (0, 0, [:])
             mb.calls += 1
-            mb.tokens += totTok
+            mb.tokens = add(mb.tokens, totTok)
             if !eff.isEmpty { mb.efforts[eff, default: 0] += 1 }
             modelMap[mKey] = mb
         }
 
         if !durations.isEmpty {
-            let sum = durations.reduce(0, +)
+            let sum = durations.reduce(0, add)
             stats.avgDurationMs = sum / durations.count
             let sorted = durations.sorted()
             let p95Idx = min(sorted.count - 1, max(0, Int(ceil(Double(sorted.count) * 0.95)) - 1))
@@ -538,12 +625,13 @@ final class TelemetryStore {
         }.sorted { $0.calls > $1.calls }
 
         var hist: [JobRecord] = []
-        for r in raw.reversed().prefix(limit) {
-            let jid = (r["job_id"] as? String) ?? (r["call_id"] as? String) ?? UUID().uuidString.prefix(8).lowercased()
+        for r in raw.reversed().prefix(max(0, limit)) {
+            let jid = (r["job_id"] as? String) ?? (r["call_id"] as? String) ?? GravdexFmt.stableID((try? JSONSerialization.data(withJSONObject: r, options: [.sortedKeys])) ?? Data())
             let tsIso = (r["timestamp"] as? String) ?? ""
             let tsEpoch = GravdexFmt.parseISO(tsIso)?.timeIntervalSince1970 ?? 0
-            let stepsArr: [JobStep] = ((r["steps"] as? [[String: Any]]) ?? []).map {
-                JobStep(ts: ($0["ts"] as? String) ?? "", kind: ($0["kind"] as? String) ?? "step", label: ($0["label"] as? String) ?? "")
+            let stepsArr: [JobStep] = ((r["steps"] as? [[String: Any]]) ?? []).enumerated().map { index, step in
+                JobStep(step_id: step["step_id"] as? String ?? "\(jid)-\(index)", ts: step["ts"] as? String ?? "",
+                        kind: step["kind"] as? String ?? "step", label: step["label"] as? String ?? "")
             }
             let filesArr: [ChangedFile] = ((r["changed_files"] as? [[String: Any]]) ?? []).map {
                 ChangedFile(path: ($0["path"] as? String) ?? "", status: ($0["status"] as? String) ?? "M")
@@ -558,6 +646,7 @@ final class TelemetryStore {
                     phase: st == "completed" ? "completed" : "failed",
                     cwd: (r["cwd"] as? String) ?? "",
                     sandbox: (r["sandbox"] as? String) ?? "",
+                    effective_sandbox: r["effective_sandbox"] as? String,
                     model: (r["model"] as? String) ?? "unknown",
                     reasoning_effort: (r["reasoning_effort"] as? String) ?? "",
                     service_tier: nil,
@@ -582,6 +671,7 @@ final class TelemetryStore {
                 )
             )
         }
+        cached = (stamp, today, limit, stats, hist)
         return (stats, hist)
     }
 }
@@ -613,21 +703,34 @@ final class BindingStore {
     func loadDocument() -> BindingsDocument {
         lock.lock()
         defer { lock.unlock() }
-        return loadDocLocked()
+        return (try? loadDocLocked()) ?? BindingsDocument()
     }
 
-    private func loadDocLocked() -> BindingsDocument {
-        if let data = try? Data(contentsOf: bindingsURL),
-           let doc = try? JSONDecoder().decode(BindingsDocument.self, from: data) {
+    private var cachedDoc: (FileStamp, BindingsDocument)?
+
+    private func loadDocLocked() throws -> BindingsDocument {
+        let stamp = FileStamp(bindingsURL)
+        if let cachedDoc, cachedDoc.0 == stamp { return cachedDoc.1 }
+        do {
+            let doc = try JSONDecoder().decode(BindingsDocument.self, from: Data(contentsOf: bindingsURL))
+            if let stamp { cachedDoc = (stamp, doc) }
             return doc
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+            return BindingsDocument()
+        } catch {
+            NSLog("Gravdex: 读取连线失败 %@", error.localizedDescription)
+            throw error
         }
-        return BindingsDocument()
     }
 
-    private func saveDocLocked(_ doc: BindingsDocument) {
-        var copy = doc
-        copy.updated_at = GravdexFmt.nowISO()
-        try? GravdexPaths.atomicWriteJSON(copy, to: bindingsURL)
+    private func editDocument<T>(_ changes: (inout BindingsDocument) -> T) throws -> T {
+        try GravdexPaths.withFileLock(url: bindingsURL) {
+            var doc = try loadDocLocked()
+            let result = changes(&doc)
+            doc.updated_at = GravdexFmt.nowISO()
+            try GravdexPaths.atomicWriteJSON(doc, to: bindingsURL)
+            return result
+        }
     }
 
     func upsertBinding(
@@ -639,74 +742,74 @@ final class BindingStore {
         model: String?,
         effort: String?,
         enabled: Bool = true
-    ) -> SessionBinding {
+    ) throws -> SessionBinding {
         lock.lock()
         defer { lock.unlock() }
-        var doc = loadDocLocked()
-        let normCwd = GravdexFmt.normPath(cwd)
-        let now = GravdexFmt.nowISO()
-        var result: SessionBinding
-        if let idx = doc.bindings.firstIndex(where: { $0.agy_conversation_id == agyId }) {
-            var b = doc.bindings[idx]
-            b.codex_thread_id = codexId
-            if !agyTitle.isEmpty { b.agy_title = agyTitle }
-            if !codexTitle.isEmpty { b.codex_title = codexTitle }
-            if !normCwd.isEmpty { b.cwd = normCwd }
-            if let m = model { b.model = m }
-            if let e = effort { b.reasoning_effort = e }
-            b.enabled = enabled
-            b.updated_at = now
-            doc.bindings[idx] = b
-            result = b
-        } else {
-            result = SessionBinding(
-                id: "wire-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased())",
-                agy_conversation_id: agyId,
-                agy_title: agyTitle.isEmpty ? String(agyId.prefix(8)) : agyTitle,
-                codex_thread_id: codexId,
-                codex_title: codexTitle.isEmpty ? String(codexId.prefix(8)) : codexTitle,
-                cwd: normCwd,
-                model: model,
-                reasoning_effort: effort,
-                enabled: enabled,
-                created_at: now,
-                updated_at: now,
-                last_activity_at: nil,
-                message_count: 0
-            )
-            doc.bindings.insert(result, at: 0)
-        }
-        if enabled {
-            doc.disabled_conversations.removeAll { $0 == agyId }
-        }
-        saveDocLocked(doc)
-        return result
-    }
-
-    func deleteBinding(id: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        var doc = loadDocLocked()
-        doc.bindings.removeAll { $0.id == id }
-        saveDocLocked(doc)
-    }
-
-    func setConversationDisabled(agyId: String, disabled: Bool) {
-        lock.lock()
-        defer { lock.unlock() }
-        var doc = loadDocLocked()
-        if disabled {
-            if !doc.disabled_conversations.contains(agyId) {
-                doc.disabled_conversations.append(agyId)
+        return try editDocument { doc in
+            let normCwd = GravdexFmt.normPath(cwd)
+            let now = GravdexFmt.nowISO()
+            var result: SessionBinding
+            if let idx = doc.bindings.firstIndex(where: { $0.agy_conversation_id == agyId }) {
+                var b = doc.bindings[idx]
+                b.codex_thread_id = codexId
+                if !agyTitle.isEmpty { b.agy_title = agyTitle }
+                if !codexTitle.isEmpty { b.codex_title = codexTitle }
+                if !normCwd.isEmpty { b.cwd = normCwd }
+                if let m = model { b.model = m.isEmpty ? nil : m }
+                if let e = effort { b.reasoning_effort = e.isEmpty ? nil : e }
+                b.enabled = enabled
+                b.updated_at = now
+                doc.bindings[idx] = b
+                result = b
+            } else {
+                result = SessionBinding(
+                    id: "wire-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased())",
+                    agy_conversation_id: agyId,
+                    agy_title: agyTitle.isEmpty ? String(agyId.prefix(8)) : agyTitle,
+                    codex_thread_id: codexId,
+                    codex_title: codexTitle.isEmpty ? String(codexId.prefix(8)) : codexTitle,
+                    cwd: normCwd,
+                    model: model?.isEmpty == true ? nil : model,
+                    reasoning_effort: effort?.isEmpty == true ? nil : effort,
+                    enabled: enabled,
+                    created_at: now,
+                    updated_at: now,
+                    last_activity_at: nil,
+                    message_count: 0
+                )
+                doc.bindings.insert(result, at: 0)
             }
-        } else {
-            doc.disabled_conversations.removeAll { $0 == agyId }
+            if enabled {
+                doc.disabled_conversations.removeAll { $0 == agyId }
+            }
+            return result
         }
-        for i in doc.bindings.indices where doc.bindings[i].agy_conversation_id == agyId {
-            doc.bindings[i].enabled = !disabled
-            doc.bindings[i].updated_at = GravdexFmt.nowISO()
+    }
+
+    func deleteBinding(id: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try editDocument { doc in
+            doc.bindings.removeAll { $0.id == id }
         }
-        saveDocLocked(doc)
+    }
+
+    func setConversationDisabled(agyId: String, disabled: Bool) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try editDocument { doc in
+            if disabled {
+                if !doc.disabled_conversations.contains(agyId) {
+                    doc.disabled_conversations.append(agyId)
+                }
+            } else {
+                doc.disabled_conversations.removeAll { $0 == agyId }
+            }
+            for i in doc.bindings.indices where doc.bindings[i].agy_conversation_id == agyId {
+                doc.bindings[i].enabled = !disabled
+                doc.bindings[i].updated_at = GravdexFmt.nowISO()
+            }
+        }
     }
 
     private func inferRecentAgyId(forCwd normCwd: String) -> String? {
@@ -719,12 +822,12 @@ final class BindingStore {
             return nil
         }
         let ts = (entry["updated_at_ts"] as? Double) ?? 0
-        if ts > 0 && (Date().timeIntervalSince1970 - ts) > 300 { return nil }
+        if ts <= 0 || (Date().timeIntervalSince1970 - ts) > 300 { return nil }
         return cid.isEmpty ? nil : cid
     }
 
     func resolveBinding(agyId: String? = nil, cwd: String? = nil) throws -> SessionBinding? {
-        let doc = loadDocument()
+        let doc = try lock.withLock { try loadDocLocked() }
         let norm = GravdexFmt.normPath(cwd ?? "")
         if !norm.isEmpty && doc.disabled_workspaces.map(GravdexFmt.normPath).contains(norm) {
             throw NSError(domain: "GravdexBinding", code: 403, userInfo: [
@@ -744,22 +847,54 @@ final class BindingStore {
                         NSLocalizedDescriptionKey: "Gravdex: 会话连线「\(wire.agy_title) → \(wire.codex_title)」已暂停。",
                     ])
                 }
+                if !norm.isEmpty && !wire.cwd.isEmpty && GravdexFmt.normPath(wire.cwd) != norm { return nil }
                 return wire
             }
         }
-        if !norm.isEmpty {
+        if agyId == nil && !norm.isEmpty {
             let matches = doc.bindings.filter { $0.enabled && GravdexFmt.normPath($0.cwd) == norm }
-            if let first = matches.first { return first }
+            return matches.max {
+                let lhs = $0.last_activity_at ?? $0.updated_at ?? ""
+                let rhs = $1.last_activity_at ?? $1.updated_at ?? ""
+                if let a = GravdexFmt.parseISO(lhs), let b = GravdexFmt.parseISO(rhs) { return a < b }
+                return lhs < rhs
+            }
         }
         return nil
     }
 
+    private var projectFiles: (FileStamp, [URL])?
+    private var projectCache: [URL: (FileStamp, String, String, String)] = [:]
+    private var sessionCache: (FileStamp, [[String: Any]])?
+
+    private func sessionRows() -> [[String: Any]] {
+        lock.withLock {
+            guard let stamp = FileStamp(agySessionsURL) else { return [] }
+            if let sessionCache, sessionCache.0 == stamp { return sessionCache.1 }
+            guard let data = try? Data(contentsOf: agySessionsURL),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rows = root["conversations"] as? [[String: Any]] else { return [] }
+            sessionCache = (stamp, rows)
+            return rows
+        }
+    }
+
     func loadProjects() -> [String: (name: String, path: String)] {
+        lock.lock()
+        defer { lock.unlock() }
         var out: [String: (String, String)] = [:]
-        guard let files = try? FileManager.default.contentsOfDirectory(at: projectsDir, includingPropertiesForKeys: nil) else {
-            return out
+        guard let stamp = FileStamp(projectsDir) else { return out }
+        let files: [URL]
+        if let projectFiles, projectFiles.0 == stamp { files = projectFiles.1 }
+        else {
+            files = (try? FileManager.default.contentsOfDirectory(at: projectsDir, includingPropertiesForKeys: nil)) ?? []
+            projectFiles = (stamp, files)
+            let live = Set(files)
+            projectCache = projectCache.filter { live.contains($0.key) }
         }
         for f in files where f.pathExtension == "json" {
+            guard let fileStamp = FileStamp(f) else { continue }
+            if let hit = projectCache[f], hit.0 == fileStamp { out[hit.1] = (hit.2, hit.3); continue }
             guard let data = try? Data(contentsOf: f),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
             let pid = (obj["id"] as? String) ?? f.deletingPathExtension().lastPathComponent
@@ -772,7 +907,7 @@ final class BindingStore {
                     let rawUri = (gf["folderUri"] as? String) ?? (gf["path"] as? String) ?? ""
                     let uri = rawUri.removingPercentEncoding ?? rawUri
                     if uri.hasPrefix("file://") {
-                        ws = String(uri.dropFirst("file://".count))
+                        ws = URL(string: rawUri)?.path ?? ""
                         break
                     } else if !uri.isEmpty {
                         ws = uri
@@ -780,13 +915,15 @@ final class BindingStore {
                     }
                 }
             }
-            out[pid] = (name.isEmpty ? GravdexFmt.projectName(ws) : name, ws)
+            let label = name.isEmpty ? GravdexFmt.projectName(ws) : name
+            projectCache[f] = (fileStamp, pid, label, ws)
+            out[pid] = (label, ws)
         }
         return out
     }
 
-    func listAgySessions() -> [AgySession] {
-        let doc = loadDocument()
+    func listAgySessions(document: BindingsDocument? = nil) -> [AgySession] {
+        let doc = document ?? loadDocument()
         let projects = loadProjects()
         let disabledSet = Set(doc.disabled_conversations)
         var byAgy: [String: SessionBinding] = [:]
@@ -795,35 +932,39 @@ final class BindingStore {
         var seen = Set<String>()
         var result: [AgySession] = []
 
-        if let data = try? Data(contentsOf: agySessionsURL),
-           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let arr = root["conversations"] as? [[String: Any]] {
-            for item in arr {
-                let cid = ((item["id"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
-                if cid.isEmpty || seen.contains(cid) { continue }
-                seen.insert(cid)
-                let pid = (item["project_id"] as? String) ?? ""
-                let proj = projects[pid]
-                let ws = ((item["workspace_path"] as? String) ?? "").isEmpty ? (proj?.path ?? "") : ((item["workspace_path"] as? String) ?? "")
-                let pname = ((item["project_name"] as? String) ?? "").isEmpty ? (proj?.name ?? GravdexFmt.projectName(ws)) : ((item["project_name"] as? String) ?? "")
-                let title = ((item["title"] as? String) ?? "").isEmpty ? ((item["summary"] as? String) ?? String(cid.prefix(8))) : ((item["title"] as? String) ?? "")
-                let wire = byAgy[cid]
-                result.append(
-                    AgySession(
-                        id: cid,
-                        title: title,
-                        summary: (item["summary"] as? String) ?? "",
-                        project_id: pid,
-                        project_name: pname.isEmpty ? "工作区" : pname,
-                        workspace_path: ws,
-                        run_state: (item["run_state"] as? String) ?? "RUN_STATE_IDLE",
-                        update_time: (item["update_time"] as? String) ?? "",
-                        disabled: disabledSet.contains(cid),
-                        binding_id: wire?.id,
-                        codex_thread_id: wire?.codex_thread_id
-                    )
-                )
+        for item in sessionRows() {
+            let cid = ((item["id"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
+            if cid.isEmpty || seen.contains(cid) { continue }
+            seen.insert(cid)
+            let pid = (item["project_id"] as? String) ?? ""
+            let proj = projects[pid]
+            let ws = ((item["workspace_path"] as? String) ?? "").isEmpty ? (proj?.path ?? "") : ((item["workspace_path"] as? String) ?? "")
+            let pname = ((item["project_name"] as? String) ?? "").isEmpty ? (proj?.name ?? GravdexFmt.projectName(ws)) : ((item["project_name"] as? String) ?? "")
+            let wire = byAgy[cid]
+            let rawTitle = (item["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let summary = item["summary"] as? String ?? ""
+            let wireTitle = wire?.agy_title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let title: String
+            if (rawTitle.isEmpty || rawTitle == pname), !wireTitle.isEmpty, wireTitle != pname {
+                title = wireTitle
+            } else {
+                title = rawTitle.isEmpty ? summary.trimmingCharacters(in: .whitespacesAndNewlines) : rawTitle
             }
+            result.append(
+                AgySession(
+                    id: cid,
+                    title: title.isEmpty ? String(cid.prefix(8)) : title,
+                    summary: summary,
+                    project_id: pid,
+                    project_name: pname.isEmpty ? "工作区" : pname,
+                    workspace_path: ws,
+                    run_state: (item["run_state"] as? String) ?? "RUN_STATE_IDLE",
+                    update_time: (item["update_time"] as? String) ?? "",
+                    disabled: disabledSet.contains(cid),
+                    binding_id: wire?.id,
+                    codex_thread_id: wire?.codex_thread_id
+                )
+            )
         }
 
         for b in doc.bindings where !seen.contains(b.agy_conversation_id) {
@@ -878,44 +1019,27 @@ final class BindingStore {
         )
         lock.lock()
         defer { lock.unlock() }
-        if let data = try? JSONEncoder().encode(msg), var line = String(data: data, encoding: .utf8) {
-            line += "\n"
-            try? FileManager.default.createDirectory(at: messagesURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if let fh = try? FileHandle(forWritingTo: messagesURL) {
-                fh.seekToEndOfFile()
-                fh.write(Data(line.utf8))
-                try? fh.close()
-            } else {
-                try? Data(line.utf8).write(to: messagesURL)
-            }
+        if let data = try? JSONEncoder().encode(msg) {
+            try? messages.append(data, to: messagesURL, maximum: 1000)
         }
         if let bid = bindingId {
-            var doc = loadDocLocked()
-            if let idx = doc.bindings.firstIndex(where: { $0.id == bid }) {
-                doc.bindings[idx].last_activity_at = msg.ts
-                doc.bindings[idx].message_count = (doc.bindings[idx].message_count ?? 0) + 1
-                saveDocLocked(doc)
+            try? editDocument { doc in
+                if let idx = doc.bindings.firstIndex(where: { $0.id == bid }) {
+                    doc.bindings[idx].last_activity_at = msg.ts
+                    doc.bindings[idx].message_count = (doc.bindings[idx].message_count ?? 0) + 1
+                }
             }
         }
         return msg
     }
 
     func listMessages(bindingId: String? = nil, limit: Int = 100) -> [BridgeMessage] {
-        guard let text = try? String(contentsOf: messagesURL, encoding: .utf8) else { return [] }
-        let dec = JSONDecoder()
-        var out: [BridgeMessage] = []
-        for line in text.split(separator: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { continue }
-            if let data = trimmed.data(using: .utf8),
-               let msg = try? dec.decode(BridgeMessage.self, from: data) {
-                if let bid = bindingId, msg.binding_id != bid { continue }
-                out.append(msg)
-            }
+        lock.withLock {
+            let all = (try? GravdexPaths.withFileLock(url: messagesURL) { try messages.read(messagesURL) }) ?? []
+            let selected = bindingId.map { id in all.filter { $0.binding_id == id } } ?? all
+            return Array(selected.suffix(max(0, limit)))
         }
-        if out.count > limit {
-            return Array(out.suffix(limit))
-        }
-        return out
     }
+
+    private let messages = LineCache<BridgeMessage> { try? JSONDecoder().decode(BridgeMessage.self, from: $0) }
 }

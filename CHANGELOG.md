@@ -2,6 +2,27 @@
 
 All notable changes to `antigravity-codex-mcp` will be documented in this file.
 
+## [4.1.0] - 2026-12-04
+
+### Added
+- **SwiftPM Architecture & Automated Swift Testing Suite (`swift/Package.swift`, `swift/Sources/GravdexCore/`, `swift/Tests/GravdexTests/`)**: Refactored the pure Swift codebase into testable `GravdexCore` + thin `Gravdex` executable with 19 automated tests across 5 suites covering models, storage, concurrency, POSIX `flock` multi-process safety, HTTP/1.1 Keep-Alive & chunked framing, DNS-rebinding security, `EVFILT_VNODE` watcher, cancel/shutdown lifecycle, WCAG AA contrast, and offscreen Retina topology wire rendering.
+- **APFS Zero-Downtime Atomic Installer (`swift/SwapBundles.swift`, `swift/build_gravdex.sh`)**: Replaces `/Applications/Gravdex.app` atomically via `renameatx_np(..., RENAME_SWAP)` with strict signature verification and automatic rollback on failure.
+- **Dynamic Official Quota Windows & Pro Reset Credits**: Derives quota card labels from the live `windowDurationMins` returned by OpenAI's official RPC (`5 小时额度` / `周额度 (7 天)` / `N 天额度`) and surfaces `reset_credits_available` when present.
+
+### Performance (Verified Before vs. After)
+- **Idle CPU**: **`23.3%` → `0.0%`** (0.00s CPU over 4–5s settled idle) by pausing `ParticleOrbView` and `TopologyStudioView` `TimelineView` when idle/hidden/reduced-motion/low-power, bucketing orb strokes into 3 `Path`s, moving `refreshLocalState()` off `@MainActor` with `Equatable` no-op guards (`0 objectWillChange` on unchanged snapshots), and switching hidden idle polling to 60s.
+- **Process Telemetry (`proc_pidinfo`)**: **`1.92 ms` (`/bin/ps`) → `0.61 µs`** (**~3,199× faster**).
+- **Telemetry Hot Read (`LineCache`)**: **`108.2 ms` (cold full JSONL scan) → `3.85 µs`** (**~28,000×–29,800× faster**) with `(inode, mtime_ns, size)` incremental tail caching and automatic log compaction.
+- **Zero-Alloc ISO-8601 Parsing**: **`449 µs` (`ISO8601DateFormatter`) → `0.21–0.24 µs`** (**~1,900×–2,130× faster**).
+- **HTTP `/api/runtime` Latency**: **`10.10 ms` → `0.147 ms` (Keep-Alive, 68.7× faster)** / **`0.466 ms` (fresh connection, 21.7× faster)**.
+- **Zero-Polling `--wait` Wakeup**: Replaced 4Hz `usleep` polling (250ms) with kernel `kqueue` `EVFILT_VNODE` watching (`0.11 ms` write-to-wakeup, `1.7 ms` end-to-end CLI output).
+- **CLI Hook Latency**: `--hook-no-poll` median **`16.52 ms` (max `72.72 ms`) → `7.92 ms` (max `9.06 ms`)**.
+
+### Fixed
+- **Window Close Crash & Single-Instance Lifecycle**: Fixed `NSWindow.isReleasedWhenClosed = false` + `windowShouldClose` hide-to-menu-bar crash (`SIGSEGV`), added `DistributedNotificationCenter` single-instance reopen, multi-screen frame clamping, `NSWorkspace.willPowerOffNotification` clean shutdown, and `UNUserNotificationCenter` bundle safety.
+- **Backend Reliability & Security**: Added `SIGPIPE` ignore + `SO_NOSIGPIPE`, `FD_CLOEXEC`, fail-closed `Origin` (`null` / cross-origin → `403`) & `Host` DNS-rebinding guards, `limit`/`timeout_sec` bounds clamping, POSIX `flock` + `O_APPEND` multi-process JSONL safety, `GitAudit` pipe-deadlock + `--show-toplevel` + `-z` + `reverted_or_committed` fixes, fail-closed `PolicyEngine`, cross-project/cross-conversation binding isolation, `job_id` path traversal rejection, and expanded secret redaction.
+- **Topology Wire & Visual Polish**: Fixed SwiftUI `anchorPreference` clobbering (`transformAnchorPreference`) so luminous Bezier wires accurately connect port-dot centers across Dark Mode, Light Mode, and `940×640`; fixed `MenuBarPopoverView` Dark/Light theme sync and model truncation; fixed `StatusPill` `strokeBorder` edge clipping; unified WCAG AA ≥ 4.5:1 Dark & Light semantic palettes, comma-free PIDs, Chinese job status labels, and clean Markdown previews.
+
 ## [4.0.0] - 2026-12-04
 
 ### Added

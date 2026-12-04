@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Reproducible zero-dependency Pure Swift builder for /Applications/Gravdex.app (v4.0.0)
+# Reproducible zero-dependency Pure Swift builder for /Applications/Gravdex.app (v4.1.0)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Gravdex"
+CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 BUNDLE_ID="com.fangliang.gravdex"
-VERSION="4.0.0"
+VERSION="4.1.0"
 BUILD_DIR="$ROOT/swift/build"
 APP_BUNDLE="$BUILD_DIR/${APP_NAME}.app"
 INSTALL_DEST="/Applications/${APP_NAME}.app"
@@ -13,7 +14,7 @@ INSTALL_DEST="/Applications/${APP_NAME}.app"
 echo "==> Generating Retina App Icon (.icns)..."
 rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR/Gravdex.iconset"
-PNG_1024="$ROOT/macos/assets/AppIcon-1024.png"
+PNG_1024="$BUILD_DIR/AppIcon-1024.png"
 swift "$ROOT/macos/generate_icon.swift" "$PNG_1024"
 
 for sz in 16 32 128 256 512; do
@@ -26,19 +27,10 @@ iconutil -c icns "$BUILD_DIR/Gravdex.iconset" -o "$BUILD_DIR/Gravdex.icns"
 echo "==> Compiling 100% Pure Swift single binary (${APP_NAME} v${VERSION})..."
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
-swiftc -O -parse-as-library \
-  -target arm64-apple-macos13.0 \
-  -framework AppKit \
-  -framework SwiftUI \
-  -framework UserNotifications \
-  "$ROOT/swift/Sources/Gravdex/Models.swift" \
-  "$ROOT/swift/Sources/Gravdex/Stores.swift" \
-  "$ROOT/swift/Sources/Gravdex/CodexEngine.swift" \
-  "$ROOT/swift/Sources/Gravdex/MCPServer.swift" \
-  "$ROOT/swift/Sources/Gravdex/CLISubcommands.swift" \
-  "$ROOT/swift/Sources/Gravdex/CanvasComponents.swift" \
-  "$ROOT/swift/Sources/Gravdex/TopologyView.swift" \
-  "$ROOT/swift/Sources/Gravdex/Views.swift" \
+swiftc -O -parse-as-library -emit-library -static -emit-module -module-name GravdexCore \
+  -emit-module-path "$BUILD_DIR/GravdexCore.swiftmodule" "$ROOT"/swift/Sources/GravdexCore/*.swift \
+  -target "$(uname -m)-apple-macos13.0" -o "$BUILD_DIR/libGravdexCore.a"
+swiftc -O -parse-as-library -target "$(uname -m)-apple-macos13.0" -I "$BUILD_DIR" -L "$BUILD_DIR" -lGravdexCore \
   "$ROOT/swift/Sources/Gravdex/AppMain.swift" \
   -o "$APP_BUNDLE/Contents/MacOS/${APP_NAME}"
 
@@ -49,6 +41,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>CFBundleName</key>
   <string>${APP_NAME}</string>
   <key>CFBundleDisplayName</key>
@@ -81,13 +75,28 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 EOF
 
 echo "==> Ad-hoc code signing ${APP_NAME}.app..."
-codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null
+codesign --force --deep --sign "$CODESIGN_IDENTITY" "$APP_BUNDLE" >/dev/null
 
 if [[ "${1:-}" == "--install" ]]; then
   echo "==> Installing to ${INSTALL_DEST}..."
-  rm -rf "$INSTALL_DEST"
-  cp -R "$APP_BUNDLE" "$INSTALL_DEST"
-  codesign --force --deep --sign - "$INSTALL_DEST" >/dev/null
+  staging="/Applications/.Gravdex.app.staging.$$"
+  mkdir "$staging"
+  trap 'rm -rf "$staging"' EXIT
+  ditto "$APP_BUNDLE" "$staging"
+  codesign --force --deep --sign "$CODESIGN_IDENTITY" "$staging"
+  codesign --verify --deep --strict "$staging"
+  if [[ -e "$INSTALL_DEST" ]]; then
+    # After the atomic exchange, staging holds the previous signed bundle.
+    swift "$ROOT/swift/SwapBundles.swift" "$staging" "$INSTALL_DEST"
+    if ! codesign --verify --deep --strict "$INSTALL_DEST"; then
+      trap - EXIT
+      swift "$ROOT/swift/SwapBundles.swift" "$staging" "$INSTALL_DEST"
+      rm -rf "$staging"
+      exit 1
+    fi
+  else
+    mv "$staging" "$INSTALL_DEST"
+  fi
   echo "==> Installed cleanly: ${INSTALL_DEST}"
 fi
 

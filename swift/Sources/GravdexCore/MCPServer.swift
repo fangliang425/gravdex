@@ -156,15 +156,34 @@ enum MCPDispatcher {
         let model = (res["model"] as? String) ?? "unknown"
         let effort = (res["reasoning_effort"] as? String) ?? "default"
         let tier = (res["service_tier"] as? String) ?? ""
-        let sandbox = (res["sandbox"] as? String) ?? "unknown"
+        let sandbox = (res["effective_sandbox"] as? String) ?? (res["sandbox"] as? String) ?? "unknown"
         let tid = (res["thread_id"] as? String) ?? "none"
         let tierPart = tier.isEmpty ? "" : " | Tier: \(tier)"
-        return "[Codex Model: \(model) | Reasoning: \(effort)\(tierPart) | Sandbox: \(sandbox) | Thread: \(tid)]"
+        return "[Codex Model: \(model) | Reasoning: \(effort)\(tierPart) | effective_sandbox: \(sandbox) | Thread: \(tid)]"
+    }
+
+    static func process(data: Data, engine: CodexEngine) -> Any? {
+        func error(_ code: Int) -> [String: Any] {
+            ["jsonrpc": "2.0", "id": NSNull(), "error": ["code": code, "message": code == -32700 ? "Parse error" : "Invalid Request"]]
+        }
+        guard let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else { return error(-32700) }
+        func single(_ value: Any) -> [String: Any]? {
+            guard let msg = value as? [String: Any], msg["jsonrpc"] as? String == "2.0",
+                  msg["method"] is String || (msg["id"] != nil && (msg["result"] != nil || msg["error"] != nil)) else { return error(-32600) }
+            return handleMessage(engine: engine, message: msg).response
+        }
+        if let items = object as? [Any] {
+            guard !items.isEmpty else { return error(-32600) }
+            let responses = items.compactMap(single)
+            return responses.isEmpty ? nil : responses
+        }
+        return single(object)
     }
 
     static func handleMessage(engine: CodexEngine, message: [String: Any]) -> (statusCode: Int, response: [String: Any]?) {
         let method = (message["method"] as? String) ?? ""
         let params = (message["params"] as? [String: Any]) ?? [:]
+        if message["method"] == nil, message["result"] != nil || message["error"] != nil { return (202, nil) }
         guard let reqId = message["id"] else {
             // Notification (e.g. notifications/initialized) -> HTTP 202 / no stdio reply
             return (202, nil)
@@ -182,7 +201,7 @@ enum MCPDispatcher {
         case "initialize":
             let proto = (params["protocolVersion"] as? String) ?? "2025-03-26"
             return ok([
-                "protocolVersion": proto,
+                "protocolVersion": ["2024-11-05", "2025-03-26", "2025-06-18"].contains(proto) ? proto : "2025-06-18",
                 "capabilities": ["tools": [:], "resources": [:]],
                 "serverInfo": serverInfo,
             ])
@@ -224,6 +243,7 @@ enum MCPDispatcher {
             guard let v = args[key] as? String, !v.trimmingCharacters(in: .whitespaces).isEmpty else {
                 throw NSError(domain: "GravdexMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "Missing required parameter '\(key)'."])
             }
+            if key == "job_id" && !JobFileStore.validID(v) { throw POSIXError(.EINVAL) }
             return v
         }
 
@@ -239,7 +259,7 @@ enum MCPDispatcher {
                 model: args["model"] as? String,
                 effort: args["reasoning_effort"] as? String,
                 threadId: args["thread_id"] as? String,
-                timeoutSec: (args["timeout_sec"] as? Double) ?? 600
+                timeoutSec: max(10, min(7200, (args["timeout_sec"] as? Double) ?? 600))
             )
             return ("\(formatHeader(res))\n\((res["text"] as? String) ?? "")", res)
 
@@ -251,7 +271,7 @@ enum MCPDispatcher {
                 effort: args["reasoning_effort"] as? String,
                 sandbox: (args["sandbox"] as? String) ?? "workspace-write",
                 threadId: args["thread_id"] as? String,
-                timeoutSec: (args["timeout_sec"] as? Double) ?? 900
+                timeoutSec: max(10, min(7200, (args["timeout_sec"] as? Double) ?? 900))
             )
             return ("\(formatHeader(res.dict))\n\(res.text)", res.dict)
 
@@ -263,7 +283,7 @@ enum MCPDispatcher {
                 effort: args["reasoning_effort"] as? String,
                 sandbox: (args["sandbox"] as? String) ?? "workspace-write",
                 threadId: args["thread_id"] as? String,
-                timeoutSec: (args["timeout_sec"] as? Double) ?? 1800
+                timeoutSec: max(10, min(7200, (args["timeout_sec"] as? Double) ?? 1800))
             )
             let d = job.toDict()
             return ("\(formatHeader(d))\n\(jsonText(d))", d)
@@ -282,7 +302,7 @@ enum MCPDispatcher {
             return ("\(formatHeader(d))\n\(jsonText(d))", d)
 
         case "codex_list_jobs":
-            let limit = (args["limit"] as? Int) ?? 20
+            let limit = max(1, min(100, (args["limit"] as? Int) ?? 20))
             let (_, jobs) = engine.listMergedJobs(limit: limit)
             let running = jobs.filter { $0.status == "running" }.count
             let out: [String: Any] = [
@@ -302,7 +322,29 @@ enum MCPDispatcher {
             let res = try engine.manageThreads(action: try reqStr("action"), threadId: args["thread_id"] as? String)
             return ("[Gravdex Threads]\n\(jsonText(res))", res)
 
-        case "codex_open_live_app", "codex_open_monitor", "codex_open_status":
+        case "codex_open_monitor":
+            let (stats, jobs) = engine.listMergedJobs(limit: max(1, min(100, (args["limit"] as? Int) ?? 20)))
+            let counters: [String: Any] = [
+                "today_calls": stats.todayCalls, "total_calls": stats.totalCalls, "success_count": stats.successCount,
+                "failed_count": stats.failedCount, "avg_duration_ms": stats.avgDurationMs, "p95_duration_ms": stats.p95DurationMs,
+                "total_tokens": stats.totalTokens, "input_tokens": stats.inputTokens, "output_tokens": stats.outputTokens,
+                "cached_input_tokens": stats.cachedInputTokens, "reasoning_output_tokens": stats.reasoningOutputTokens,
+                "cache_hit_rate": stats.cacheHitRate,
+                "daily_7d": stats.daily7d.map { ["date": $0.date, "calls": $0.calls, "tokens": $0.tokens, "failed": $0.failed] },
+                "by_model": stats.byModel.map { ["model": $0.model, "calls": $0.calls, "total_tokens": $0.totalTokens, "efforts": $0.efforts] }
+            ]
+            let out: [String: Any] = ["stats": counters, "quota": engine.getCachedQuota()?.toDict() as Any,
+                                      "jobs": jobs.map { $0.toDict() }]
+            return (jsonText(out), out)
+        case "codex_open_status":
+            let rt = engine.buildRuntimeSnapshot()
+            let bindings = try JSONEncoder().encode(engine.bindingStore.loadDocument().bindings)
+            let out: [String: Any] = ["codex_state": rt.codexState, "pid": rt.appPid,
+                "active_writers": rt.activeWriters.map { ["cwd": $0.cwd, "owner_id": $0.ownerId] },
+                "active_tasks": engine.listMergedJobs(limit: Int.max).1.filter { !$0.isTerminal }.map { $0.toDict() },
+                "bindings": try JSONSerialization.jsonObject(with: bindings)]
+            return (jsonText(out), out)
+        case "codex_open_live_app":
             DispatchQueue.main.async { onBringWindowToFront?() }
             let (_, jobs) = engine.listMergedJobs(limit: 20)
             let rt = engine.buildRuntimeSnapshot()
@@ -327,28 +369,42 @@ enum MCPDispatcher {
 
 final class LocalMCPHTTPServer {
     private let engine: CodexEngine
-    let port: UInt16
+    let port: Int
     private var serverFD: Int32 = -1
-    private var running = false
-    private let defaultSessionId = "gravdex-local-session"
+    private let lock = NSLock()
+    private let lifecycleLock = NSLock()
+    private let acceptEnded = DispatchGroup()
+    private var clients = Set<Int32>()
+    private var wakeWriter: Int32 = -1
+    private var actualPort: UInt16 = 0
+    var boundPort: UInt16 { lock.withLock { actualPort } }
 
     init(engine: CodexEngine, port: Int = GravdexMeta.defaultPort) {
         self.engine = engine
-        self.port = UInt16(port)
+        self.port = port
     }
 
     func start() throws {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        Darwin.signal(SIGPIPE, SIG_IGN)
+        lock.lock()
+        defer { lock.unlock() }
+        guard let bindPort = UInt16(exactly: port) else { throw POSIXError(.EINVAL) }
+        guard serverFD < 0 else { return }
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else {
             throw NSError(domain: "GravdexHTTP", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "socket() failed"])
         }
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, 4)
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
 
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = port.bigEndian
+        addr.sin_port = bindPort.bigEndian
         addr.sin_addr.s_addr = inet_addr("127.0.0.1")
 
         let bindRes = withUnsafePointer(to: &addr) {
@@ -369,29 +425,68 @@ final class LocalMCPHTTPServer {
             throw NSError(domain: "GravdexHTTP", code: Int(e), userInfo: [NSLocalizedDescriptionKey: "listen() failed"])
         }
 
-        self.serverFD = fd
-        self.running = true
-        engine.setMCPListening(true)
-        engine.recordDiag(source: "mcp", level: "info", message: "纯 Swift MCP Streamable HTTP 已监听 http://127.0.0.1:\(port)/mcp")
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.acceptLoop(listenFD: fd)
+        var wake = [Int32](repeating: -1, count: 2)
+        guard pipe(&wake) == 0 else {
+            let error = errno
+            close(fd)
+            throw POSIXError(.init(rawValue: error) ?? .EIO)
         }
+        for end in wake { _ = fcntl(end, F_SETFD, FD_CLOEXEC) }
+        let wakeReader = wake[0]
+        wakeWriter = wake[1]
+        self.serverFD = fd
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        withUnsafeMutablePointer(to: &addr) { ptr in
+            _ = ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) }
+        }
+        actualPort = UInt16(bigEndian: addr.sin_port)
+        engine.setMCPListening(true)
+        engine.recordDiag(source: "mcp", level: "info", message: "纯 Swift MCP Streamable HTTP 已监听 http://127.0.0.1:\(actualPort)/mcp")
+
+        acceptEnded.enter()
+        let thread = Thread {
+            defer { self.acceptEnded.leave() }
+            self.acceptLoop(listenFD: fd, wakeReader: wakeReader)
+        }
+        thread.name = "Gravdex.accept"
+        thread.start()
     }
 
     func stop() {
-        running = false
-        let fd = serverFD
-        serverFD = -1
-        if fd >= 0 {
-            Darwin.shutdown(fd, SHUT_RDWR)
-            close(fd)
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        lock.withLock {
+            guard serverFD >= 0 else { return }
+            close(wakeWriter)
+            wakeWriter = -1
+            for client in clients { Darwin.shutdown(client, SHUT_RDWR) }
+            serverFD = -1
+            actualPort = 0
+            engine.setMCPListening(false)
         }
-        engine.setMCPListening(false)
+        acceptEnded.wait()
     }
 
-    private func acceptLoop(listenFD: Int32) {
-        while running {
+    private func acceptLoop(listenFD: Int32, wakeReader: Int32) {
+        defer {
+            close(wakeReader)
+            lock.withLock {
+                if serverFD == listenFD {
+                    close(wakeWriter)
+                    wakeWriter = -1
+                    serverFD = -1
+                    actualPort = 0
+                    engine.setMCPListening(false)
+                }
+                close(listenFD)
+            }
+        }
+        _ = fcntl(listenFD, F_SETFL, O_NONBLOCK)
+        var readiness = [listenFD, wakeReader].map { pollfd(fd: $0, events: Int16(POLLIN), revents: 0) }
+        while lock.withLock({ serverFD == listenFD }) {
+            let ready = poll(&readiness, 2, -1)
+            if ready == 0 || (ready < 0 && errno == EINTR) { continue }
+            guard ready > 0 && readiness[1].revents == 0 else { break }
             var clientAddr = sockaddr_in()
             var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
             let clientFD = withUnsafeMutablePointer(to: &clientAddr) {
@@ -400,69 +495,91 @@ final class LocalMCPHTTPServer {
                 }
             }
             if clientFD < 0 {
-                if !running { break }
+                let error = errno
+                if [EMFILE, ENFILE, ENOBUFS, ENOMEM].contains(error) { usleep(50000) }
+                else if ![EINTR, ECONNABORTED, EAGAIN].contains(error) { break }
                 continue
             }
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                self?.handleClient(fd: clientFD)
+            _ = fcntl(clientFD, F_SETFD, FD_CLOEXEC)
+            var yes: Int32 = 1
+            setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &yes, 4)
+            lock.lock()
+            guard serverFD == listenFD else { lock.unlock(); close(clientFD); break }
+            guard clients.count < 64 else { lock.unlock(); close(clientFD); continue }
+            _ = fcntl(clientFD, F_SETFL, 0)
+            clients.insert(clientFD)
+            lock.unlock()
+            let thread = Thread {
+                defer { self.lock.withLock { self.clients.remove(clientFD); close(clientFD) } }
+                HTTPConnection(fd: clientFD, engine: self.engine, port: self.boundPort).run()
             }
+            thread.name = "Gravdex.http"
+            thread.start()
+        }
+    }
+}
+
+private final class HTTPConnection {
+    let fd: Int32
+    let engine: CodexEngine
+    let port: UInt16
+    var buffer = Data()
+    var closing = false
+    private let defaultSessionId = "gravdex-local-session"
+
+    init(fd: Int32, engine: CodexEngine, port: UInt16) {
+        self.fd = fd
+        self.engine = engine
+        self.port = port
+    }
+
+    func run() {
+        var tv = timeval(tv_sec: 30, tv_usec: 0)
+        for opt in [SO_RCVTIMEO, SO_SNDTIMEO] {
+            setsockopt(fd, SOL_SOCKET, opt, &tv, socklen_t(MemoryLayout<timeval>.size))
+        }
+        while !closing, let req = readHTTPRequest() {
+            closing = req.headers["connection"]?.lowercased().split(separator: ",").contains { $0.trimmingCharacters(in: .whitespaces) == "close" } == true
+            respond(req)
         }
     }
 
-    private func handleClient(fd: Int32) {
-        defer { close(fd) }
-        var tv = timeval(tv_sec: 15, tv_usec: 0)
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-
-        guard let req = readHTTPRequest(fd: fd) else { return }
-
-        // DNS rebinding / cross-origin guard per MCP Streamable HTTP security spec
-        if let origin = req.headers["origin"], !origin.isEmpty {
-            if let u = URL(string: origin), let h = u.host, h != "127.0.0.1", h != "localhost" {
-                sendHTTP(fd: fd, status: 403, reason: "Forbidden", body: Data("{\"error\":\"Cross-origin denied\"}".utf8))
-                return
-            }
+    private func respond(_ req: HTTPReq) {
+        let authority = #"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?"#
+        func matches(_ value: String?, _ pattern: String) -> Bool {
+            guard let value, value.range(of: "^(?:" + pattern + ")$", options: [.regularExpression, .caseInsensitive]) != nil,
+                  let url = URLComponents(string: value.contains("://") ? value : "http://" + value), url.host != nil else { return false }
+            return url.port.map { (0...65535).contains($0) } ?? true
         }
-
+        guard matches(req.headers["host"], authority),
+              req.headers["origin"].map({ matches($0, "https?://" + authority) }) ?? true else {
+            closing = true
+            sendHTTP(fd: fd, status: 403, reason: "Forbidden", body: Data())
+            return
+        }
         let path = req.path.split(separator: "?").first.map(String.init) ?? req.path
 
         if path == "/mcp" {
             let activeSessionId = (req.headers["mcp-session-id"]?.isEmpty == false) ? req.headers["mcp-session-id"]! : defaultSessionId
             if req.method == "POST" {
-                guard let parsed = try? JSONSerialization.jsonObject(with: req.body) else {
-                    sendHTTP(fd: fd, status: 400, reason: "Bad Request", body: Data("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}".utf8))
+                let headers = ["Mcp-Session-Id": activeSessionId]
+                guard let reply = MCPDispatcher.process(data: req.body, engine: engine) else {
+                    sendHTTP(fd: fd, status: 202, reason: "Accepted", body: Data(), extraHeaders: headers)
                     return
                 }
-                if let batch = parsed as? [[String: Any]] {
-                    var responses: [[String: Any]] = []
-                    for item in batch {
-                        let (_, r) = MCPDispatcher.handleMessage(engine: engine, message: item)
-                        if let resp = r { responses.append(resp) }
-                    }
-                    if responses.isEmpty {
-                        sendHTTP(fd: fd, status: 202, reason: "Accepted", body: Data(), extraHeaders: ["Mcp-Session-Id": activeSessionId])
-                    } else if let data = try? JSONSerialization.data(withJSONObject: responses) {
-                        sendHTTP(fd: fd, status: 200, reason: "OK", body: data, extraHeaders: ["Mcp-Session-Id": activeSessionId])
-                    }
+                guard JSONSerialization.isValidJSONObject(reply), let data = try? JSONSerialization.data(withJSONObject: reply) else {
+                    sendHTTP(fd: fd, status: 500, reason: "Internal Server Error", body: Data())
                     return
                 }
-                if let single = parsed as? [String: Any] {
-                    let (code, resp) = MCPDispatcher.handleMessage(engine: engine, message: single)
-                    if code == 202 || resp == nil {
-                        sendHTTP(fd: fd, status: 202, reason: "Accepted", body: Data(), extraHeaders: ["Mcp-Session-Id": activeSessionId])
-                    } else if let r = resp, let data = try? JSONSerialization.data(withJSONObject: r) {
-                        sendHTTP(fd: fd, status: 200, reason: "OK", body: data, extraHeaders: ["Mcp-Session-Id": activeSessionId])
-                    }
-                    return
-                }
-                sendHTTP(fd: fd, status: 400, reason: "Bad Request", body: Data("{\"error\":\"Invalid JSON-RPC\"}".utf8))
+                let code = ((reply as? [String: Any])?["error"] as? [String: Any])?["code"] as? Int
+                sendHTTP(fd: fd, status: code == -32700 ? 400 : 200, reason: code == -32700 ? "Bad Request" : "OK", body: data, extraHeaders: headers)
                 return
             }
             if req.method == "DELETE" {
                 sendHTTP(fd: fd, status: 200, reason: "OK", body: Data("{\"ok\":true}".utf8))
                 return
             }
-            if req.method == "GET" {
+            do {
                 sendHTTP(fd: fd, status: 405, reason: "Method Not Allowed", body: Data(), extraHeaders: ["Allow": "POST, DELETE"])
                 return
             }
@@ -476,7 +593,7 @@ final class LocalMCPHTTPServer {
                 "runtime": "pure_swift_native",
                 "version": GravdexMeta.version,
                 "pid": Int(getpid()),
-                "mcp_endpoint": GravdexMeta.mcpURLString,
+                "mcp_endpoint": "http://127.0.0.1:\(port)/mcp",
             ]
             sendJSON(fd: fd, status: 200, obj: obj)
             return
@@ -493,7 +610,7 @@ final class LocalMCPHTTPServer {
                 "app_pid": rt.appPid,
                 "app_uptime_sec": rt.appUptimeSec,
                 "app_rss_mb": rt.appRssMb,
-                "mcp_endpoint": rt.mcpEndpoint,
+                "mcp_endpoint": "http://127.0.0.1:\(port)/mcp",
                 "mcp_requests_served": rt.mcpRequestsServed,
                 "codex_state": rt.codexState,
                 "codex_pid": rt.codexPid as Any,
@@ -515,73 +632,103 @@ final class LocalMCPHTTPServer {
         let body: Data
     }
 
-    private func readHTTPRequest(fd: Int32) -> HTTPReq? {
-        var buffer = Data()
+    private func fill() -> Bool {
         var chunk = [UInt8](repeating: 0, count: 8192)
-        let sep = Data("\r\n\r\n".utf8)
-        var headerEnd: Range<Data.Index>?
-
-        while headerEnd == nil {
+        while true {
             let n = recv(fd, &chunk, chunk.count, 0)
-            if n <= 0 { return nil }
-            buffer.append(contentsOf: chunk[0..<n])
-            if buffer.count > 65536 { return nil }
-            headerEnd = buffer.range(of: sep)
+            if n < 0 && errno == EINTR { continue }
+            guard n > 0 else { return false }
+            buffer.append(contentsOf: chunk.prefix(n))
+            return true
         }
-        guard let hEnd = headerEnd else { return nil }
-        guard let headStr = String(data: buffer[..<hEnd.lowerBound], encoding: .utf8) else { return nil }
-        let lines = headStr.components(separatedBy: "\r\n")
-        guard let first = lines.first else { return nil }
-        let parts = first.split(separator: " ")
-        guard parts.count >= 2 else { return nil }
-        let method = String(parts[0]).uppercased()
-        let path = String(parts[1])
+    }
 
-        var headers: [String: String] = [:]
-        for line in lines.dropFirst() {
-            if let colon = line.firstIndex(of: ":") {
-                let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-                let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                headers[k] = v
+    private func line(limit: Int) -> String? {
+        var pos = buffer.startIndex
+        while true {
+            if let end = buffer[pos...].firstIndex(of: 10) {
+                guard end > buffer.startIndex, end - buffer.startIndex <= limit, buffer[end - 1] == 13 else { return nil }
+                let value = String(data: buffer[..<(end - 1)], encoding: .utf8)
+                buffer = buffer.dropFirst(end - buffer.startIndex + 1)
+                return value
             }
+            guard buffer.count <= limit else { return nil }
+            pos = buffer.endIndex
+            guard fill() else { return nil }
         }
+    }
 
-        let contentLen = Int(headers["content-length"] ?? "0") ?? 0
-        if contentLen > 8 * 1024 * 1024 { return nil }
-        var body = Data(buffer[hEnd.upperBound...])
-        while body.count < contentLen {
-            let n = recv(fd, &chunk, chunk.count, 0)
-            if n <= 0 { break }
-            body.append(contentsOf: chunk[0..<n])
+    private func take(_ count: Int) -> Data? {
+        while buffer.count < count { if !fill() { return nil } }
+        let bytes = buffer.prefix(count)
+        buffer = buffer.dropFirst(count)
+        return bytes
+    }
+
+    private func readHTTPRequest() -> HTTPReq? {
+        guard let first = line(limit: 8192) else { return nil }
+        let parts = first.split(separator: " ")
+        guard parts.count == 3, parts[2] == "HTTP/1.1" else { return nil }
+        var headers: [String: String] = [:]
+        var remaining = 65536
+        while true {
+            guard let field = line(limit: remaining) else { return nil }
+            if field.isEmpty { break }
+            remaining -= field.utf8.count + 2
+            guard remaining > 0, let colon = field.firstIndex(of: ":") else { return nil }
+            let key = field[..<colon].lowercased()
+            guard !key.isEmpty, key.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }),
+                  headers[key] == nil else { return nil }
+            headers[key] = field[field.index(after: colon)...].trimmingCharacters(in: .whitespaces)
         }
-        if body.count > contentLen && contentLen > 0 {
-            body = body.prefix(contentLen)
+        let maximum = 8 * 1024 * 1024
+        let raw = headers["content-length"] ?? "0"
+        guard raw.utf8.allSatisfy({ (48...57).contains($0) }), let length = Int(raw), length <= maximum else { return nil }
+        let transfer = headers["transfer-encoding"]?.lowercased()
+        guard transfer == nil || (transfer == "chunked" && headers["content-length"] == nil) else { return nil }
+        if headers["expect"]?.lowercased() == "100-continue" { write(Data("HTTP/1.1 100 Continue\r\n\r\n".utf8)) }
+        var body = Data()
+        if transfer != nil {
+            while true {
+                guard let text = line(limit: 1024), let hex = text.components(separatedBy: ";").first,
+                      !hex.isEmpty, hex.allSatisfy(\.isHexDigit), let n = Int(hex, radix: 16), n <= maximum - body.count else { return nil }
+                if n == 0 { guard line(limit: 2) == "" else { return nil }; break }
+                guard let bytes = take(n), take(2) == Data([13, 10]) else { return nil }
+                body.append(bytes)
+            }
+        } else {
+            guard let bytes = take(length) else { return nil }
+            body = bytes
         }
-        return HTTPReq(method: method, path: path, headers: headers, body: body)
+        return HTTPReq(method: String(parts[0]), path: String(parts[1]), headers: headers, body: body)
     }
 
     private func sendJSON(fd: Int32, status: Int, obj: [String: Any]) {
-        let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
+        guard let data = try? JSONSerialization.data(withJSONObject: obj) else { sendHTTP(fd: fd, status: 500, reason: "Internal Server Error", body: Data()); return }
         let reason = status == 200 ? "OK" : (status == 404 ? "Not Found" : "Error")
         sendHTTP(fd: fd, status: status, reason: reason, body: data)
     }
 
     private func sendHTTP(fd: Int32, status: Int, reason: String, body: Data, extraHeaders: [String: String] = [:]) {
         var head = "HTTP/1.1 \(status) \(reason)\r\n"
-        head += "Content-Type: application/json; charset=utf-8\r\n"
+        if !body.isEmpty { head += "Content-Type: application/json; charset=utf-8\r\n" }
         head += "Content-Length: \(body.count)\r\n"
         head += "Cache-Control: no-store\r\n"
-        head += "Connection: close\r\n"
+        head += closing ? "Connection: close\r\n" : "Connection: keep-alive\r\n"
         for (k, v) in extraHeaders { head += "\(k): \(v)\r\n" }
         head += "\r\n"
-        var full = Data(head.utf8)
-        full.append(body)
-        full.withUnsafeBytes { rawBuf in
+        write(Data(head.utf8))
+        write(body)
+    }
+
+    private func write(_ data: Data) {
+        data.withUnsafeBytes { rawBuf in
             guard let ptr = rawBuf.baseAddress else { return }
             var sent = 0
-            while sent < full.count {
-                let n = Darwin.send(fd, ptr.advanced(by: sent), full.count - sent, 0)
-                if n <= 0 { break }
+            while sent < data.count {
+                let n = Darwin.send(fd, ptr.advanced(by: sent), data.count - sent, 0)
+                if n < 0 && errno == EINTR { continue }
+                if n <= 0 { closing = true; break }
                 sent += n
             }
         }
