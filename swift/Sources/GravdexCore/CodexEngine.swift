@@ -46,6 +46,7 @@ final class CodexEngine: @unchecked Sendable {
     let jobStore: JobFileStore
     let telemetryStore: TelemetryStore
     let bindingStore: BindingStore
+    let codexCatalog: CodexCatalog
     private let configURL: URL
     private let quotaURL: URL
     private let binaryLookup: () -> String?
@@ -85,7 +86,7 @@ final class CodexEngine: @unchecked Sendable {
     private let diskModelPath: String
     private var diskModelCache: (FileStamp, [CodexModelOption])?
     private var modelCache: (time: TimeInterval, options: [CodexModelOption])?
-    private var threadsCatalogCache: (fetchedMono: TimeInterval, items: [CodexThreadInfo])?
+    private var threadsCatalogCache: (fetchedMono: TimeInterval, catalogRevision: UInt64, items: [CodexThreadInfo])?
     private var mcpListening: Bool = false
     private var mcpRequestsCount: Int = 0
     private var askCwdURL: URL?
@@ -93,9 +94,12 @@ final class CodexEngine: @unchecked Sendable {
     init(jobStore: JobFileStore = JobFileStore(), telemetryStore: TelemetryStore = TelemetryStore(),
          bindingStore: BindingStore = BindingStore(), quotaURL: URL = GravdexPaths.quotaCacheFile,
          configURL: URL = GravdexPaths.codexConfigToml,
+         codexCatalog: CodexCatalog? = nil,
          binaryLookup: @escaping () -> String? = CodexDiscovery.findCodexBinary) {
         self.configURL = configURL
-        diskModelURL = configURL.deletingLastPathComponent().appendingPathComponent("models_cache.json")
+        let codexHome = configURL.deletingLastPathComponent()
+        self.codexCatalog = codexCatalog ?? CodexCatalog(codexHome: codexHome)
+        diskModelURL = codexHome.appendingPathComponent("models_cache.json")
         diskModelPath = diskModelURL.path
         self.binaryLookup = binaryLookup
         self.jobStore = jobStore
@@ -647,30 +651,62 @@ final class CodexEngine: @unchecked Sendable {
 
     func listCodexThreads(limit: Int = 50, force: Bool = false) -> [CodexThreadInfo] {
         let nowMono = ProcessInfo.processInfo.systemUptime
+        let catalogSnapshot = codexCatalog.snapshot()
         stateLock.lock()
         let cached = threadsCatalogCache
         let memSet = Set(persistentThreads.keys)
         stateLock.unlock()
 
-        if !force, let c = cached, (nowMono - c.fetchedMono) < 12.0 {
-            return Array(c.items.lazy.filter { GravdexFmt.isProjectDirectory($0.cwd) }.prefix(max(0, limit)))
+        if !force, let c = cached,
+           c.catalogRevision == catalogSnapshot.revision,
+           (nowMono - c.fetchedMono) < 12.0 {
+            return Array(c.items.lazy.filter { GravdexFmt.isProjectDirectory($0.cwd) }.prefix(max(0, limit)).map { item in
+                var updated = item
+                updated.active_in_memory = memSet.contains(item.id)
+                return updated
+            })
         }
 
         var items: [CodexThreadInfo] = []
         do {
             try ensureStarted()
-            let raw = try sendRequest(method: "thread/list", params: ["limit": 100], timeout: 12.0)
+            let raw: [String: Any]
+            do {
+                raw = try sendRequest(
+                    method: "thread/list",
+                    params: ["limit": 100, "useStateDbOnly": true, "sortKey": "updated_at"],
+                    timeout: 12.0
+                )
+            } catch let err as NSError where err.domain == "GravdexCodex" && err.code == 500 {
+                // Fall back for older Codex CLI builds that reject useStateDbOnly / sortKey.
+                raw = try sendRequest(method: "thread/list", params: ["limit": 100], timeout: 12.0)
+            }
             var projects: [String: String] = [:]
             for project in bindingStore.loadProjects().values where !project.path.isEmpty {
                 projects[GravdexFmt.normPath(project.path)] = project.name
             }
-            for row in (raw["data"] as? [[String: Any]]) ?? [] {
+            var deduped: [String: (order: Int, rpcUpdatedAt: Double, info: CodexThreadInfo)] = [:]
+            for (index, row) in ((raw["data"] as? [[String: Any]]) ?? []).enumerated() {
                 let tid = ((row["id"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
                 if tid.isEmpty || ((row["ephemeral"] as? Bool) == true) { continue }
-                let cwd = (row["cwd"] as? String) ?? ""
-                guard GravdexFmt.isProjectDirectory(cwd) else { continue }
-                let norm = GravdexFmt.normPath(cwd)
-                let project = ((row["projectName"] ?? row["project_name"]) as? String)?.nonempty ?? projects[norm]?.nonempty ?? GravdexFmt.projectName(cwd)
+                if let attached = (row["attachedToThreadId"] as? String)?.nonempty, !attached.isEmpty { continue }
+                if let parent = (row["parentThreadId"] as? String)?.nonempty, !parent.isEmpty { continue }
+
+                let rawCwd = (row["cwd"] as? String) ?? ""
+                let rpcProjectId = ((row["projectId"] ?? row["project_id"]) as? String)?.nonempty
+                let rpcProjectName = ((row["projectName"] ?? row["project_name"]) as? String)?.nonempty
+                let rpcUpdatedAt = (row["updatedAt"] as? Double) ?? (row["updatedAt"] as? Int).map(Double.init) ?? 0
+
+                guard let resolved = codexCatalog.resolveThread(
+                    id: tid,
+                    rpcCwd: rawCwd,
+                    rpcProjectId: rpcProjectId,
+                    rpcProjectName: rpcProjectName,
+                    rpcUpdatedAt: rpcUpdatedAt,
+                    agyProjectsByNormPath: projects,
+                    snapshot: catalogSnapshot
+                ) else { continue }
+
                 let preview = ((row["preview"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 var name = ((row["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if name.isEmpty {
@@ -678,29 +714,38 @@ final class CodexEngine: @unchecked Sendable {
                     name = first.isEmpty ? String(tid.prefix(8)) : String(first.prefix(40))
                 }
                 let git = (row["gitInfo"] as? [String: Any]) ?? [:]
-                let upd = (row["updatedAt"] as? Double) ?? (row["updatedAt"] as? Int).map(Double.init) ?? 0
-                items.append(
-                    CodexThreadInfo(
-                        normCwd: norm, id: tid,
-                        name: name,
-                        preview: String(preview.prefix(160)),
-                        cwd: cwd,
-                        project_name: project,
-                        model: (row["model"] as? String) ?? "",
-                        reasoning_effort: (row["reasoningEffort"] as? String) ?? "",
-                        branch: (git["branch"] as? String) ?? "",
-                        updated_at: upd,
-                        active_in_memory: memSet.contains(tid)
-                    )
+                let branch = resolved.cwdChangedFromRPC ? "" : ((git["branch"] as? String) ?? "")
+                let info = CodexThreadInfo(
+                    normCwd: resolved.normCwd, id: tid,
+                    name: name,
+                    preview: String(preview.prefix(160)),
+                    cwd: resolved.cwd,
+                    project_name: resolved.projectName,
+                    model: (row["model"] as? String) ?? "",
+                    reasoning_effort: (row["reasoningEffort"] as? String) ?? "",
+                    branch: branch,
+                    updated_at: resolved.updatedAt,
+                    active_in_memory: memSet.contains(tid)
                 )
+                if let existing = deduped[tid] {
+                    if rpcUpdatedAt > existing.rpcUpdatedAt
+                        || (rpcUpdatedAt == existing.rpcUpdatedAt && info.updated_at > existing.info.updated_at) {
+                        deduped[tid] = (existing.order, rpcUpdatedAt, info)
+                    }
+                } else {
+                    deduped[tid] = (index, rpcUpdatedAt, info)
+                }
             }
+            items = deduped.values.sorted {
+                $0.info.updated_at != $1.info.updated_at ? $0.info.updated_at > $1.info.updated_at : $0.order < $1.order
+            }.map(\.info)
         } catch {
             recordDiag(source: "codex", level: "warn", message: "Failed to list Codex threads: \(error.localizedDescription)")
             return Array((cached?.items ?? []).lazy.filter { GravdexFmt.isProjectDirectory($0.cwd) }.prefix(max(0, limit)))
         }
         do {
             stateLock.lock()
-            threadsCatalogCache = (nowMono, items)
+            threadsCatalogCache = (nowMono, catalogSnapshot.revision, items)
             stateLock.unlock()
         }
         return Array(items.prefix(max(0, limit)))
@@ -737,9 +782,14 @@ final class CodexEngine: @unchecked Sendable {
         stateLock.unlock()
         recordDiag(source: "codex", level: "info", message: "Created Codex thread \"\(cleanName)\" (\(tid.prefix(8)))")
         notifyUI()
+        var agyProjects: [String: String] = [:]
+        for project in bindingStore.loadProjects().values where !project.path.isEmpty {
+            agyProjects[GravdexFmt.normPath(project.path)] = project.name
+        }
         return CodexThreadInfo(
+            normCwd: GravdexFmt.normPath(targetCwd),
             id: tid, name: cleanName, preview: "", cwd: targetCwd,
-            project_name: GravdexFmt.projectName(targetCwd),
+            project_name: codexCatalog.projectName(forCwd: targetCwd, fallbackAgyProjects: agyProjects),
             model: effModel, reasoning_effort: effEffort, branch: "",
             updated_at: Date().timeIntervalSince1970, active_in_memory: true
         )
@@ -920,20 +970,34 @@ final class CodexEngine: @unchecked Sendable {
         try checkJob(jobId)
         let activeTid: String
         if let reqTid = threadId, !reqTid.isEmpty {
+            let targetNormCwd = GravdexFmt.normPath(cwd)
+            let projectCheck = codexCatalog.matchThreadProject(threadId: reqTid, targetNormCwd: targetNormCwd)
+            if binding != nil, projectCheck.match == .assignedMismatch {
+                throw NSError(domain: "GravdexBinding", code: 403, userInfo: [NSLocalizedDescriptionKey: GravdexL10n.text("Codex 返回的会话或项目与连线不符，请重新连接同项目会话。", "Codex thread/project does not match the active wire; reconnect a same-project thread.")])
+            }
             stateLock.lock()
             let known = persistentThreads[reqTid]
             stateLock.unlock()
             let threadCwd: String?
-            if let known {
+            if let known, binding == nil || GravdexFmt.normPath(known.cwd) == targetNormCwd {
                 activeTid = reqTid
                 threadCwd = known.cwd
             } else {
-                let res = try sendRequest(method: "thread/resume", params: ["threadId": reqTid], timeout: remaining(60))
+                var resumeParams: [String: Any] = ["threadId": reqTid]
+                if projectCheck.match == .assignedMatch, projectCheck.stateCwdNorm != targetNormCwd {
+                    resumeParams["cwd"] = cwd
+                }
+                let res = try sendRequest(method: "thread/resume", params: resumeParams, timeout: remaining(60))
                 let thread = res["thread"] as? [String: Any]
                 activeTid = thread?["id"] as? String ?? reqTid
                 threadCwd = thread?["cwd"] as? String
             }
-            let differentProject = threadCwd?.nonempty.map { GravdexFmt.normPath($0) != GravdexFmt.normPath(cwd) } ?? false
+            let differentProject: Bool
+            if projectCheck.match == .assignedMatch {
+                differentProject = false
+            } else {
+                differentProject = threadCwd?.nonempty.map { GravdexFmt.normPath($0) != targetNormCwd } ?? false
+            }
             if binding != nil, activeTid != reqTid || differentProject {
                 throw NSError(domain: "GravdexBinding", code: 403, userInfo: [NSLocalizedDescriptionKey: GravdexL10n.text("Codex 返回的会话或项目与连线不符，请重新连接同项目会话。", "Codex thread/project does not match the active wire; reconnect a same-project thread.")])
             }
