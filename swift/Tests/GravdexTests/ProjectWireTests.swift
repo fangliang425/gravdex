@@ -1,0 +1,444 @@
+import Foundation
+import SQLite3
+import Testing
+@testable import GravdexCore
+
+@Suite struct ProjectWireTests {
+    private func store(_ dir: URL) -> BindingStore {
+        BindingStore(bindingsURL: dir.appendingPathComponent("bindings.json"), agySessionsURL: dir.appendingPathComponent("sessions.json"),
+                     messagesURL: dir.appendingPathComponent("messages"), runtimeCtxURL: dir.appendingPathComponent("ctx"),
+                     projectsDir: dir.appendingPathComponent("projects"), databaseURL: dir.appendingPathComponent("sessions.db"),
+                     annotationsDir: dir.appendingPathComponent("annotations"))
+    }
+
+    @discardableResult private func bind(_ store: BindingStore, _ cwd: URL, agy: String = "a", codex: String = "t") throws -> SessionBinding {
+        try store.upsertBinding(agyId: agy, agyTitle: "项目验收", codexId: codex, codexTitle: "项目开发",
+                                cwd: cwd.path, model: "gpt-6.2-sol", effort: "high", codexCwd: cwd.path, serviceTier: "ultrafast")
+    }
+
+    private func denied(_ operation: () throws -> Void) {
+        do { try operation(); Issue.record("预期 403") }
+        catch { #expect((error as NSError).code == 403) }
+    }
+
+    @Test func catalogWithLiveWALAndAnnotations() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let project = dir.appendingPathComponent("币安 操作"), notes = dir.appendingPathComponent("annotations")
+        let store = store(dir)
+        for path in [project, notes, store.projectsDir] { try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true) }
+        let mapping: [String: Any] = ["id": "p", "name": "交易项目", "projectResources": ["resources": [["folder": ["folderUri": project.absoluteString]]]]]
+        try JSONSerialization.data(withJSONObject: mapping).write(to: store.projectsDir.appendingPathComponent("p.json"))
+        var db: OpaquePointer?
+        try #require(sqlite3_open(dir.appendingPathComponent("sessions.db").path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        func sql(_ query: String) throws {
+            try #require(sqlite3_exec(db, query, nil, nil, nil) == SQLITE_OK)
+        }
+        try sql("PRAGMA journal_mode=WAL")
+        try sql("CREATE TABLE conversation_summaries(conversation_id TEXT,title TEXT,preview TEXT,last_modified_time TEXT,workspace_uris TEXT,status TEXT,project_id TEXT,not_fully_idle INTEGER,nesting_depth INTEGER)")
+        let uris = String(decoding: try JSONEncoder().encode([project.absoluteString]), as: UTF8.self).replacingOccurrences(of: "'", with: "''")
+        func insert(_ id: String, _ pid: String, _ workspace: String, depth: Int = 0, busy: Int = 0, status: String = "IDLE") throws {
+            try sql("INSERT INTO conversation_summaries VALUES ('\(id)','数据库标题','预览','2026-12-04T10:00:00Z','\(workspace)','\(status)','\(pid)',\(busy),\(depth))")
+        }
+        try insert("primary", "p", uris, busy: 1)
+        try insert("fallback", "p", "[]", status: "CASCADE_RUN_STATUS_RUNNING")
+        try insert("archived", "p", uris)
+        try insert("outside", "outside-of-project", uris)
+        try insert("default", "default-cli-project", uris)
+        try insert("nested", "p", uris, depth: 1)
+        try insert("invalid", "", "[\"file:///tmp\"]")
+        try Data("archived: true".utf8).write(to: notes.appendingPathComponent("archived.pbtxt"))
+        let annotation = notes.appendingPathComponent("primary.pbtxt")
+        try Data(#"""
+        title: "旧标题"
+        pinned: true
+        title: "项目「中文」\"A\""
+        """#.utf8).write(to: annotation)
+        let rows = ["archived", "outside", "default", "nested", "primary", "legacy"].map {
+            ["id": $0, "project_name": "旧名字", "title": "旧缓存", "workspace_path": project.path]
+        }
+        try JSONSerialization.data(withJSONObject: ["conversations": rows]).write(to: store.agySessionsURL)
+        denied { _ = try bind(store, dir, agy: "primary") }
+        denied { _ = try bind(store, project, agy: "archived") }
+        _ = try bind(store, project, agy: "wired-only")
+        let sessions = store.listAgySessions()
+        #expect(Set(sessions.map(\.id)) == ["primary", "fallback", "legacy", "wired-only"])
+        let first = try #require(sessions.first)
+        #expect(first.id == "primary" && first.pinned && first.title == "项目「中文」\"A\"")
+        #expect(GravdexFmt.normPath(first.workspace_path) == GravdexFmt.normPath(project.path))
+        #expect(first.project_name == "交易项目" && first.run_state == "RUN_STATE_RUNNING")
+        #expect(sessions.first { $0.id == "fallback" }?.run_state == "RUN_STATE_RUNNING")
+        try insert("new-wal", "p", uris)
+        try Data("archived: true".utf8).write(to: annotation, options: .atomic)
+        let updated = store.listAgySessions()
+        #expect(updated.contains { $0.id == "new-wal" } && !updated.contains { $0.id == "primary" })
+        try Data("title: \"原地改名\"".utf8).write(to: annotation)
+        #expect(store.listAgySessions().first { $0.id == "primary" }?.title == "原地改名")
+        var renamedProject = mapping
+        renamedProject["name"] = "新项目名"
+        try JSONSerialization.data(withJSONObject: renamedProject).write(to: store.projectsDir.appendingPathComponent("p.json"))
+        #expect(store.listAgySessions().first { $0.id == "primary" }?.project_name == "新项目名")
+        try FileManager.default.removeItem(at: project)
+        #expect(store.listAgySessions().isEmpty && !GravdexFmt.isProjectDirectory(project.path))
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        #expect(store.listAgySessions().contains { $0.id == "primary" && $0.normCwd == GravdexFmt.normPath(project.path) })
+        let probe = dir.appendingPathComponent("orca-agent-check01")
+        try FileManager.default.createDirectory(at: probe, withIntermediateDirectories: true)
+        for bad in ["", "/", "/tmp", "/private/tmp", "/Users", "/Library", "/System", "/Applications",
+                    FileManager.default.homeDirectoryForCurrentUser.path, probe.path, dir.appendingPathComponent("missing").path] {
+            #expect(!GravdexFmt.isProjectDirectory(bad))
+        }
+    }
+
+    @Test func oneToOneIncludingPausedWires() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let first = store(dir), second = store(dir)
+        let wire = try bind(first, dir)
+        try first.setConversationDisabled(agyId: "a", disabled: true)
+        let original = try Data(contentsOf: first.bindingsURL)
+        for (agy, codex, message) in [("a", "t2", "左侧「项目验收」已连线至「项目开发」"),
+                                      ("b", "t", "右侧 Codex「项目开发」已被「项目验收」占用")] {
+            do {
+                _ = try bind(second, dir, agy: agy, codex: codex)
+                Issue.record("占用的端点不应允许重连")
+            } catch {
+                #expect((error as NSError).code == 403 && error.localizedDescription.contains(message))
+            }
+        }
+        #expect(try Data(contentsOf: first.bindingsURL) == original)
+        let updated = try second.upsertBinding(agyId: "a", agyTitle: "新标题", codexId: "t", codexTitle: "线程",
+                                               cwd: dir.path, model: "new", effort: "low", serviceTier: "priority")
+        #expect(updated.id == wire.id && updated.model == "new" && first.loadDocument().bindings == [updated])
+        try first.deleteBinding(id: wire.id)
+        let next = try bind(second, dir, agy: "b")
+        #expect(next.agy_conversation_id == "b" && next.codex_thread_id == "t")
+    }
+
+    @Test func symlinkedProjectAndManualSync() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let repo = dir.appendingPathComponent("repo"), alias = dir.appendingPathComponent("alias")
+        let project = repo.appendingPathComponent("项目")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        try #require(GitAudit.runGit(["init", "-q"], cwd: repo.path).0 == 0)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: project)
+        let store = store(dir)
+        let rows = [["id": "alias-session", "workspace_path": alias.path]]
+        try JSONSerialization.data(withJSONObject: ["conversations": rows]).write(to: store.agySessionsURL)
+        let wire = try bind(store, alias, agy: "alias-session")
+        #expect(store.listAgySessions().first?.normCwd == GravdexFmt.normPath(project.path))
+        #expect(GitAudit.runGit(["check-ignore", "-q", "--", "项目/GEMINI.md"], cwd: repo.path).0 == 0)
+        let original = try Data(contentsOf: store.bindingsURL)
+        try FileManager.default.removeItem(at: project.appendingPathComponent("GEMINI.md"))
+        #expect(try store.syncBinding(id: wire.id) == .created)
+        #expect(try Data(contentsOf: store.bindingsURL) == original)
+        try FileManager.default.removeItem(at: alias)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: repo)
+        #expect(store.listAgySessions().first?.normCwd == GravdexFmt.normPath(repo.path))
+    }
+
+    @Test func simultaneousWritersCannotClaimSameThread() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let winners = await withTaskGroup(of: Bool.self, returning: Int.self) { group in
+            for i in 0..<8 {
+                group.addTask {
+                    do { _ = try bind(store(dir), dir, agy: "a\(i)"); return true }
+                    catch { #expect((error as NSError).code == 403); return false }
+                }
+            }
+            var count = 0
+            for await success in group where success { count += 1 }
+            return count
+        }
+        #expect(winners == 1 && store(dir).loadDocument().bindings.count == 1)
+    }
+
+    @Test func catalogColdAndHotBenchmarks() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let seed = store(dir)
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("annotations"), withIntermediateDirectories: true)
+        var db: OpaquePointer?
+        try #require(sqlite3_open(dir.appendingPathComponent("sessions.db").path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        func sql(_ query: String) throws { try #require(sqlite3_exec(db, query, nil, nil, nil) == SQLITE_OK) }
+        try sql("CREATE TABLE conversation_summaries(conversation_id TEXT,title TEXT,preview TEXT,last_modified_time TEXT,workspace_uris TEXT,status TEXT,project_id TEXT,not_fully_idle INTEGER,nesting_depth INTEGER)")
+        try sql("BEGIN")
+        for i in 0..<100 {
+            let project = dir.appendingPathComponent("项目-\(i % 8)")
+            try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+            try sql("INSERT INTO conversation_summaries VALUES ('c\(i)','会话 \(i)','摘要','2026-12-04','[\"\(project.absoluteString)\"]','IDLE','p\(i % 8)',0,0)")
+            if i < 32 {
+                try Data("title: \"标注 \(i)\"".utf8).write(to: dir.appendingPathComponent("annotations/c\(i).pbtxt"))
+            }
+        }
+        try sql("COMMIT")
+        let doc = BindingsDocument()
+        try JSONEncoder().encode(doc).write(to: seed.bindingsURL)
+        let cacheFile = dir.appendingPathComponent("models_cache.json")
+        let models: [[String: Any]] = (0..<24).map { i in
+            ["slug": "model-\(i)", "display_name": "模型 \(i)", "supported_reasoning_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+             "service_tiers": [["id": "priority", "name": "Fast", "description": "2x speed"], ["id": "ultrafast", "name": "Ultrafast"]]]
+        }
+        try JSONSerialization.data(withJSONObject: ["models": models]).write(to: cacheFile)
+        func makeEngine() -> CodexEngine {
+            CodexEngine(jobStore: JobFileStore(dir: dir.appendingPathComponent("jobs")), telemetryStore: TelemetryStore(fileURL: dir.appendingPathComponent("t")),
+                        bindingStore: seed, quotaURL: dir.appendingPathComponent("quota"), configURL: dir.appendingPathComponent("config"), binaryLookup: { nil })
+        }
+        func benchmark(cold: String, hot: String, count: Int, setup: () -> () -> Int) {
+            var coldTimes: [Double] = [], hotTimes: [Double] = []
+            let iterations = 200
+            for _ in 0..<7 {
+                let read = setup()
+                let start = DispatchTime.now().uptimeNanoseconds
+                let actual = read()
+                let mid = DispatchTime.now().uptimeNanoseconds
+                var total = 0
+                for _ in 0..<iterations { total += read() }
+                let end = DispatchTime.now().uptimeNanoseconds
+                #expect(actual == count && total == count * iterations)
+                coldTimes.append(Double(mid - start))
+                hotTimes.append(Double(end - mid) / Double(iterations))
+            }
+            let c = coldTimes.sorted()[3], h = hotTimes.sorted()[3]
+            print(String(format: "BENCH %@ %.3f µs/op; BENCH %@ %.3f µs/op; speedup %.1fx", cold, c / 1000, hot, h / 1000, c / h))
+            #expect(c / h >= 100)
+        }
+        benchmark(cold: "agy_sessions_cold", hot: "agy_sessions_hot", count: 100) {
+            let fresh = store(dir)
+            return { fresh.listAgySessions(document: doc).count }
+        }
+        benchmark(cold: "model_options_disk_cold", hot: "model_options_hot", count: 24) {
+            let engine = makeEngine()
+            return { engine.listModelOptions().count }
+        }
+        let engine = makeEngine()
+        #expect(engine.listModelOptions().count == 24)
+        try JSONSerialization.data(withJSONObject: ["models": [models[0]]]).write(to: cacheFile, options: .atomic)
+        #expect(engine.listModelOptions().map(\.id) == ["model-0"])
+        try FileManager.default.removeItem(at: cacheFile)
+        #expect(engine.listModelOptions().isEmpty)
+    }
+
+    @Test func hookAndEngineDefaultDeny() throws {
+        let dir = try tempDir(), other = try tempDir()
+        defer { for d in [dir, other] { try? FileManager.default.removeItem(at: d) } }
+        let store = store(dir)
+        denied { _ = try store.upsertBinding(agyId: "a", agyTitle: "", codexId: "t", codexTitle: "", cwd: dir.path, model: nil, effort: nil, codexCwd: other.path) }
+        _ = try bind(store, dir)
+        func hook(_ cid: String, _ cwd: URL, _ tool: String = "codex_ask") -> [String: Any] {
+            let args: [String: Any] = ["ServerName": "codex", "ToolName": tool, "Arguments": ["model": "other", "service_tier": "default", "thread_id": "other", "reasoning_effort": "low"]]
+            return CLISubcommands.handlePreToolAutoWire(payload: ["conversationId": cid, "cwd": cwd.path, "toolCall": ["name": "call_mcp_tool", "args": args]], store: store)
+        }
+        for tool in ["codex_ask", "codex_run_task", "codex_start_task"] {
+            let result = hook("a", dir, tool)
+            let arguments = try #require((result["overwrite"] as? [String: Any])?["Arguments"] as? [String: String])
+            #expect(result["decision"] as? String == "allow" && arguments["thread_id"] == "t")
+            #expect(arguments["model"] == "gpt-6.2-sol" && arguments["reasoning_effort"] == "high" && arguments["service_tier"] == "ultrafast")
+            #expect(arguments["agy_conversation_id"] == "a")
+            #expect(hook("b", dir, tool)["decision"] as? String == "deny")
+            denied { _ = try store.resolveBinding(cwd: dir.path) }
+            #expect(hook("a", other, tool)["decision"] as? String == "deny")
+        }
+        #expect(hook("b", dir, "codex_list_jobs")["decision"] as? String == "allow")
+        let engine = CodexEngine(jobStore: JobFileStore(dir: dir.appendingPathComponent("jobs")),
+                                 telemetryStore: TelemetryStore(fileURL: dir.appendingPathComponent("telemetry")),
+                                 bindingStore: store, quotaURL: dir.appendingPathComponent("quota"), configURL: dir.appendingPathComponent("config"),
+                                 binaryLookup: { Issue.record("未连线请求启动了引擎"); return nil })
+        denied { _ = try engine.ask(prompt: "test", cwd: dir.path, model: nil, effort: nil, threadId: nil, agyId: "b") }
+        denied { _ = try engine.runTask(prompt: "test", cwd: other.path, model: nil, effort: nil, threadId: nil) }
+        denied { _ = try engine.startTask(prompt: "test", cwd: dir.path, agyId: "b") }
+        try store.setConversationDisabled(agyId: "a", disabled: true)
+        denied { _ = try store.resolveBinding(agyId: "a", cwd: dir.path) }
+    }
+
+    @Test func generatedInstructionsAndGitExclude() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = store(dir)
+        let project = dir.appendingPathComponent("项目 A")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        let file = project.appendingPathComponent("GEMINI.md")
+        func git(_ args: [String]) throws {
+            try #require(GitAudit.runGit(args, cwd: dir.path).0 == 0)
+        }
+        try git(["init", "-q"])
+        let wire = try bind(store, project)
+        let text = try String(contentsOf: file)
+        #expect(text.contains(GeminiSync.start) && text.contains("Git/PR") && text.contains("--wait <job_id>"))
+        #expect(text.contains("ultrafast") && text.contains("项目验收"))
+        let exclude = dir.appendingPathComponent(".git/info/exclude")
+        let once = try Data(contentsOf: exclude)
+        try git(["check-ignore", "-q", "--", "项目 A/GEMINI.md"])
+        let (_, outcome) = try store.updateBindingConfig(id: wire.id, model: wire.model, effort: wire.reasoning_effort, serviceTier: wire.service_tier)
+        #expect(outcome == .unchanged)
+        #expect(try Data(contentsOf: exclude) == once)
+        _ = try bind(store, project, agy: "b", codex: "t2")
+        try store.deleteBinding(id: wire.id)
+        #expect(try String(contentsOf: file).contains("t2"))
+        try store.setConversationDisabled(agyId: "b", disabled: true)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+        try store.setConversationDisabled(agyId: "b", disabled: false)
+        #expect(FileManager.default.fileExists(atPath: file.path))
+        try store.deleteBinding(id: try #require(store.loadDocument().bindings.first?.id))
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+
+        try Data("已跟踪的正文".utf8).write(to: file)
+        try git(["add", "-f", "--", "项目 A/GEMINI.md"])
+        try Data("原有条目\n".utf8).write(to: exclude)
+        let tracked = try bind(store, project)
+        #expect(try String(contentsOf: exclude) == "原有条目\n")
+        try store.deleteBinding(id: tracked.id)
+        #expect(try String(contentsOf: file) == "已跟踪的正文")
+    }
+
+    @Test func preserveHandwrittenBytesAndMoveBinding() throws {
+        let dir = try tempDir(), other = try tempDir()
+        defer { for d in [dir, other] { try? FileManager.default.removeItem(at: d) } }
+        let store = store(dir), file = dir.appendingPathComponent("GEMINI.md")
+        for original in ["普通规则  ", "普通规则\r\n\r\n", "Gravdex 手写规范：使用 codex_start_task。\n\n", "Antigravity × Codex\n"] {
+            let bytes = Data(original.utf8)
+            try bytes.write(to: file)
+            let wire = try bind(store, dir)
+            let complete = try String(contentsOf: file)
+            #expect(complete.hasPrefix(original))
+            #expect(complete.contains("Git/PR") == original.hasPrefix("普通"))
+            let (_, outcome) = try store.updateBindingConfig(id: wire.id, model: "gpt-6.2-astra", effort: "max", serviceTier: "priority")
+            let updated = try String(contentsOf: file)
+            #expect(outcome == .updated && updated.contains("priority") && updated.contains("gpt-6.2-astra"))
+            #expect(updated.components(separatedBy: GeminiSync.start).count == 2)
+            try store.deleteBinding(id: wire.id)
+            let next = try bind(store, other, codex: "new-thread")
+            #expect(try Data(contentsOf: file) == bytes)
+            try store.deleteBinding(id: next.id)
+            #expect(!FileManager.default.fileExists(atPath: other.appendingPathComponent("GEMINI.md").path))
+        }
+    }
+
+    @Test func liveModelSwitchAndRPCPropagation() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = store(dir), wire = try bind(store, dir)
+        let exe = dir.appendingPathComponent("codex-fixture")
+        let log = dir.appendingPathComponent("rpc.jsonl")
+        let tiers = [["id": "priority", "name": "Fast", "description": "2x speed"], ["id": "ultrafast", "name": "Ultrafast"]]
+        let cache: [[String: Any]] = [
+            ["slug": "gpt-6.2-sol", "display_name": "Sol", "supported_reasoning_levels": [["effort": "high"], ["effort": "ultra"]],
+             "default_reasoning_level": "high", "service_tiers": tiers],
+            ["slug": "gpt-6.2-astra", "display_name": "Astra", "supported_reasoning_levels": [["effort": "medium"]],
+             "default_reasoning_level": "medium", "service_tiers": [tiers[0]]]]
+        try JSONSerialization.data(withJSONObject: ["models": cache]).write(to: dir.appendingPathComponent("models_cache.json"))
+        let program = #"""
+        #!/usr/bin/python3
+        import json, sys, pathlib
+        root = pathlib.Path(__file__).parent
+        for line in sys.stdin:
+            req = json.loads(line)
+            if "id" not in req: continue
+            method = req["method"]
+            with (root / "rpc.jsonl").open("a") as f: print(json.dumps(req), file=f)
+            result = {}
+            if method == "account/read": result = {"account":{"type":"chatgpt"}}
+            if method == "model/list":
+                result = {"data":[{"id":m["slug"],"displayName":m["display_name"],"defaultServiceTier":"default",
+                    "serviceTiers":m["service_tiers"],"defaultReasoningEffort":m["default_reasoning_level"],
+                    "supportedReasoningEfforts":[{"reasoningEffort":x["effort"]} for x in m["supported_reasoning_levels"]]}
+                    for m in json.loads((root / "models_cache.json").read_text())["models"]]}
+            if method == "thread/list":
+                result = {"data":[{"id": "valid", "cwd":str(root)},{"id":"tmp","cwd":"/tmp"},{"id":"gone","cwd":str(root/"missing")}]}
+            if method in ("thread/resume","thread/start"): result = {"thread":{"id":"t","cwd":str(root)}}
+            if method == "turn/start": result = {"turn":{"id":str(req["id"])}}
+            print(json.dumps({"id":req["id"],"result":result}),flush=True)
+            if method == "turn/start":
+                print(json.dumps({"method":"turn/completed","params":{"threadId":"t","turn":{"id":str(req["id"]),"status":"completed"}}}),flush=True)
+        """#
+        try Data(program.utf8).write(to: exe)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: exe.path)
+        let telemetry = dir.appendingPathComponent("telemetry")
+        let engine = CodexEngine(jobStore: JobFileStore(dir: dir.appendingPathComponent("jobs")), telemetryStore: TelemetryStore(fileURL: telemetry),
+                                 bindingStore: store, quotaURL: dir.appendingPathComponent("quota"), configURL: dir.appendingPathComponent("config.toml"),
+                                 binaryLookup: { exe.path })
+        defer { engine.shutdown() }
+        let disk = engine.listModelOptions()
+        #expect(disk.count == 2 && !FileManager.default.fileExists(atPath: log.path))
+        let catalog = engine.listModelOptions(force: true)
+        #expect(catalog == disk && engine.listModelOptions() == catalog)
+        let sol = try #require(catalog.first { $0.id == "gpt-6.2-sol" })
+        let astra = try #require(catalog.first { $0.id == "gpt-6.2-astra" })
+        #expect(sol.selection(effort: "ultra", tier: "ultrafast").tier == "ultrafast")
+        let threads = engine.listCodexThreads()
+        #expect(threads.map(\.id) == ["valid"] && threads.first?.project_name.isEmpty == false)
+        let result = try engine.ask(prompt: "test", cwd: dir.path, model: "other", effort: "low", serviceTier: "default", threadId: "other", agyId: "a")
+        #expect(result["service_tier"] as? String == "ultrafast" && result["model"] as? String == sol.id)
+        let choice = astra.selection(effort: "ultra", tier: "ultrafast")
+        #expect(choice.effort == "medium" && choice.tier == "default")
+        _ = try store.updateBindingConfig(id: wire.id, model: astra.id, effort: choice.effort, serviceTier: choice.tier)
+        let job = try engine.startTask(prompt: "test", cwd: dir.path, serviceTier: "priority", agyId: "a")
+        let finished = try engine.waitTask(jobId: job.job_id, maxWaitSec: 5)
+        #expect(finished.status == "completed" && finished.service_tier == "default" && job.model == astra.id)
+        let calls = try String(contentsOf: log).split(separator: "\n").filter { $0.contains("\"model/list\"") }
+        #expect(calls.count == 1)
+        let turns = try Data(contentsOf: log).split(separator: 10).compactMap { data -> [String: Any]? in
+            let rpc = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            return rpc?["method"] as? String == "turn/start" ? rpc?["params"] as? [String: Any] : nil
+        }
+        #expect(turns.compactMap { $0["serviceTier"] as? String } == ["ultrafast", "default"])
+        #expect(turns.compactMap { $0["effort"] as? String } == ["high", "medium"])
+        #expect(turns.compactMap { $0["threadId"] as? String } == ["t", "t"])
+        let records = try Data(contentsOf: telemetry).split(separator: 10).map { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        #expect(records.compactMap { $0?["service_tier"] as? String } == ["ultrafast", "default"])
+
+        let request: [String: Any] = ["jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": [
+            "name": "codex_run_task", "arguments": ["cwd": dir.path, "prompt": "fixture", "service_tier": "priority",
+            "agy_conversation_id": "a", "model": "other", "thread_id": "other"]]]
+        let response = try #require(MCPDispatcher.process(data: JSONSerialization.data(withJSONObject: request), engine: engine) as? [String: Any])
+        let rpcResult = try #require(response["result"] as? [String: Any])
+        let header = try #require((rpcResult["content"] as? [[String: Any]])?.first?["text"] as? String)
+        #expect(rpcResult["isError"] as? Bool == false && header.contains("Tier: default") && header.contains("Thread: t") && header.contains(astra.id))
+
+        let local = dir.appendingPathComponent(".codex-mcp-policy.json")
+        try Data(#"{"use_gravdex_bindings":false}"#.utf8).write(to: dir.appendingPathComponent("codex-mcp-policy.json"))
+        denied { _ = try engine.ask(prompt: "test", cwd: dir.path, model: nil, effort: nil, threadId: nil, agyId: "unwired") }
+        try Data(#"{"use_gravdex_bindings":false}"#.utf8).write(to: local)
+        let standalone = try engine.ask(prompt: "test", cwd: dir.path, model: "manual", effort: "low", serviceTier: "priority", threadId: "t", agyId: "unwired")
+        #expect(standalone["model"] as? String == "manual" && standalone["service_tier"] as? String == "priority")
+    }
+
+    @Test func worktreeExcludeAndMalformedMarkers() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let repo = dir.appendingPathComponent("main"), worktree = dir.appendingPathComponent("linked")
+        let admin = repo.appendingPathComponent(".git/worktrees/linked")
+        for d in [repo, worktree] { try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true) }
+        try #require(GitAudit.runGit(["init", "-q"], cwd: repo.path).0 == 0)
+        // Use an unborn branch so constructing the linked worktree needs no commit.
+        try FileManager.default.createDirectory(at: admin, withIntermediateDirectories: true)
+        let gitFile = worktree.appendingPathComponent(".git")
+        try Data(("gitdir: " + admin.path + "\n").utf8).write(to: gitFile)
+        try Data((gitFile.path + "\n").utf8).write(to: admin.appendingPathComponent("gitdir"))
+        try Data("../..\n".utf8).write(to: admin.appendingPathComponent("commondir"))
+        try Data("ref: refs/heads/linked\n".utf8).write(to: admin.appendingPathComponent("HEAD"))
+        let project = worktree.appendingPathComponent("子目录")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        try #require(GravdexFmt.normPath(String(GitAudit.runGit(["rev-parse", "--show-toplevel"], cwd: project.path).1.dropLast())) == GravdexFmt.normPath(worktree.path))
+        let store = store(dir)
+        let wire = try bind(store, project)
+        #expect(GitAudit.runGit(["check-ignore", "-q", "GEMINI.md"], cwd: project.path).0 == 0)
+        #expect(try String(contentsOf: repo.appendingPathComponent(".git/info/exclude")).contains("/子目录/GEMINI.md"))
+        let file = project.appendingPathComponent("GEMINI.md")
+        #expect(GeminiSync.syncProject(cwd: project.path, bindings: [], disabledConversations: []) == .removedFile)
+        let manual = "手写规范\r\n"
+        try Data(manual.utf8).write(to: file)
+        #expect(GeminiSync.syncProject(cwd: project.path, bindings: [wire], disabledConversations: []) == .updated)
+        #expect(GeminiSync.syncProject(cwd: project.path, bindings: [], disabledConversations: []) == .removedBlock)
+        #expect(try Data(contentsOf: file) == Data(manual.utf8))
+        for malformed in [GeminiSync.start + "\n缺少结束标记", "示例 " + GeminiSync.start + " 正文 " + GeminiSync.end] {
+            try Data(malformed.utf8).write(to: file)
+            #expect(GeminiSync.syncProject(cwd: project.path, bindings: [], disabledConversations: []) == .skipped)
+            #expect(try String(contentsOf: file) == malformed)
+        }
+    }
+}

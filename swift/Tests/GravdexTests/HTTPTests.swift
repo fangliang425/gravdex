@@ -68,7 +68,7 @@ final class HTTPTests: TestCase {
     func testProtocol() throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let bindings = BindingStore(bindingsURL: dir.appendingPathComponent("b"), agySessionsURL: dir.appendingPathComponent("a"), messagesURL: dir.appendingPathComponent("m"), runtimeCtxURL: dir.appendingPathComponent("r"), projectsDir: dir)
+        let bindings = BindingStore(bindingsURL: dir.appendingPathComponent("b"), agySessionsURL: dir.appendingPathComponent("a"), messagesURL: dir.appendingPathComponent("m"), runtimeCtxURL: dir.appendingPathComponent("r"), projectsDir: dir, databaseURL: dir.appendingPathComponent("agy.db"), annotationsDir: dir.appendingPathComponent("annotations"))
         let engine = CodexEngine(jobStore: JobFileStore(dir: dir.appendingPathComponent("jobs")), telemetryStore: TelemetryStore(fileURL: dir.appendingPathComponent("t")), bindingStore: bindings, quotaURL: dir.appendingPathComponent("q"), configURL: dir.appendingPathComponent("defaults"))
         let server = LocalMCPHTTPServer(engine: engine, port: 0)
         try server.start()
@@ -111,7 +111,7 @@ final class HTTPTests: TestCase {
         let doctor = Process()
         doctor.executableURL = try builtCLI()
         doctor.arguments = ["--doctor"]
-        doctor.environment = ["CODEX_LIVE_PORT": String(port), "GRAVDEX_CONFIG_DIR": dir.path,
+        doctor.environment = ["CODEX_LIVE_PORT": String(port), "GRAVDEX_CONFIG_DIR": dir.path, "GRAVDEX_AGY_DB_FILE": dir.appendingPathComponent("agy.db").path, "GRAVDEX_ANNOTATIONS_DIR": dir.appendingPathComponent("annotations").path,
                               "GRAVDEX_CODEX_CONFIG_TOML": dir.appendingPathComponent("defaults").path, "PATH": "/usr/bin:/bin"]
         let output = Pipe()
         doctor.standardOutput = output

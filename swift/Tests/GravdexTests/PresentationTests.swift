@@ -109,16 +109,64 @@ import Testing
         #expect(GravdexFmt.plainPreview("") == "")
     }
 
+    @Test func tablePreviewsAndSpeedNames() throws {
+        #expect(GravdexFmt.plainPreview("**验收完成**。\n\n| 模块 | 已验证的行为 |\n|:---:|---:|\n| 存储 | 通过 |") == "验收完成。")
+        #expect(GravdexFmt.plainPreview("验收完成。 | 模块 | 行为 | |---|---| | 存储 | 通过 |") == "验收完成。")
+        #expect(GravdexFmt.plainPreview("| 模块 | 行为 |\n|---|---|\n| 存储 | 通过 |") == "模块 行为 存储 通过")
+        #expect(GravdexFmt.plainPreview("摘要 | 完成") == "摘要 完成")
+        #expect(GravdexFmt.plainPreview("支持 a|b 与 a || b") == "支持 a|b 与 a || b")
+        let options = try ["2x", "1.5x", ""].enumerated().map { index, multiplier in
+            try #require(CodexModelOption.parse(["slug": "m\(index)", "service_tiers": [
+                ["id": "priority", "name": "Fast", "description": "\(multiplier) speed"]]]))
+        }
+        for (id, model, label) in [("priority", "m0", "Fast (2x)"), ("fast", "m1", "Fast (1.5x)"), ("priority", "m2", "Fast"),
+                                   ("priority", "missing", "Fast"), ("default", "m0", "标准"), ("standard", "m0", "标准"), ("ultrafast", "m1", "Ultrafast")] {
+            #expect(CodexServiceTierOption.displayName(for: id, options: options, modelId: model) == label)
+        }
+    }
+
+    @MainActor @Test func firstLocalRefreshLoadsModelsAndBoundCardSelectsChannel() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (vm, store) = isolatedModel(in: dir)
+        defer { vm.stopObserving() }
+        let wire = try store.upsertBinding(agyId: "a", agyTitle: "旧名", codexId: "t", codexTitle: "开发", cwd: dir.path,
+                                           model: "m", effort: "low", serviceTier: "priority")
+        let options: [[String: Any]] = [["slug": "m", "display_name": "模型 M",
+                                          "service_tiers": [["id": "priority", "name": "Fast", "description": "2x"]]]]
+        try JSONSerialization.data(withJSONObject: ["models": options]).write(to: dir.appendingPathComponent("models_cache.json"))
+        vm.refreshLocalState()
+        let deadline = ProcessInfo.processInfo.systemUptime + 4
+        while vm.modelOptions.isEmpty && ProcessInfo.processInfo.systemUptime < deadline { try await Task.sleep(nanoseconds: 5_000_000) }
+        #expect(vm.modelOptions.count == 1 && vm.configLabel(wire) == "模型 M · low · Fast (2x)")
+        var session = try #require(vm.agySessions.first)
+        session.title = "实时会话标题"
+        vm.agySessions = [session]
+        #expect(vm.agyTitle(for: wire) == "实时会话标题")
+        vm.pairingAgyId = "other"
+        vm.selectAgy(session)
+        #expect(vm.activeBindingId == wire.id && vm.pairingAgyId == nil)
+        vm.bindings[0].enabled = false
+        #expect(vm.occupant(of: "t", except: "other")?.id == wire.id)
+        session.id = "other"
+        session.binding_id = nil
+        vm.selectAgy(session)
+        let occupied = CodexThreadInfo(id: "t", name: "开发", preview: "", cwd: dir.path, project_name: "项目",
+                                       model: "m", reasoning_effort: "low", branch: "", updated_at: 0, active_in_memory: false)
+        vm.connectWire(agy: session, codex: occupied)
+        #expect(vm.pairingAgyId == "other" && vm.toastMessage?.contains("已被「实时会话标题」占用") == true)
+    }
+
     @Test func wiredSessionDisplayTitle() throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let sessions = dir.appendingPathComponent("sessions.json")
         let store = BindingStore(bindingsURL: dir.appendingPathComponent("bindings.json"), agySessionsURL: sessions,
                                  messagesURL: dir.appendingPathComponent("messages"), runtimeCtxURL: dir.appendingPathComponent("ctx"),
-                                 projectsDir: dir.appendingPathComponent("projects"))
+                                 projectsDir: dir.appendingPathComponent("projects"), databaseURL: dir.appendingPathComponent("agy.db"), annotationsDir: dir.appendingPathComponent("annotations"))
         let project = "auto-trading-system"
         let rows = [("project", project), ("blank", ""), ("custom", "独立会话"), ("unwired", project)]
-        let data = rows.map { ["id": $0.0, "title": $0.1, "project_name": project, "summary": "最近消息"] }
+        let data = rows.map { ["id": $0.0, "title": $0.1, "project_name": project, "workspace_path": dir.path, "summary": "最近消息"] }
         try JSONSerialization.data(withJSONObject: ["conversations": data]).write(to: sessions)
         for id in ["project", "blank", "custom"] {
             _ = try store.upsertBinding(agyId: id, agyTitle: "交易工作台", codexId: id, codexTitle: "", cwd: dir.path, model: nil, effort: nil)
@@ -158,7 +206,7 @@ import Testing
     }
 
     @MainActor private func isolatedModel(in dir: URL) -> (GravdexViewModel, BindingStore) {
-        let bindings = BindingStore(bindingsURL: dir.appendingPathComponent("b"), agySessionsURL: dir.appendingPathComponent("a"), messagesURL: dir.appendingPathComponent("m"), runtimeCtxURL: dir.appendingPathComponent("r"), projectsDir: dir)
+        let bindings = BindingStore(bindingsURL: dir.appendingPathComponent("b"), agySessionsURL: dir.appendingPathComponent("a"), messagesURL: dir.appendingPathComponent("m"), runtimeCtxURL: dir.appendingPathComponent("r"), projectsDir: dir, databaseURL: dir.appendingPathComponent("agy.db"), annotationsDir: dir.appendingPathComponent("annotations"))
         let engine = CodexEngine(jobStore: JobFileStore(dir: dir), telemetryStore: TelemetryStore(fileURL: dir.appendingPathComponent("t")), bindingStore: bindings, quotaURL: dir.appendingPathComponent("q"), configURL: dir.appendingPathComponent("c"), binaryLookup: { nil })
         return (GravdexViewModel(engine: engine), bindings)
     }

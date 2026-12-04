@@ -15,7 +15,7 @@ let package = Package(
         .executable(name: "Gravdex", targets: ["Gravdex"])
     ],
     targets: [
-        .target(name: "GravdexCore"),
+        .target(name: "GravdexCore", linkerSettings: [.linkedLibrary("sqlite3")]),
         .executableTarget(name: "Gravdex", dependencies: ["GravdexCore"]),
         .testTarget(name: "GravdexTests", dependencies: ["GravdexCore"], swiftSettings: testSettings)
     ]

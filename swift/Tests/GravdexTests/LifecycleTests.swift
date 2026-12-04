@@ -34,7 +34,8 @@ final class LifecycleTests: TestCase {
         """#
         try Data(program.utf8).write(to: stub)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stub.path)
-        let bindings = BindingStore(bindingsURL: dir.appendingPathComponent("b"), agySessionsURL: dir.appendingPathComponent("a"), messagesURL: dir.appendingPathComponent("m"), runtimeCtxURL: dir.appendingPathComponent("r"), projectsDir: dir)
+        let bindings = BindingStore(bindingsURL: dir.appendingPathComponent("b"), agySessionsURL: dir.appendingPathComponent("a"), messagesURL: dir.appendingPathComponent("m"), runtimeCtxURL: dir.appendingPathComponent("r"), projectsDir: dir, databaseURL: dir.appendingPathComponent("agy.db"), annotationsDir: dir.appendingPathComponent("annotations"))
+        _ = try bindings.upsertBinding(agyId: "a", agyTitle: "", codexId: "thread", codexTitle: "", cwd: dir.path, model: nil, effort: nil)
         let jobs = JobFileStore(dir: dir.appendingPathComponent("jobs"))
         let engine = CodexEngine(jobStore: jobs, telemetryStore: TelemetryStore(fileURL: dir.appendingPathComponent("t")), bindingStore: bindings, quotaURL: dir.appendingPathComponent("q"), configURL: dir.appendingPathComponent("defaults"), binaryLookup: { stub.path })
         defer { engine.shutdown() }
@@ -73,7 +74,7 @@ final class LifecycleTests: TestCase {
             let task = Process()
             task.executableURL = exe
             task.arguments = flags
-            task.environment = ["GRAVDEX_CONFIG_DIR": dir.path, "GRAVDEX_CODEX_CONFIG_TOML": dir.appendingPathComponent("defaults").path, "CODEX_JOBS_DIR": dir.path, "PATH": "/usr/bin:/bin"]
+            task.environment = ["GRAVDEX_CONFIG_DIR": dir.path, "GRAVDEX_AGY_DB_FILE": dir.appendingPathComponent("agy.db").path, "GRAVDEX_ANNOTATIONS_DIR": dir.appendingPathComponent("annotations").path, "GRAVDEX_CODEX_CONFIG_TOML": dir.appendingPathComponent("defaults").path, "CODEX_JOBS_DIR": dir.path, "PATH": "/usr/bin:/bin"]
             let stdin = Pipe(), stdout = Pipe()
             task.standardInput = stdin
             task.standardOutput = stdout

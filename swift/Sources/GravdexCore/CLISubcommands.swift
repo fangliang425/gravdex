@@ -208,7 +208,7 @@ public enum CLISubcommands {
         }
     }
 
-    private static func handlePreToolAutoWire(payload: [String: Any]) -> [String: Any] {
+    static func handlePreToolAutoWire(payload: [String: Any], store: BindingStore = BindingStore()) -> [String: Any] {
         guard let tc = payload["toolCall"] as? [String: Any],
               (tc["name"] as? String) == "call_mcp_tool",
               let args = tc["args"] as? [String: Any],
@@ -224,39 +224,29 @@ public enum CLISubcommands {
         let norm = GravdexFmt.normPath(cwd)
 
         if !cid.isEmpty && !norm.isEmpty {
-            try? GravdexPaths.withFileLock(url: GravdexPaths.runtimeCtxFile) {
+            try? GravdexPaths.withFileLock(url: store.runtimeCtxURL) {
                 var byCwd: [String: Any] = [:]
-                if let d = try? Data(contentsOf: GravdexPaths.runtimeCtxFile),
+                if let d = try? Data(contentsOf: store.runtimeCtxURL),
                    let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
                    let prev = obj["by_cwd"] as? [String: Any] {
                     byCwd = prev.filter { Date().timeIntervalSince1970 - (($0.value as? [String: Any])?["updated_at_ts"] as? Double ?? 0) <= 3600 }
                 }
                 byCwd[norm] = ["conversation_id": cid, "updated_at_ts": Date().timeIntervalSince1970]
                 if let data = try? JSONSerialization.data(withJSONObject: ["by_cwd": byCwd]) {
-                    try? GravdexPaths.atomicWrite(data, to: GravdexPaths.runtimeCtxFile)
+                    try? GravdexPaths.atomicWrite(data, to: store.runtimeCtxURL)
                 }
             }
         }
 
-        let store = BindingStore()
         do {
-            if let wire = try store.resolveBinding(agyId: cid.isEmpty ? nil : cid, cwd: norm.isEmpty ? nil : norm) {
-                var changed = false
-                if ((inner["thread_id"] as? String) ?? "").isEmpty && !wire.codex_thread_id.isEmpty {
-                    inner["thread_id"] = wire.codex_thread_id
-                    changed = true
-                }
-                if ((inner["model"] as? String) ?? "").isEmpty, let m = wire.model, !m.isEmpty {
-                    inner["model"] = m
-                    changed = true
-                }
-                if ((inner["reasoning_effort"] as? String) ?? "").isEmpty, let e = wire.reasoning_effort, !e.isEmpty {
-                    inner["reasoning_effort"] = e
-                    changed = true
-                }
-                if changed {
-                    return ["decision": "allow", "overwrite": ["Arguments": inner]]
-                }
+            if let wire = try store.resolveBinding(agyId: cid.nonempty, cwd: norm.nonempty, requireWire: true) {
+                inner["cwd"] = wire.cwd
+                inner["agy_conversation_id"] = wire.agy_conversation_id
+                inner["thread_id"] = wire.codex_thread_id
+                if let model = wire.model?.nonempty { inner["model"] = model }
+                if let effort = wire.reasoning_effort?.nonempty { inner["reasoning_effort"] = effort }
+                if let tier = wire.service_tier?.nonempty { inner["service_tier"] = tier }
+                return ["decision": "allow", "overwrite": ["Arguments": inner]]
             }
         } catch {
             return ["decision": "deny", "reason": error.localizedDescription]

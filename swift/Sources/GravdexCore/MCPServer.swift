@@ -26,6 +26,8 @@ enum MCPDispatcher {
                     "prompt": ["type": "string", "minLength": 1],
                     "cwd": ["type": "string"],
                     "model": ["type": "string"],
+                    "service_tier": ["type": "string"],
+                    "agy_conversation_id": ["type": "string"],
                     "reasoning_effort": ["type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "ultra"]],
                     "thread_id": ["type": "string"],
                     "timeout_sec": ["type": "number", "minimum": 10, "maximum": 3600],
@@ -43,6 +45,8 @@ enum MCPDispatcher {
                     "prompt": ["type": "string", "minLength": 1],
                     "cwd": ["type": "string", "minLength": 1],
                     "model": ["type": "string"],
+                    "service_tier": ["type": "string"],
+                    "agy_conversation_id": ["type": "string"],
                     "reasoning_effort": ["type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "ultra"]],
                     "sandbox": ["type": "string", "enum": ["workspace-write", "read-only"], "default": "workspace-write"],
                     "thread_id": ["type": "string"],
@@ -61,6 +65,8 @@ enum MCPDispatcher {
                     "prompt": ["type": "string", "minLength": 1],
                     "cwd": ["type": "string", "minLength": 1],
                     "model": ["type": "string"],
+                    "service_tier": ["type": "string"],
+                    "agy_conversation_id": ["type": "string"],
                     "reasoning_effort": ["type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "ultra"]],
                     "sandbox": ["type": "string", "enum": ["workspace-write", "read-only"], "default": "workspace-write"],
                     "thread_id": ["type": "string"],
@@ -258,7 +264,9 @@ enum MCPDispatcher {
                 cwd: args["cwd"] as? String,
                 model: args["model"] as? String,
                 effort: args["reasoning_effort"] as? String,
+                serviceTier: args["service_tier"] as? String,
                 threadId: args["thread_id"] as? String,
+                agyId: args["agy_conversation_id"] as? String,
                 timeoutSec: max(10, min(7200, (args["timeout_sec"] as? Double) ?? 600))
             )
             return ("\(formatHeader(res))\n\((res["text"] as? String) ?? "")", res)
@@ -269,9 +277,11 @@ enum MCPDispatcher {
                 cwd: try reqStr("cwd"),
                 model: args["model"] as? String,
                 effort: args["reasoning_effort"] as? String,
+                serviceTier: args["service_tier"] as? String,
                 sandbox: (args["sandbox"] as? String) ?? "workspace-write",
                 threadId: args["thread_id"] as? String,
-                timeoutSec: max(10, min(7200, (args["timeout_sec"] as? Double) ?? 900))
+                timeoutSec: max(10, min(7200, (args["timeout_sec"] as? Double) ?? 900)),
+                agyId: args["agy_conversation_id"] as? String
             )
             return ("\(formatHeader(res.dict))\n\(res.text)", res.dict)
 
@@ -281,9 +291,11 @@ enum MCPDispatcher {
                 cwd: try reqStr("cwd"),
                 model: args["model"] as? String,
                 effort: args["reasoning_effort"] as? String,
+                serviceTier: args["service_tier"] as? String,
                 sandbox: (args["sandbox"] as? String) ?? "workspace-write",
                 threadId: args["thread_id"] as? String,
-                timeoutSec: max(10, min(7200, (args["timeout_sec"] as? Double) ?? 1800))
+                timeoutSec: max(10, min(7200, (args["timeout_sec"] as? Double) ?? 1800)),
+                agyId: args["agy_conversation_id"] as? String
             )
             let d = job.toDict()
             return ("\(formatHeader(d))\n\(jsonText(d))", d)

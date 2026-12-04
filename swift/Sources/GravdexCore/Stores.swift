@@ -52,6 +52,14 @@ enum GravdexPaths {
     static var projectsDir: URL {
         configDir.appendingPathComponent("projects", isDirectory: true)
     }
+    static var agyDatabase: URL {
+        if let path = ProcessInfo.processInfo.environment["GRAVDEX_AGY_DB_FILE"]?.nonempty { return URL(fileURLWithPath: path) }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/antigravity/conversation_summaries.db")
+    }
+    static var annotationsDir: URL {
+        if let path = ProcessInfo.processInfo.environment["GRAVDEX_ANNOTATIONS_DIR"]?.nonempty { return URL(fileURLWithPath: path) }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/antigravity/annotations")
+    }
     static var codexConfigToml: URL {
         if let path = ProcessInfo.processInfo.environment["GRAVDEX_CODEX_CONFIG_TOML"] { return URL(fileURLWithPath: path) }
         return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/config.toml")
@@ -216,6 +224,7 @@ enum PolicyEngine {
             }
         }
         var merged = try read(globalURL) ?? [:]
+        if merged["use_gravdex_bindings"] as? Bool == false { merged.removeValue(forKey: "use_gravdex_bindings") }
         if let cwd, !cwd.isEmpty {
             var dir = URL(fileURLWithPath: GravdexFmt.normPath(cwd))
             while true {
@@ -240,7 +249,12 @@ enum PolicyEngine {
         threadId: String?,
         globalURL: URL = GravdexPaths.configDir.appendingPathComponent("codex-mcp-policy.json")
     ) throws -> (model: String?, effort: String?, threadId: String?, preventConcurrent: Bool) {
-        guard let pol = try loadPolicy(cwd: cwd, globalURL: globalURL) else {
+        try apply(policy: loadPolicy(cwd: cwd, globalURL: globalURL), model: model, effort: effort, sandbox: sandbox, threadId: threadId)
+    }
+
+    static func apply(policy: WorkspacePolicy?, model: String?, effort: String?, sandbox: String, threadId: String?)
+        throws -> (model: String?, effort: String?, threadId: String?, preventConcurrent: Bool) {
+        guard let pol = policy else {
             return (model, effort, threadId, true)
         }
         if pol.codex_disabled == true {
@@ -273,7 +287,7 @@ enum PolicyEngine {
 // MARK: - Git Audit Helper
 
 enum GitAudit {
-    private static func runGit(_ args: [String], cwd: String, timeout: TimeInterval = 10) -> (Int32, String) {
+    static func runGit(_ args: [String], cwd: String, timeout: TimeInterval = 10) -> (Int32, String) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
         p.arguments = args
@@ -478,6 +492,7 @@ final class TelemetryStore {
         status: String,
         model: String,
         effort: String,
+        serviceTier: String? = nil,
         sandbox: String,
         cwd: String,
         threadId: String?,
@@ -511,6 +526,7 @@ final class TelemetryStore {
             "diff_stat": diffStat,
         ]
         if let tid = threadId { rec["thread_id"] = tid }
+        if let tier = serviceTier { rec["service_tier"] = tier }
         if let jid = jobId { rec["job_id"] = jid }
         if let tok = tokenUsage { rec["token_usage"] = tok.toDict() }
         if let err = error { rec["error"] = err }
@@ -649,7 +665,7 @@ final class TelemetryStore {
                     effective_sandbox: r["effective_sandbox"] as? String,
                     model: (r["model"] as? String) ?? "unknown",
                     reasoning_effort: (r["reasoning_effort"] as? String) ?? "",
-                    service_tier: nil,
+                    service_tier: r["service_tier"] as? String,
                     thread_id: r["thread_id"] as? String,
                     turn_id: nil,
                     prompt_preview: prompt,
@@ -685,19 +701,27 @@ final class BindingStore {
     let messagesURL: URL
     let runtimeCtxURL: URL
     let projectsDir: URL
+    private let sessionsPath: String
+    private let catalog: AgyCatalog
+    private let syncEnabled: Bool
 
     init(
         bindingsURL: URL = GravdexPaths.bindingsFile,
         agySessionsURL: URL = GravdexPaths.agySessionsFile,
         messagesURL: URL = GravdexPaths.messagesFile,
         runtimeCtxURL: URL = GravdexPaths.runtimeCtxFile,
-        projectsDir: URL = GravdexPaths.projectsDir
+        projectsDir: URL = GravdexPaths.projectsDir,
+        databaseURL: URL = GravdexPaths.agyDatabase, annotationsDir: URL = GravdexPaths.annotationsDir, syncEnabled: Bool = true
     ) {
         self.bindingsURL = bindingsURL
         self.agySessionsURL = agySessionsURL
+        sessionsPath = agySessionsURL.path
         self.messagesURL = messagesURL
         self.runtimeCtxURL = runtimeCtxURL
         self.projectsDir = projectsDir
+        self.syncEnabled = syncEnabled
+        projectIndex = StampedDirectory(projectsDir, extension: "json")
+        catalog = AgyCatalog(database: databaseURL, annotations: annotationsDir)
     }
 
     func loadDocument() -> BindingsDocument {
@@ -723,12 +747,26 @@ final class BindingStore {
         }
     }
 
-    private func editDocument<T>(_ changes: (inout BindingsDocument) -> T) throws -> T {
+    private func editDocument<T>(projects: ((BindingsDocument) -> [String])? = nil,
+                                 didSync: ((String, GeminiSyncOutcome) -> Void)? = nil,
+                                 _ changes: (inout BindingsDocument) throws -> T) throws -> T {
         try GravdexPaths.withFileLock(url: bindingsURL) {
             var doc = try loadDocLocked()
-            let result = changes(&doc)
+            let previous = projects?(doc) ?? []
+            let result = try changes(&doc)
             doc.updated_at = GravdexFmt.nowISO()
             try GravdexPaths.atomicWriteJSON(doc, to: bindingsURL)
+            var failed: [String] = []
+            for cwd in Set(previous + (projects?(doc) ?? [])) {
+                let outcome = syncEnabled ? GeminiSync.syncProject(cwd: cwd, bindings: doc.bindings,
+                    disabledConversations: Set(doc.disabled_conversations)) : .skipped
+                didSync?(cwd, outcome)
+                if syncEnabled && outcome == .skipped && GravdexFmt.isProjectDirectory(cwd) { failed.append(cwd) }
+            }
+            if didSync == nil && !failed.isEmpty {
+                throw NSError(domain: "GravdexGeminiSync", code: 500, userInfo: [NSLocalizedDescriptionKey:
+                    "连线变更已保存，但未能同步 GEMINI.md：" + failed.joined(separator: "、")])
+            }
             return result
         }
     }
@@ -741,22 +779,49 @@ final class BindingStore {
         cwd: String,
         model: String?,
         effort: String?,
-        enabled: Bool = true
+        enabled: Bool = true, codexCwd: String? = nil, serviceTier: String? = nil
     ) throws -> SessionBinding {
+        guard !agyId.isEmpty, !codexId.isEmpty, GravdexFmt.isProjectDirectory(cwd) else {
+            throw Self.denied("请选择有效的项目目录和会话。")
+        }
+        if let codexCwd, !GravdexFmt.isProjectDirectory(codexCwd) || GravdexFmt.normPath(cwd) != GravdexFmt.normPath(codexCwd) {
+            throw Self.denied("仅支持同项目连线：Antigravity 属于「\(cwd)」，Codex 属于「\(codexCwd)」。请选择同项目会话或点击「+ 新建」。")
+        }
+        let source = catalog.snapshot()
+        guard !source.excluded.contains(agyId), source.notes[agyId]?.archived != true else {
+            throw Self.denied("仅支持未归档的项目级主会话。")
+        }
+        if let row = source.rows.first(where: { $0["id"] as? String == agyId }) ?? sessionRows().first(where: { $0["id"] as? String == agyId }) {
+            let pid = row["project_id"] as? String ?? ""
+            guard !["outside-of-project", "default-cli-project"].contains(pid) else { throw Self.denied("仅支持项目级会话连线。") }
+            let workspace = (row["workspace_paths"] as? [String])?.first(where: GravdexFmt.isProjectDirectory) ?? (row["workspace_path"] as? String)?.nonempty ?? loadProjects()[pid]?.path.nonempty
+            if let workspace, GravdexFmt.normPath(workspace) != GravdexFmt.normPath(cwd) {
+                throw Self.denied("仅支持同项目连线：Antigravity 当前属于「\(workspace)」，所选目录为「\(cwd)」。请刷新后重新选择。")
+            }
+        }
         lock.lock()
         defer { lock.unlock() }
-        return try editDocument { doc in
+        return try editDocument(projects: { $0.bindings.filter { $0.agy_conversation_id == agyId }.map(\.cwd) }) { doc in
+            if let existing = doc.bindings.first(where: { $0.agy_conversation_id == agyId && $0.codex_thread_id != codexId }) {
+                throw Self.denied("仅支持 1 对 1 连线：左侧「\(existing.agy_title)」已连线至「\(existing.codex_title)」，请先断开旧连线。")
+            }
+            if let existing = doc.bindings.first(where: { $0.codex_thread_id == codexId && $0.agy_conversation_id != agyId }) {
+                throw Self.denied("仅支持 1 对 1 连线：右侧 Codex「\(existing.codex_title)」已被「\(existing.agy_title)」占用，请先断开旧连线。")
+            }
+            if codexCwd == nil, let other = doc.bindings.first(where: { $0.codex_thread_id == codexId && GravdexFmt.normPath($0.cwd) != GravdexFmt.normPath(cwd) }) {
+                throw Self.denied("仅支持同项目连线，Codex 会话已属于「\(other.cwd)」。")
+            }
             let normCwd = GravdexFmt.normPath(cwd)
             let now = GravdexFmt.nowISO()
             var result: SessionBinding
             if let idx = doc.bindings.firstIndex(where: { $0.agy_conversation_id == agyId }) {
                 var b = doc.bindings[idx]
-                b.codex_thread_id = codexId
                 if !agyTitle.isEmpty { b.agy_title = agyTitle }
                 if !codexTitle.isEmpty { b.codex_title = codexTitle }
                 if !normCwd.isEmpty { b.cwd = normCwd }
                 if let m = model { b.model = m.isEmpty ? nil : m }
                 if let e = effort { b.reasoning_effort = e.isEmpty ? nil : e }
+                if let tier = serviceTier { b.service_tier = tier.isEmpty ? nil : tier }
                 b.enabled = enabled
                 b.updated_at = now
                 doc.bindings[idx] = b
@@ -771,6 +836,7 @@ final class BindingStore {
                     cwd: normCwd,
                     model: model?.isEmpty == true ? nil : model,
                     reasoning_effort: effort?.isEmpty == true ? nil : effort,
+                    service_tier: serviceTier?.isEmpty == true ? nil : serviceTier,
                     enabled: enabled,
                     created_at: now,
                     updated_at: now,
@@ -789,7 +855,7 @@ final class BindingStore {
     func deleteBinding(id: String) throws {
         lock.lock()
         defer { lock.unlock() }
-        try editDocument { doc in
+        try editDocument(projects: { $0.bindings.filter { $0.id == id }.map(\.cwd) }) { doc in
             doc.bindings.removeAll { $0.id == id }
         }
     }
@@ -797,7 +863,7 @@ final class BindingStore {
     func setConversationDisabled(agyId: String, disabled: Bool) throws {
         lock.lock()
         defer { lock.unlock() }
-        try editDocument { doc in
+        try editDocument(projects: { $0.bindings.filter { $0.agy_conversation_id == agyId }.map(\.cwd) }) { doc in
             if disabled {
                 if !doc.disabled_conversations.contains(agyId) {
                     doc.disabled_conversations.append(agyId)
@@ -810,6 +876,55 @@ final class BindingStore {
                 doc.bindings[i].updated_at = GravdexFmt.nowISO()
             }
         }
+    }
+
+    private var syncCache: [String: (FileStamp?, [SessionBinding], Bool)] = [:]
+
+    func syncedProjects(_ doc: BindingsDocument) -> Set<String> {
+        let active = doc.bindings.filter { $0.enabled && !doc.disabled_conversations.contains($0.agy_conversation_id) }
+        let groups = Dictionary(grouping: active, by: \.cwd)
+        return lock.withLock {
+            syncCache = syncCache.filter { groups[$0.key] != nil }
+            return Set(groups.compactMap { path, wires in
+                let url = URL(fileURLWithPath: path).appendingPathComponent("GEMINI.md")
+                let stamp = FileStamp(url)
+                if let cached = syncCache[path], cached.0 == stamp && cached.1 == wires { return cached.2 ? path : nil }
+                let ok = GeminiSync.isCurrent(file: url, active: wires)
+                syncCache[path] = (stamp, wires, ok)
+                return ok ? path : nil
+            })
+        }
+    }
+
+    func syncBinding(id: String) throws -> GeminiSyncOutcome {
+        try lock.withLock {
+            try GravdexPaths.withFileLock(url: bindingsURL) {
+                let doc = try loadDocLocked()
+                guard let wire = doc.bindings.first(where: { $0.id == id }) else { throw Self.denied("连线已断开。") }
+                guard syncEnabled, wire.enabled, !doc.disabled_conversations.contains(wire.agy_conversation_id) else { return .skipped }
+                return GeminiSync.syncProject(cwd: wire.cwd, bindings: doc.bindings, disabledConversations: Set(doc.disabled_conversations))
+            }
+        }
+    }
+
+    func updateBindingConfig(id: String, model: String?, effort: String?, serviceTier: String?) throws -> (SessionBinding, GeminiSyncOutcome) {
+        try lock.withLock {
+            var outcome = GeminiSyncOutcome.skipped
+            let wire = try editDocument(projects: { $0.bindings.filter { $0.id == id }.map(\.cwd) },
+                                        didSync: { _, state in outcome = state }) { doc in
+                guard let i = doc.bindings.firstIndex(where: { $0.id == id }) else { throw Self.denied("连线已断开。") }
+                doc.bindings[i].model = model?.isEmpty == false ? model : nil
+                doc.bindings[i].reasoning_effort = effort?.isEmpty == false ? effort : nil
+                doc.bindings[i].service_tier = serviceTier?.isEmpty == false ? serviceTier : nil
+                doc.bindings[i].updated_at = GravdexFmt.nowISO()
+                return doc.bindings[i]
+            }
+            return (wire, outcome)
+        }
+    }
+
+    private static func denied(_ reason: String) -> NSError {
+        NSError(domain: "GravdexBinding", code: 403, userInfo: [NSLocalizedDescriptionKey: "Gravdex: " + reason])
     }
 
     private func inferRecentAgyId(forCwd normCwd: String) -> String? {
@@ -826,7 +941,7 @@ final class BindingStore {
         return cid.isEmpty ? nil : cid
     }
 
-    func resolveBinding(agyId: String? = nil, cwd: String? = nil) throws -> SessionBinding? {
+    func resolveBinding(agyId: String? = nil, cwd: String? = nil, requireWire: Bool = true) throws -> SessionBinding? {
         let doc = try lock.withLock { try loadDocLocked() }
         let norm = GravdexFmt.normPath(cwd ?? "")
         if !norm.isEmpty && doc.disabled_workspaces.map(GravdexFmt.normPath).contains(norm) {
@@ -847,23 +962,42 @@ final class BindingStore {
                         NSLocalizedDescriptionKey: "Gravdex: 会话连线「\(wire.agy_title) → \(wire.codex_title)」已暂停。",
                     ])
                 }
-                if !norm.isEmpty && !wire.cwd.isEmpty && GravdexFmt.normPath(wire.cwd) != norm { return nil }
+                guard GravdexFmt.isProjectDirectory(wire.cwd), !wire.codex_thread_id.isEmpty,
+                      norm.isEmpty || GravdexFmt.normPath(wire.cwd) == norm else {
+                    if requireWire { throw Self.denied("禁止跨项目调用 Codex，或连线项目目录已失效。") }
+                    return nil
+                }
+                if doc.disabled_workspaces.map(GravdexFmt.normPath).contains(GravdexFmt.normPath(wire.cwd)) { throw Self.denied("该项目已停用。") }
                 return wire
             }
+            if requireWire { throw Self.denied("当前 Antigravity 会话尚未建立连线，严禁调用 Codex。请先在 Gravdex 连线画布中连接该项目的会话。") }
+            return nil
         }
-        if agyId == nil && !norm.isEmpty {
-            let matches = doc.bindings.filter { $0.enabled && GravdexFmt.normPath($0.cwd) == norm }
-            return matches.max {
+        if GravdexFmt.isProjectDirectory(norm) {
+            let matches = doc.bindings.filter { $0.enabled && !$0.codex_thread_id.isEmpty && !doc.disabled_conversations.contains($0.agy_conversation_id) && GravdexFmt.normPath($0.cwd) == norm }
+            let latest = matches.max {
                 let lhs = $0.last_activity_at ?? $0.updated_at ?? ""
                 let rhs = $1.last_activity_at ?? $1.updated_at ?? ""
                 if let a = GravdexFmt.parseISO(lhs), let b = GravdexFmt.parseISO(rhs) { return a < b }
                 return lhs < rhs
             }
+            if let latest { return latest }
         }
+        if requireWire { throw Self.denied("项目「\(norm)」尚未建立活跃连线，严禁调用 Codex。") }
         return nil
     }
 
-    private var projectFiles: (FileStamp, [URL])?
+    private let projectIndex: StampedDirectory
+    private var projectSnapshot: (revision: UInt64, stamp: FileStamp?, projects: [String: (name: String, path: String)])?
+    private let sessionListLock = NSLock()
+    private struct SessionListKey: Equatable {
+        let catalog: UInt64
+        let projects: UInt64
+        let legacy: FileStamp?
+        let bindings: [SessionBinding]
+        let disabled: [String]
+    }
+    private var sessionList: (SessionListKey, ProjectDirectorySnapshot, [AgySession])?
     private var projectCache: [URL: (FileStamp, String, String, String)] = [:]
     private var sessionCache: (FileStamp, [[String: Any]])?
 
@@ -880,20 +1014,17 @@ final class BindingStore {
     }
 
     func loadProjects() -> [String: (name: String, path: String)] {
+        projectsSnapshot().projects
+    }
+
+    private func projectsSnapshot() -> (revision: UInt64, stamp: FileStamp?, projects: [String: (name: String, path: String)]) {
         lock.lock()
         defer { lock.unlock() }
+        let files = projectIndex.snapshot()
+        if let projectSnapshot, projectSnapshot.revision == files.revision { return projectSnapshot }
         var out: [String: (String, String)] = [:]
-        guard let stamp = FileStamp(projectsDir) else { return out }
-        let files: [URL]
-        if let projectFiles, projectFiles.0 == stamp { files = projectFiles.1 }
-        else {
-            files = (try? FileManager.default.contentsOfDirectory(at: projectsDir, includingPropertiesForKeys: nil)) ?? []
-            projectFiles = (stamp, files)
-            let live = Set(files)
-            projectCache = projectCache.filter { live.contains($0.key) }
-        }
-        for f in files where f.pathExtension == "json" {
-            guard let fileStamp = FileStamp(f) else { continue }
+        projectCache = projectCache.filter { files.entries[$0.key] != nil }
+        for (f, fileStamp) in files.entries {
             if let hit = projectCache[f], hit.0 == fileStamp { out[hit.1] = (hit.2, hit.3); continue }
             guard let data = try? Data(contentsOf: f),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
@@ -919,40 +1050,66 @@ final class BindingStore {
             projectCache[f] = (fileStamp, pid, label, ws)
             out[pid] = (label, ws)
         }
-        return out
+        let result = (files.revision, projectIndex.stamp, out)
+        projectSnapshot = result
+        return result
     }
 
     func listAgySessions(document: BindingsDocument? = nil) -> [AgySession] {
         let doc = document ?? loadDocument()
-        let projects = loadProjects()
+        sessionListLock.lock()
+        defer { sessionListLock.unlock() }
+        if let (key, directories, rows) = sessionList,
+           key.bindings == doc.bindings, key.disabled == doc.disabled_conversations,
+           directories.unchanged(), catalog.filesUnchanged(since: key.catalog),
+           lock.withLock({ projectIndex.filesUnchanged(since: key.projects) }) {
+            return rows
+        }
+        let source = catalog.snapshot()
+        let projectState = projectsSnapshot()
+        let key = SessionListKey(catalog: source.revision, projects: projectState.revision, legacy: FileStamp(path: sessionsPath),
+                                 bindings: doc.bindings, disabled: doc.disabled_conversations)
+        if let (previous, directories, rows) = sessionList, previous == key,
+           directories.unchanged() || directories.fallbackDirectoriesMatch() { return rows }
+        let directories = ProjectDirectorySnapshot()
+        catalog.watchInputs(source, in: directories)
+        directories.watchInput(projectsDir.path, stamp: projectState.stamp)
+        directories.watchInput(sessionsPath, stamp: key.legacy)
+        let projects = projectState.projects
         let disabledSet = Set(doc.disabled_conversations)
         var byAgy: [String: SessionBinding] = [:]
         for b in doc.bindings { byAgy[b.agy_conversation_id] = b }
 
-        var seen = Set<String>()
+        let databaseIDs = Set(source.rows.compactMap { $0["id"] as? String })
+        var seen = source.excluded.union(source.notes.filter { $0.value.archived }.keys)
         var result: [AgySession] = []
 
-        for item in sessionRows() {
+        for item in source.rows + sessionRows() {
             let cid = ((item["id"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
             if cid.isEmpty || seen.contains(cid) { continue }
             seen.insert(cid)
             let pid = (item["project_id"] as? String) ?? ""
+            guard !["outside-of-project", "default-cli-project"].contains(pid) else { continue }
             let proj = projects[pid]
-            let ws = ((item["workspace_path"] as? String) ?? "").isEmpty ? (proj?.path ?? "") : ((item["workspace_path"] as? String) ?? "")
-            let pname = ((item["project_name"] as? String) ?? "").isEmpty ? (proj?.name ?? GravdexFmt.projectName(ws)) : ((item["project_name"] as? String) ?? "")
             let wire = byAgy[cid]
+            var paths = (item["workspace_paths"] as? [String]) ?? [(item["workspace_path"] as? String)?.nonempty].compactMap { $0 }
+            if let mapped = proj?.path.nonempty { paths.append(mapped) }
+            if paths.isEmpty && !databaseIDs.contains(cid), let bound = wire?.cwd { paths.append(bound) }
+            guard let ws = paths.first(where: { directories.normalized($0) != nil }) else { continue }
+            let pname = (item["project_name"] as? String)?.nonempty ?? proj?.name.nonempty ?? GravdexFmt.projectName(ws)
             let rawTitle = (item["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let summary = item["summary"] as? String ?? ""
             let wireTitle = wire?.agy_title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let title: String
-            if (rawTitle.isEmpty || rawTitle == pname), !wireTitle.isEmpty, wireTitle != pname {
+            if let annotated = source.notes[cid]?.title.nonempty { title = annotated }
+            else if (rawTitle.isEmpty || rawTitle == pname), !wireTitle.isEmpty, wireTitle != pname {
                 title = wireTitle
             } else {
                 title = rawTitle.isEmpty ? summary.trimmingCharacters(in: .whitespacesAndNewlines) : rawTitle
             }
             result.append(
                 AgySession(
-                    id: cid,
+                    pinned: source.notes[cid]?.pinned == true, normCwd: directories.normalized(ws), id: cid,
                     title: title.isEmpty ? String(cid.prefix(8)) : title,
                     summary: summary,
                     project_id: pid,
@@ -967,12 +1124,12 @@ final class BindingStore {
             )
         }
 
-        for b in doc.bindings where !seen.contains(b.agy_conversation_id) {
+        for b in doc.bindings where !seen.contains(b.agy_conversation_id) && directories.normalized(b.cwd) != nil {
             seen.insert(b.agy_conversation_id)
             result.append(
                 AgySession(
-                    id: b.agy_conversation_id,
-                    title: b.agy_title,
+                    pinned: source.notes[b.agy_conversation_id]?.pinned == true, normCwd: directories.normalized(b.cwd), id: b.agy_conversation_id,
+                    title: source.notes[b.agy_conversation_id]?.title.nonempty ?? b.agy_title,
                     summary: "",
                     project_id: "",
                     project_name: GravdexFmt.projectName(b.cwd),
@@ -985,7 +1142,9 @@ final class BindingStore {
                 )
             )
         }
-        return result
+        let ordered = result.filter(\.pinned) + result.filter { !$0.pinned }
+        sessionList = (key, directories, ordered)
+        return ordered
     }
 
     func appendMessage(

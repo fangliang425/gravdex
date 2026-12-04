@@ -15,6 +15,8 @@ struct UIStateSnapshot {
     let bindings: [SessionBinding]
     let sessions: [AgySession]
     let messages: [BridgeMessage]
+    var syncedProjects: Set<String> = []
+    var modelOptions: [CodexModelOption]? = nil
 }
 
 private struct TitleDragArea: NSViewRepresentable {
@@ -35,10 +37,14 @@ final class GravdexViewModel: ObservableObject {
     @Published var runtime = RuntimeSnapshot()
     @Published var agySessions: [AgySession] = []
     @Published var codexThreads: [CodexThreadInfo] = []
+    @Published private(set) var modelOptions: [CodexModelOption] = []
+    @Published private(set) var syncedProjects = Set<String>()
+    @Published private(set) var savingConfiguration = false
     @Published var bindings: [SessionBinding] = []
     @Published var bridgeMessages: [BridgeMessage] = []
     @Published var activeBindingId: String? = nil
     @Published var selectedJobId: String? = nil
+    @Published private(set) var creatingThread = false
     @Published var loadingTopology = false
     @Published var toastMessage: String? = nil
     @Published var serverBindError: String? = nil
@@ -134,14 +140,16 @@ final class GravdexViewModel: ObservableObject {
         isRefreshing = true
         lastRefresh = ProcessInfo.processInfo.systemUptime
         let sampleProcess = isMainWindowVisible && activeTab == .runtime || isPopoverShown
+        let needsModels = modelOptions.isEmpty
         refreshQueue.async { [engine] in
+            let options = needsModels ? engine.listModelOptions(force: false) : nil
             let (stats, jobs) = engine.listMergedJobs(limit: 60)
             let doc = engine.bindingStore.loadDocument()
-            var sessions = engine.bindingStore.listAgySessions(document: doc)
-            for i in sessions.indices { sessions[i].normCwd = GravdexFmt.normPath(sessions[i].workspace_path) }
+            let sessions = engine.bindingStore.listAgySessions(document: doc)
             let snapshot = UIStateSnapshot(stats: stats, jobs: jobs, quota: engine.getCachedQuota(),
                 sampledProcess: sampleProcess, runtime: engine.buildRuntimeSnapshot(sampleProcess: sampleProcess), bindings: doc.bindings, sessions: sessions,
-                messages: engine.bindingStore.listMessages(limit: 100))
+                messages: engine.bindingStore.listMessages(limit: 100), syncedProjects: engine.bindingStore.syncedProjects(doc),
+                modelOptions: options)
             DispatchQueue.main.async {
                 self.apply(snapshot)
                 self.isRefreshing = false
@@ -154,6 +162,7 @@ final class GravdexViewModel: ObservableObject {
     }
 
     func apply(_ snapshot: UIStateSnapshot) {
+        if modelOptions.isEmpty, let loaded = snapshot.modelOptions, !loaded.isEmpty { modelOptions = loaded }
         if stats != snapshot.stats { stats = snapshot.stats }
         if jobs != snapshot.jobs { jobs = snapshot.jobs }
         if selectedJobId == nil, let first = jobs.first { selectedJobId = first.id }
@@ -166,8 +175,13 @@ final class GravdexViewModel: ObservableObject {
             rt.codexRssMb = runtime.codexRssMb
         }
         if runtime != rt { runtime = rt }
+        if syncedProjects != snapshot.syncedProjects { syncedProjects = snapshot.syncedProjects }
         if bindings != snapshot.bindings { bindings = snapshot.bindings }
         if activeBindingId == nil, let first = bindings.first { activeBindingId = first.id }
+        if let pairingAgyId, let existing = bindings.first(where: { $0.agy_conversation_id == pairingAgyId }) {
+            activeBindingId = existing.id
+            self.pairingAgyId = nil
+        }
         if agySessions != snapshot.sessions { agySessions = snapshot.sessions }
         if bridgeMessages != snapshot.messages { bridgeMessages = snapshot.messages }
         updateTimer()
@@ -179,12 +193,10 @@ final class GravdexViewModel: ObservableObject {
         loadingTopology = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-            let threads = self.engine.listCodexThreads(limit: 50, force: force).map { thread in
-                var result = thread
-                result.normCwd = GravdexFmt.normPath(thread.cwd)
-                return result
-            }
+            let threads = self.engine.listCodexThreads(limit: 100, force: force)
+            let liveOptions = self.engine.listModelOptions(force: force, preferLive: true)
             DispatchQueue.main.async {
+                if !liveOptions.isEmpty && self.modelOptions != liveOptions { self.modelOptions = liveOptions }
                 if self.codexThreads != threads { self.codexThreads = threads }
                 self.refreshLocalState()
                 self.loadingTopology = false
@@ -285,17 +297,91 @@ final class GravdexViewModel: ObservableObject {
         }
     }
 
+    func selectAgy(_ agy: AgySession) {
+        if let id = agy.binding_id ?? bindings.first(where: { $0.agy_conversation_id == agy.id })?.id {
+            activeBindingId = id
+            pairingAgyId = nil
+        } else {
+            pairingAgyId = agy.disabled || pairingAgyId == agy.id ? nil : agy.id
+        }
+    }
+
+    func occupant(of thread: String, except agyId: String) -> SessionBinding? {
+        bindings.first { $0.codex_thread_id == thread && $0.agy_conversation_id != agyId }
+    }
+
     func connectWire(agy: AgySession, codex: CodexThreadInfo) {
-        let cwd = agy.workspace_path.isEmpty ? codex.cwd : agy.workspace_path
+        if let prior = occupant(of: codex.id, except: agy.id) {
+            showToast("该 Codex 会话已被「\(agyTitle(for: prior))」占用，仅支持 1 对 1 连线，请先断开原连线。")
+            return
+        }
+        if let bound = bindings.first(where: { $0.agy_conversation_id == agy.id }) {
+            activeBindingId = bound.id
+            pairingAgyId = nil
+            return
+        }
+        if let project = agy.normCwd, let target = codex.normCwd, project != target {
+            showToast("仅支持同项目连线。请选择「\(agy.project_name)」中的会话，或点击「+ 新建」。")
+            return
+        }
+        let cwd = agy.workspace_path
         let model = codex.model.isEmpty ? runtime.defaultModel : codex.model
         let effort = codex.reasoning_effort.isEmpty ? runtime.defaultEffort : codex.reasoning_effort
+        let choice = modelOptions.first { $0.id == model }?.selection(effort: effort, tier: runtime.serviceTier)
+        let tier = choice?.tier ?? runtime.serviceTier
         editBindings({
             try $0.upsertBinding(agyId: agy.id, agyTitle: agy.title, codexId: codex.id, codexTitle: codex.name,
-                                 cwd: cwd, model: model, effort: effort)
+                                 cwd: cwd, model: model, effort: choice?.effort ?? effort, codexCwd: codex.cwd, serviceTier: tier)
         }) { wire in
             if self.activeBindingId != wire.id { self.activeBindingId = wire.id }
             if self.pairingAgyId == agy.id { self.pairingAgyId = nil }
             self.showToast("已建立连线：\(agy.title) ⇄ \(codex.name)")
+        }
+    }
+
+    var currentWire: SessionBinding? { activeWires.first { $0.id == activeBindingId } ?? activeWires.first }
+
+    func projectName(for wire: SessionBinding) -> String {
+        agySessions.first { $0.id == wire.agy_conversation_id }?.project_name.nonempty ?? GravdexFmt.projectName(wire.cwd)
+    }
+
+    func agyTitle(for wire: SessionBinding) -> String {
+        agySessions.first { $0.id == wire.agy_conversation_id }?.title.nonempty ?? wire.agy_title
+    }
+
+    func speedLabel(_ tier: String, model: String) -> String {
+        CodexServiceTierOption.displayName(for: tier, options: modelOptions, modelId: model)
+    }
+
+    func configLabel(_ wire: SessionBinding) -> String {
+        let model = wire.model ?? runtime.defaultModel
+        let display = modelOptions.first { $0.id == model }?.display_name.nonempty ?? model
+        return [display, wire.reasoning_effort ?? runtime.defaultEffort,
+                speedLabel(wire.service_tier ?? runtime.serviceTier, model: model)].joined(separator: " · ")
+    }
+
+    func syncGemini(_ wire: SessionBinding) {
+        editBindings({ try $0.syncBinding(id: wire.id) }) { outcome in
+            self.showToast(outcome == .skipped ? "GEMINI.md 同步失败" : "GEMINI.md 已同步")
+        }
+    }
+
+    func configure(_ wire: SessionBinding, model: CodexModelOption, effort: String?, tier: String?) {
+        guard !savingConfiguration else { return }
+        savingConfiguration = true
+        let choice = model.selection(effort: effort, tier: tier)
+        refreshQueue.async { [engine] in
+            let result = Result { try engine.bindingStore.updateBindingConfig(id: wire.id, model: model.id, effort: choice.effort, serviceTier: choice.tier) }
+            DispatchQueue.main.async {
+                self.savingConfiguration = false
+                switch result {
+                case .success(let (updated, outcome)):
+                    if let i = self.bindings.firstIndex(where: { $0.id == wire.id }) { self.bindings[i] = updated }
+                    self.showToast(self.configLabel(updated) + (outcome == .skipped ? " · GEMINI.md 同步失败" : " · 已保存"))
+                    self.refreshLocalState()
+                case .failure(let error): self.showToast(error.localizedDescription)
+                }
+            }
         }
     }
 
@@ -321,24 +407,29 @@ final class GravdexViewModel: ObservableObject {
                     done(value)
                     self.refreshLocalState()
                 case .failure(let error):
+                    self.refreshLocalState()
                     self.showToast(error.localizedDescription)
                 }
             }
         }
     }
 
-    func createCodexThread(name: String, cwd: String) {
+    func createCodexThread(name: String, cwd: String, connectTo agy: AgySession? = nil) {
+        guard !creatingThread else { return }
+        creatingThread = true
         showToast("正在创建 Codex 会话…")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             do {
                 let th = try self.engine.createCodexThread(cwd: cwd, name: name)
                 DispatchQueue.main.async {
+                    self.creatingThread = false
                     self.refreshTopology(force: true)
+                    if let agy, self.pairingAgyId == agy.id { self.connectWire(agy: agy, codex: th) }
                     self.showToast("已创建 Codex 会话「\(th.name)」")
                 }
             } catch {
-                DispatchQueue.main.async { self.showToast("创建失败：\(error.localizedDescription)") }
+                DispatchQueue.main.async { self.creatingThread = false; self.showToast("创建失败：\(error.localizedDescription)") }
             }
         }
     }
@@ -552,21 +643,19 @@ struct GravdexRootView: View {
         return VStack(spacing: 13) {
             // 1. Active Wire Ribbon
             HStack(spacing: 10) {
-                if let wire = vm.activeWires.first {
-                    StatusPill(text: "主控", color: palette.accent)
-                    Text(wire.agy_title).lineLimit(1)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundColor(palette.text)
-                    Text("━━━●━━━▶")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .foregroundColor(palette.accent)
-                    StatusPill(text: "从属", color: palette.ok)
-                    Text(wire.codex_title).lineLimit(1)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundColor(palette.text)
-                    if vm.activeWires.count > 1 {
-                        Text("等 \(vm.activeWires.count) 条连线").font(.system(size: 11.5)).foregroundColor(palette.muted)
+                if let wire = vm.currentWire {
+                    Label(vm.projectName(for: wire), systemImage: "folder.fill")
+                        .font(.system(size: 10.5, weight: .medium)).foregroundColor(palette.muted)
+                        .lineLimit(1).padding(.horizontal, 7).padding(.vertical, 3).background(Capsule().fill(palette.surfaceElevated))
+                    if vm.agyTitle(for: wire) != vm.projectName(for: wire) {
+                        Text(vm.agyTitle(for: wire)).font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(palette.text).lineLimit(1)
                     }
+                    Image(systemName: "arrow.right").font(.caption2).foregroundColor(palette.muted)
+                    Text(wire.codex_title).font(.system(size: 12.5, weight: .medium)).foregroundColor(palette.text).lineLimit(1)
+                    Text(vm.configLabel(wire)).font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(palette.muted).lineLimit(1).padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(Capsule().fill(palette.surfaceSoft)).help(vm.configLabel(wire))
                     Spacer()
                     Button("管理连线 →") { vm.activeTab = .topology }
                         .buttonStyle(.bordered)
@@ -605,7 +694,7 @@ struct GravdexRootView: View {
                                 color: isRunning ? palette.accent : (heroJob?.status == "completed" ? palette.ok : (heroJob == nil ? palette.muted : palette.err))
                             )
                             Spacer()
-                            Text("\(heroJob?.model ?? vm.runtime.defaultModel) · \(heroJob?.reasoning_effort ?? vm.runtime.defaultEffort) · \(vm.runtime.serviceTier)")
+                            Text("\(heroJob?.model ?? vm.runtime.defaultModel) · \(heroJob?.reasoning_effort ?? vm.runtime.defaultEffort) · \(vm.speedLabel(vm.runtime.serviceTier, model: vm.runtime.defaultModel))")
                                 .font(.system(size: 11.5, design: .monospaced))
                                 .foregroundColor(palette.muted)
                         }
@@ -1479,20 +1568,26 @@ struct MenuBarPopoverView: View {
                     .font(.system(size: 14.5, weight: .bold))
                 Spacer()
                 if !vm.runningJobs.isEmpty {
-                    StatusPill(text: "\(vm.runningJobs.count) 运行中", color: palette.warn, dot: true)
+                    StatusPill(text: "\(vm.runningJobs.count) 运行中", color: palette.warn, dot: true).padding(0.5)
                 } else if vm.runtime.mcpListening {
-                    StatusPill(text: "MCP 运行健康", color: palette.ok, dot: true)
+                    StatusPill(text: "MCP 运行健康", color: palette.ok, dot: true).padding(0.5)
                 } else {
-                    StatusPill(text: "端口异常", color: palette.err, dot: true)
+                    StatusPill(text: "端口异常", color: palette.err, dot: true).padding(0.5)
                 }
             }
 
             // 2. Active Session Wire Card
             HStack(spacing: 8) {
-                if let wire = vm.activeWires.first {
-                    Text("▲ \(wire.agy_title)  →  ⬢ \(wire.codex_title)")
-                        .font(.system(size: 12, weight: .medium))
-                        .lineLimit(1)
+                if let wire = vm.currentWire {
+                    VStack(alignment: .leading, spacing: 3) {
+                        if vm.projectName(for: wire) != vm.agyTitle(for: wire) {
+                            Label(vm.projectName(for: wire), systemImage: "folder.fill")
+                                .font(.system(size: 10.5, weight: .medium)).foregroundColor(palette.muted)
+                        }
+                        Text("\(vm.agyTitle(for: wire)) → \(wire.codex_title)").font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                        Text(vm.configLabel(wire)).font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(palette.muted).fixedSize(horizontal: false, vertical: true)
+                    }.help("\(vm.agyTitle(for: wire)) → \(wire.codex_title)")
                 } else {
                     Text("尚未建立会话连线")
                         .font(.system(size: 12))
@@ -1531,7 +1626,7 @@ struct MenuBarPopoverView: View {
                         .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                         .lineLimit(1).minimumScaleFactor(0.8)
                         .help(vm.runtime.defaultModel)
-                    Text("\(vm.runtime.defaultEffort) · \(vm.runtime.serviceTier)")
+                    Text("\(vm.runtime.defaultEffort) · \(vm.speedLabel(vm.runtime.serviceTier, model: vm.runtime.defaultModel))")
                         .font(.system(size: 10.5)).foregroundColor(palette.muted)
                 }
                 .padding(9)

@@ -63,14 +63,14 @@ final class CoreTests: TestCase {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let file = dir.appendingPathComponent("bindings")
-        let store = BindingStore(bindingsURL: file, agySessionsURL: dir.appendingPathComponent("sessions"), messagesURL: dir.appendingPathComponent("messages"), runtimeCtxURL: dir.appendingPathComponent("runtime"), projectsDir: dir)
+        let store = BindingStore(bindingsURL: file, agySessionsURL: dir.appendingPathComponent("sessions"), messagesURL: dir.appendingPathComponent("messages"), runtimeCtxURL: dir.appendingPathComponent("runtime"), projectsDir: dir, databaseURL: dir.appendingPathComponent("agy.db"), annotationsDir: dir.appendingPathComponent("annotations"))
         func bind(_ id: String) throws {
             _ = try store.upsertBinding(agyId: id, agyTitle: "", codexId: id, codexTitle: "", cwd: dir.path, model: "", effort: "")
         }
         try bind("one")
         try check(try store.resolveBinding(agyId: "one", cwd: dir.path)?.model == nil)
-        try check(try store.resolveBinding(agyId: "one", cwd: "/") == nil)
-        try check(try store.resolveBinding(agyId: "two", cwd: dir.path) == nil)
+        try check(try store.resolveBinding(agyId: "one", cwd: "/", requireWire: false) == nil)
+        try check(try store.resolveBinding(agyId: "two", cwd: dir.path, requireWire: false) == nil)
         try check(try store.resolveBinding(cwd: dir.path)?.codex_thread_id == "one")
         try store.setConversationDisabled(agyId: "one", disabled: true)
         do { _ = try store.resolveBinding(agyId: "one", cwd: "/"); throw TestFailure("disabled binding accepted") }
@@ -90,7 +90,7 @@ final class CoreTests: TestCase {
         let file = root.appendingPathComponent("messages")
         func store() -> BindingStore {
             BindingStore(bindingsURL: root.appendingPathComponent("wires"), agySessionsURL: root.appendingPathComponent("sessions"),
-                         messagesURL: file, runtimeCtxURL: root.appendingPathComponent("ctx"), projectsDir: root)
+                         messagesURL: file, runtimeCtxURL: root.appendingPathComponent("ctx"), projectsDir: root, databaseURL: root.appendingPathComponent("agy.db"), annotationsDir: root.appendingPathComponent("annotations"))
         }
         let first = store(), other = store()
         for i in 0...1000 {
@@ -105,9 +105,10 @@ final class CoreTests: TestCase {
         try Data("model = \"m#1\" # comment\r\nservice_tier = 'fast'\r\n".utf8).write(to: toml)
         let defaults = CodexDiscovery.readCodexDefaults(url: toml)
         try check(defaults.model == "m#1" && defaults.serviceTier == "fast")
-        let bindings = Data(#"{"bindings":[{"id":"a","cwd":"/tmp","enabled":true,"updated_at":"2025-01-01"},{"id":"b","cwd":"/tmp","enabled":true,"last_activity_at":"2026-01-01"}]}"#.utf8)
-        try bindings.write(to: root.appendingPathComponent("wires"))
-        try check(try first.resolveBinding(cwd: "/tmp")?.id == "b")
+        let rows = [["id": "a", "codex_thread_id": "a", "cwd": root.path, "updated_at": "2025-01-01"],
+                    ["id": "b", "codex_thread_id": "b", "cwd": root.path, "last_activity_at": "2026-01-01"]]
+        try JSONSerialization.data(withJSONObject: ["bindings": rows]).write(to: root.appendingPathComponent("wires"))
+        try check(try first.resolveBinding(cwd: root.path)?.id == "b")
     }
 
     #if !canImport(XCTest)
@@ -143,15 +144,17 @@ final class CoreTests: TestCase {
         try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
         let file = sub.appendingPathComponent("测 试")
         try Data("base".utf8).write(to: file)
-        try git("add", ".")
-        try git("-c", "user.name=Test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+        // Intent-to-add gives diff a baseline in an unborn repository. Removing
+        // the index entries restores a clean status while preserving both files.
+        try Data("/global\n/.codex-mcp-policy.json\n/子 目录/测 试\n".utf8).write(to: dir.appendingPathComponent(".git/info/exclude"))
+        try git("add", "-N", "-f", "--", ".codex-mcp-policy.json", "子 目录/测 试")
         try Data("edit".utf8).write(to: local)
         let before = GitAudit.snapshotStatus(cwd: sub.path)
         try Data("changed".utf8).write(to: file)
         let (delta, stat) = GitAudit.computeDelta(cwd: sub.path, before: before)
         try check(delta.map(\.path) == ["子 目录/测 试"] && !stat.contains(".codex-mcp-policy"))
         let dirty = GitAudit.snapshotStatus(cwd: sub.path)
-        try git("restore", ".")
+        try git("rm", "--cached", "-f", "--", ".codex-mcp-policy.json", "子 目录/测 试")
         let restored = GitAudit.computeDelta(cwd: sub.path, before: dirty).0
         try check(restored.contains(ChangedFile(path: "子 目录/测 试", status: "reverted_or_committed")))
         for i in 0..<900 { try Data().write(to: sub.appendingPathComponent(String(repeating: "x", count: 120) + String(i))) }

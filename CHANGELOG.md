@@ -2,6 +2,25 @@
 
 All notable changes to `antigravity-codex-mcp` will be documented in this file.
 
+## [4.2.0] - 2026-12-04
+
+### Added
+- **Direct Local Antigravity Project-Session Discovery (`swift/Sources/GravdexCore/AgyCatalog.swift`)**: Reads `~/.gemini/antigravity/conversation_summaries.db` via built-in macOS `libsqlite3` (`SQLITE_OPEN_READONLY`, WAL-safe) together with `annotations/*.pbtxt` and `~/.gemini/config/projects/*.json`. Automatically filters out archived, subagent (`nesting_depth != 0`), `outside-of-project`, `default-cli-project`, and non-project `/tmp` sessions so both columns display only real project-scoped sessions with prominent project badges.
+- **Strict 1-to-1 Same-Project Wiring & Default-Deny Enforcement (`Stores.swift`, `CLISubcommands.swift`, `CodexEngine.swift`, `TopologyView.swift`)**:
+  - Bidirectional uniqueness enforced under cross-process `flock` (no 1-to-many or many-to-1) plus same-project directory enforcement.
+  - UI locks occupied Codex threads with `"已被占用"` badges, keeps already-wired left cards in inspect/chat mode (must disconnect first to rewire), and provides one-click same-project Codex creation when no idle thread exists.
+  - Default-Deny (fail-closed) in both `--hook-sync` and MCP `CodexEngine`: unwired or cross-project Antigravity conversations are physically blocked from invoking `codex_start_task`, `codex_run_task`, or `codex_ask`.
+- **Automatic Idempotent Project `GEMINI.md` Sync (`swift/Sources/GravdexCore/GeminiSync.swift`)**: Automatically creates or updates `<!-- GRAVDEX:AUTO-WIRE:START --> ... <!-- GRAVDEX:AUTO-WIRE:END -->` in the wired project's `GEMINI.md` (full delegation instructions for new projects, compact status block preserving 100% of handwritten rules when custom Gravdex rules already exist), registers untracked `GEMINI.md` in `.git/info/exclude` (supporting normal repos and linked worktrees), and cleanly removes the marker block or auto-created file when the last active wire is disconnected.
+- **Per-Wire Live Model, Reasoning Effort & Speed Selection (`ModelCatalog.swift`, `CodexEngine.swift`, `TopologyView.swift`, `Views.swift`)**: Dynamically loads official Codex `model/list` (`serviceTiers` + `supportedReasoningEfforts`), lets each wire independently pick Model, Effort (`low`–`ultra`), and Speed (`标准` / `Fast (1.5x/2x)` / `Ultrafast`), auto-clamps unsupported tiers on model switch, updates `GEMINI.md`, and passes official `serviceTier` directly in `turn/start` without restarting Codex.
+
+### Performance & Polish
+- **100×+ Hot-Path Caching on New v4.2 Paths**:
+  - `BindingStore.listAgySessions` (100 SQLite rows, 8 projects, 32 annotations): **`6.33 ms` → `26.5–31.8 µs`** (**214×–239× faster**).
+  - `CodexEngine.listModelOptions` (24 models): **`396–447 µs` → `2.5–3.1 µs`** (**141×–159× faster**).
+  - Live settled idle CPU: **`0.0%`**, RSS **`42.6 MB`**, Keep-Alive `/api/runtime` median **`0.239 ms`**.
+- **Apple Studio Visual Hierarchy Polish**: Refined muted eyebrow project badges with 13pt bold session titles, compact divider-separated Model/Effort/Speed controls, single-row Overview wire banner, humanized speed labels (`标准` / `Fast (2x)` / `Ultrafast`), live Antigravity titles across all ribbons, and Markdown table noise stripping in one-line previews.
+- **Expanded Test Suite**: **31/31 Swift Testing tests (6 suites)** + **26/26 Python CI tests** passing, including 8-way concurrent 1-to-1 lock race, WAL/annotation/symlink cache invalidation, worktree `info/exclude`, offscreen Retina wire pixels, and WCAG AA contrast.
+
 ## [4.1.0] - 2026-12-04
 
 ### Added

@@ -31,14 +31,14 @@ final class ProcessStoreTests: TestCase {
         """#
         try Data(program.utf8).write(to: stub)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stub.path)
-        let store = BindingStore(bindingsURL: dir.appendingPathComponent("gravdex-bindings.json"), agySessionsURL: dir.appendingPathComponent("sessions"), messagesURL: dir.appendingPathComponent("gravdex-messages.jsonl"), runtimeCtxURL: dir.appendingPathComponent("ctx"), projectsDir: dir)
+        let store = BindingStore(bindingsURL: dir.appendingPathComponent("gravdex-bindings.json"), agySessionsURL: dir.appendingPathComponent("sessions"), messagesURL: dir.appendingPathComponent("gravdex-messages.jsonl"), runtimeCtxURL: dir.appendingPathComponent("ctx"), projectsDir: dir, databaseURL: dir.appendingPathComponent("agy.db"), annotationsDir: dir.appendingPathComponent("annotations"))
         let wire = try store.upsertBinding(agyId: "a", agyTitle: "", codexId: "t", codexTitle: "", cwd: dir.path, model: "", effort: "")
         var children: [(Process, FileHandle)] = []
         for worker in 0..<6 {
             let task = Process()
             task.executableURL = exe
             task.arguments = ["--mcp-stdio"]
-            task.environment = ["GRAVDEX_CONFIG_DIR": dir.path, "GRAVDEX_CODEX_CONFIG_TOML": dir.appendingPathComponent("defaults").path, "CODEX_BIN": stub.path, "PATH": "/usr/bin:/bin"]
+            task.environment = ["GRAVDEX_CONFIG_DIR": dir.path, "GRAVDEX_AGY_DB_FILE": dir.appendingPathComponent("agy.db").path, "GRAVDEX_ANNOTATIONS_DIR": dir.appendingPathComponent("annotations").path, "GRAVDEX_CODEX_CONFIG_TOML": dir.appendingPathComponent("defaults").path, "CODEX_BIN": stub.path, "PATH": "/usr/bin:/bin"]
             let input = Pipe(), output = Pipe()
             task.standardInput = input
             task.standardOutput = output

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Reproducible zero-dependency Pure Swift builder for /Applications/Gravdex.app (v4.1.0)
+# Reproducible zero-dependency Pure Swift builder for /Applications/Gravdex.app (v4.2.0)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Gravdex"
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 BUNDLE_ID="com.fangliang.gravdex"
-VERSION="4.1.0"
+VERSION="4.2.0"
 BUILD_DIR="$ROOT/swift/build"
 APP_BUNDLE="$BUILD_DIR/${APP_NAME}.app"
 INSTALL_DEST="/Applications/${APP_NAME}.app"
@@ -30,7 +30,7 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 swiftc -O -parse-as-library -emit-library -static -emit-module -module-name GravdexCore \
   -emit-module-path "$BUILD_DIR/GravdexCore.swiftmodule" "$ROOT"/swift/Sources/GravdexCore/*.swift \
   -target "$(uname -m)-apple-macos13.0" -o "$BUILD_DIR/libGravdexCore.a"
-swiftc -O -parse-as-library -target "$(uname -m)-apple-macos13.0" -I "$BUILD_DIR" -L "$BUILD_DIR" -lGravdexCore \
+swiftc -O -parse-as-library -target "$(uname -m)-apple-macos13.0" -I "$BUILD_DIR" -L "$BUILD_DIR" -lGravdexCore -lsqlite3 \
   "$ROOT/swift/Sources/Gravdex/AppMain.swift" \
   -o "$APP_BUNDLE/Contents/MacOS/${APP_NAME}"
 

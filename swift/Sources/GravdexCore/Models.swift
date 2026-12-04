@@ -5,7 +5,7 @@ import Foundation
 public enum GravdexMeta {
     static var supportsUserNotifications: Bool { Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil }
     static let appName = "Gravdex"
-    static let version = "4.1.0"
+    static let version = "4.2.0"
     public static let bundleId = "com.fangliang.gravdex"
     static let defaultPort: Int = {
         if let raw = ProcessInfo.processInfo.environment["CODEX_LIVE_PORT"]?.trimmingCharacters(in: .whitespaces),
@@ -50,7 +50,32 @@ enum GravdexFmt {
         }
     }
 
-    static func plainPreview(_ text: String) -> String {
+    private static let tableDivider = try! NSRegularExpression(pattern: #"\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+\|?"#)
+
+    static func plainPreview(_ input: String) -> String {
+        var text = input
+        if text.contains("|") {
+            let ns = text as NSString
+            if let divider = tableDivider.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) {
+                let before = ns.substring(to: divider.range.location).trimmingCharacters(in: .whitespacesAndNewlines)
+                let prefix: String?
+                if let newline = before.lastIndex(where: \.isNewline) {
+                    prefix = String(before[..<newline]).nonempty
+                } else if !ns.substring(to: divider.range.location).hasSuffix("\n"),
+                          let pipe = before.firstIndex(of: "|") {
+                    // The engine can send a preview with the whole table on one line.
+                    prefix = String(before[..<pipe]).nonempty
+                } else {
+                    prefix = nil
+                }
+                if let prefix { text = prefix }
+                else {
+                    text = tableDivider.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: ns.length), withTemplate: " ")
+                        .replacingOccurrences(of: "|", with: " ")
+                }
+            }
+            text = text.replacingOccurrences(of: #"(?<!\S)\|(?!\S)"#, with: " ", options: .regularExpression)
+        }
         let plain: String
         if text.contains(where: { "[*_`".contains($0) }),
            let parsed = try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
@@ -228,6 +253,39 @@ enum GravdexFmt {
 
     private static let pathLock = NSLock()
     private static var paths: [String: (dev_t, ino_t, String)] = [:]
+
+    private static let excludedProjects: Set<String> = {
+        let home = ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()
+        return ["/", "/private/tmp", "/tmp", "/Applications", "/Users", "/System", "/Library",
+                normPath(home), normPath(NSHomeDirectory())]
+    }()
+    private static var projectPaths: [String: (device: dev_t, inode: ino_t, canonical: String, allowed: Bool)] = [:]
+
+    static func isProjectDirectory(_ path: String) -> Bool { normalizedProjectDirectory(path) != nil }
+
+    static func normalizedProjectDirectory(_ path: String) -> String? {
+        let raw = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard raw.hasPrefix("/") || raw.hasPrefix("~/"), !raw.contains("orca-agent-check") else { return nil }
+        let expanded = raw.hasPrefix("~") ? (raw as NSString).expandingTildeInPath : raw
+        var info = stat()
+        guard stat(expanded, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else {
+            _ = pathLock.withLock { projectPaths.removeValue(forKey: expanded) }
+            return nil
+        }
+        if let hit = pathLock.withLock({ projectPaths[expanded] }), hit.device == info.st_dev && hit.inode == info.st_ino {
+            var target = stat()
+            if hit.canonical == expanded || (lstat(hit.canonical, &target) == 0 && target.st_dev == hit.device && target.st_ino == hit.inode) {
+                return hit.allowed ? hit.canonical : nil
+            }
+        }
+        let canonical = normPath(expanded)
+        let allowed = !excludedProjects.contains(canonical) && !canonical.contains("orca-agent-check")
+        pathLock.withLock {
+            if projectPaths.count >= 2048 { projectPaths.removeAll(keepingCapacity: true) }
+            projectPaths[expanded] = (info.st_dev, info.st_ino, canonical, allowed)
+        }
+        return allowed ? canonical : nil
+    }
 
     static func normPath(_ path: String) -> String {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -553,6 +611,7 @@ struct SessionBinding: Codable, Equatable, Identifiable {
     var cwd: String
     var model: String?
     var reasoning_effort: String?
+    var service_tier: String? = nil
     var enabled: Bool
     var created_at: String?
     var updated_at: String?
@@ -569,6 +628,7 @@ struct BindingsDocument: Codable {
 }
 
 struct AgySession: Codable, Equatable, Identifiable {
+    var pinned: Bool = false
     var normCwd: String? = nil
     var id: String
     var title: String
@@ -753,6 +813,7 @@ extension SessionBinding {
         cwd = try fields.decodeIfPresent(String.self, forKey: .cwd) ?? ""
         model = try fields.decodeIfPresent(String.self, forKey: .model)
         reasoning_effort = try fields.decodeIfPresent(String.self, forKey: .reasoning_effort)
+        service_tier = try fields.decodeIfPresent(String.self, forKey: .service_tier)
         enabled = try fields.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         created_at = try fields.decodeIfPresent(String.self, forKey: .created_at)
         updated_at = try fields.decodeIfPresent(String.self, forKey: .updated_at)
@@ -764,6 +825,7 @@ extension SessionBinding {
 extension AgySession {
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
+        pinned = try fields.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
         id = try fields.decodeIfPresent(String.self, forKey: .id) ?? ""
         title = try fields.decodeIfPresent(String.self, forKey: .title) ?? ""
         summary = try fields.decodeIfPresent(String.self, forKey: .summary) ?? ""

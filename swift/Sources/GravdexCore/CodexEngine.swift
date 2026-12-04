@@ -80,6 +80,11 @@ final class CodexEngine: @unchecked Sendable {
     private var planType: String?
     private var quotaCache: (fetchedMono: TimeInterval, payload: QuotaPayload)?
     private var quotaRefreshing: DispatchGroup?
+    private let diskModelLock = NSLock()
+    private let diskModelURL: URL
+    private let diskModelPath: String
+    private var diskModelCache: (FileStamp, [CodexModelOption])?
+    private var modelCache: (time: TimeInterval, options: [CodexModelOption])?
     private var threadsCatalogCache: (fetchedMono: TimeInterval, items: [CodexThreadInfo])?
     private var mcpListening: Bool = false
     private var mcpRequestsCount: Int = 0
@@ -90,6 +95,8 @@ final class CodexEngine: @unchecked Sendable {
          configURL: URL = GravdexPaths.codexConfigToml,
          binaryLookup: @escaping () -> String? = CodexDiscovery.findCodexBinary) {
         self.configURL = configURL
+        diskModelURL = configURL.deletingLastPathComponent().appendingPathComponent("models_cache.json")
+        diskModelPath = diskModelURL.path
         self.binaryLookup = binaryLookup
         self.jobStore = jobStore
         self.telemetryStore = telemetryStore
@@ -484,31 +491,48 @@ final class CodexEngine: @unchecked Sendable {
         try ensureStarted()
         let defs = CodexDiscovery.readCodexDefaults(url: configURL)
         let raw = try sendRequest(method: "model/list", params: ["limit": 50], timeout: 20.0)
+        let rows = raw["data"] as? [[String: Any]] ?? []
+        var options: [CodexModelOption] = []
         var models: [[String: Any]] = []
-        for item in (raw["data"] as? [[String: Any]]) ?? [] {
-            let mid = (item["id"] as? String) ?? (item["model"] as? String) ?? ""
-            if mid.isEmpty { continue }
-            var efforts: [String] = []
-            for e in (item["supportedReasoningEfforts"] as? [Any]) ?? [] {
-                if let s = e as? String { efforts.append(s) }
-                else if let d = e as? [String: Any], let s = d["reasoningEffort"] as? String { efforts.append(s) }
-            }
-            models.append([
-                "id": mid,
-                "display_name": (item["displayName"] as? String) ?? mid,
-                "description": (item["description"] as? String) ?? "",
-                "default_reasoning_effort": item["defaultReasoningEffort"] ?? defs.reasoningEffort,
-                "supported_reasoning_efforts": efforts,
-                "is_cli_default": (item["isDefault"] as? Bool) ?? false,
-                "is_configured_default": mid == defs.model,
-            ])
+        for row in rows {
+            guard let option = CodexModelOption.parse(row), !options.contains(where: { $0.id == option.id }) else { continue }
+            options.append(option)
+            var item = try JSONSerialization.jsonObject(with: JSONEncoder().encode(option)) as? [String: Any] ?? [:]
+            item["is_cli_default"] = row["isDefault"] as? Bool ?? false
+            item["is_configured_default"] = option.id == defs.model
+            models.append(item)
         }
+        guard !options.isEmpty else { throw NSError(domain: "GravdexCodex", code: 502, userInfo: [NSLocalizedDescriptionKey: "Codex 未返回模型目录"]) }
+        stateLock.withLock { modelCache = (ProcessInfo.processInfo.systemUptime, options) }
         return [
             "configured_default_model": defs.model,
             "configured_default_reasoning_effort": defs.reasoningEffort,
             "configured_service_tier": defs.serviceTier,
             "models": models,
         ]
+    }
+
+    func listModelOptions(force: Bool = false, preferLive: Bool = false) -> [CodexModelOption] {
+        let (cached, ready) = stateLock.withLock { (modelCache, proc?.isRunning == true) }
+        if !force, let cached, ProcessInfo.processInfo.systemUptime - cached.time < 60 { return cached.options }
+        func disk() -> [CodexModelOption] {
+            diskModelLock.withLock {
+                guard let stamp = FileStamp(path: diskModelPath) else { diskModelCache = nil; return [] }
+                if let hit = diskModelCache, hit.0 == stamp { return hit.1 }
+                guard let data = try? Data(contentsOf: diskModelURL),
+                      let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let rows = object["models"] as? [[String: Any]] else { return [] }
+                let options = rows.compactMap(CodexModelOption.parse)
+                diskModelCache = (stamp, options)
+                return options
+            }
+        }
+        if !force && (!ready || (!preferLive && cached == nil)) {
+            let options = disk()
+            if !options.isEmpty || !ready { return options }
+        }
+        if (try? listModels()) != nil { return stateLock.withLock { modelCache?.options ?? [] } }
+        return cached?.options ?? disk()
     }
 
     private func loadQuotaDiskCache() {
@@ -619,17 +643,24 @@ final class CodexEngine: @unchecked Sendable {
         stateLock.unlock()
 
         if !force, let c = cached, (nowMono - c.fetchedMono) < 12.0 {
-            return Array(c.items.prefix(max(0, limit)))
+            return Array(c.items.lazy.filter { GravdexFmt.isProjectDirectory($0.cwd) }.prefix(max(0, limit)))
         }
 
         var items: [CodexThreadInfo] = []
         do {
             try ensureStarted()
             let raw = try sendRequest(method: "thread/list", params: ["limit": 100], timeout: 12.0)
+            var projects: [String: String] = [:]
+            for project in bindingStore.loadProjects().values where !project.path.isEmpty {
+                projects[GravdexFmt.normPath(project.path)] = project.name
+            }
             for row in (raw["data"] as? [[String: Any]]) ?? [] {
                 let tid = ((row["id"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
                 if tid.isEmpty || ((row["ephemeral"] as? Bool) == true) { continue }
                 let cwd = (row["cwd"] as? String) ?? ""
+                guard GravdexFmt.isProjectDirectory(cwd) else { continue }
+                let norm = GravdexFmt.normPath(cwd)
+                let project = ((row["projectName"] ?? row["project_name"]) as? String)?.nonempty ?? projects[norm]?.nonempty ?? GravdexFmt.projectName(cwd)
                 let preview = ((row["preview"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 var name = ((row["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if name.isEmpty {
@@ -640,11 +671,11 @@ final class CodexEngine: @unchecked Sendable {
                 let upd = (row["updatedAt"] as? Double) ?? (row["updatedAt"] as? Int).map(Double.init) ?? 0
                 items.append(
                     CodexThreadInfo(
-                        id: tid,
+                        normCwd: norm, id: tid,
                         name: name,
                         preview: String(preview.prefix(160)),
                         cwd: cwd,
-                        project_name: GravdexFmt.projectName(cwd),
+                        project_name: project,
                         model: (row["model"] as? String) ?? "",
                         reasoning_effort: (row["reasoningEffort"] as? String) ?? "",
                         branch: (git["branch"] as? String) ?? "",
@@ -655,7 +686,7 @@ final class CodexEngine: @unchecked Sendable {
             }
         } catch {
             recordDiag(source: "codex", level: "warn", message: "拉取 Codex 会话列表失败: \(error.localizedDescription)")
-            return Array((cached?.items ?? []).prefix(max(0, limit)))
+            return Array((cached?.items ?? []).lazy.filter { GravdexFmt.isProjectDirectory($0.cwd) }.prefix(max(0, limit)))
         }
         do {
             stateLock.lock()
@@ -667,8 +698,7 @@ final class CodexEngine: @unchecked Sendable {
 
     func createCodexThread(cwd: String, name: String, model: String? = nil, effort: String? = nil) throws -> CodexThreadInfo {
         let targetCwd = cwd.trimmingCharacters(in: .whitespaces).isEmpty ? FileManager.default.homeDirectoryForCurrentUser.path : cwd
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: targetCwd, isDirectory: &isDir), isDir.boolValue else {
+        guard GravdexFmt.isProjectDirectory(targetCwd) else {
             throw NSError(domain: "GravdexCodex", code: 400, userInfo: [NSLocalizedDescriptionKey: "目录不存在: \(targetCwd)"])
         }
         try ensureStarted()
@@ -828,38 +858,23 @@ final class CodexEngine: @unchecked Sendable {
         }
     }
 
-    private func resolveBindingAndPolicy(
-        cwd: String?,
-        model: String?,
-        effort: String?,
-        sandbox: String,
-        threadId: String?,
-        agyId: String? = nil
-    ) throws -> (model: String, effort: String, threadId: String?, preventConcurrent: Bool, binding: SessionBinding?) {
-        let defs = CodexDiscovery.readCodexDefaults(url: configURL)
+    private typealias EffectiveTaskParams = (model: String, effort: String, tier: String, threadId: String?, preventConcurrent: Bool, binding: SessionBinding?)
+    typealias TaskResult = (dict: [String: Any], files: [ChangedFile], diffStat: String, tokens: TokenUsage?, durationMs: Int, text: String, threadId: String, turnId: String?, model: String, effort: String, tier: String?)
+
+    private func resolveEffectiveParams(cwd: String?, model: String?, effort: String?, serviceTier: String?,
+                                        sandbox: String, threadId: String?, agyId: String? = nil) throws
+        -> EffectiveTaskParams {
         guard ["workspace-write", "read-only"].contains(sandbox) else { throw POSIXError(.EINVAL) }
-        let binding = try bindingStore.resolveBinding(agyId: agyId, cwd: cwd)
-        var effThread = threadId?.trimmingCharacters(in: .whitespaces)
-        if effThread?.isEmpty == true { effThread = nil }
-        var effModel = model?.trimmingCharacters(in: .whitespaces)
-        if effModel?.isEmpty == true { effModel = nil }
-        var effEffort = effort?.trimmingCharacters(in: .whitespaces)
-        if effEffort?.isEmpty == true { effEffort = nil }
-
-        if let b = binding {
-            if effThread == nil && !b.codex_thread_id.isEmpty { effThread = b.codex_thread_id }
-            if effModel == nil, let bm = b.model, !bm.isEmpty { effModel = bm }
-            if effEffort == nil, let be = b.reasoning_effort, !be.isEmpty { effEffort = be }
-        }
-
-        let polRes = try PolicyEngine.apply(cwd: cwd, model: effModel, effort: effEffort, sandbox: sandbox, threadId: effThread, globalURL: quotaURL.deletingLastPathComponent().appendingPathComponent("codex-mcp-policy.json"))
-        return (
-            polRes.model ?? defs.model,
-            polRes.effort ?? defs.reasoningEffort,
-            polRes.threadId,
-            polRes.preventConcurrent,
-            binding
-        )
+        let defs = CodexDiscovery.readCodexDefaults(url: configURL)
+        let policyURL = quotaURL.deletingLastPathComponent().appendingPathComponent("codex-mcp-policy.json")
+        let project = try cwd?.nonempty ?? bindingStore.resolveBinding(agyId: agyId, requireWire: true)?.cwd
+        let policy = try PolicyEngine.loadPolicy(cwd: project, globalURL: policyURL)
+        let binding = policy?.use_gravdex_bindings == false ? nil : try bindingStore.resolveBinding(agyId: agyId, cwd: cwd, requireWire: true)
+        let result = try PolicyEngine.apply(policy: policy, model: binding?.model?.nonempty ?? model?.nonempty,
+                                            effort: binding?.reasoning_effort?.nonempty ?? effort?.nonempty, sandbox: sandbox,
+                                            threadId: binding?.codex_thread_id ?? threadId?.nonempty)
+        let tier = CodexServiceTierOption.canonicalID(binding?.service_tier?.nonempty ?? serviceTier?.nonempty ?? defs.serviceTier)
+        return (result.model ?? defs.model, result.effort ?? defs.reasoningEffort, tier, result.threadId, result.preventConcurrent, binding)
     }
 
     private func executeTurn(
@@ -868,7 +883,9 @@ final class CodexEngine: @unchecked Sendable {
         sandbox: String,
         model: String,
         effort: String,
+        serviceTier: String,
         threadId: String?,
+        binding: SessionBinding?,
         timeoutSec: TimeInterval,
         jobId: String? = nil,
         onProgress: ((String, String?, String) -> Void)? = nil,
@@ -880,21 +897,35 @@ final class CodexEngine: @unchecked Sendable {
             guard available > 0 else { throw POSIXError(.ETIMEDOUT) }
             return min(available, maximum)
         }
+        func verifyWire() throws {
+            guard let binding else { return }
+            let current = try bindingStore.resolveBinding(agyId: binding.agy_conversation_id, cwd: cwd)
+            guard current?.id == binding.id, current?.codex_thread_id == threadId else {
+                throw NSError(domain: "GravdexBinding", code: 403, userInfo: [NSLocalizedDescriptionKey: "任务排队期间连线已切换，请重新派发。"])
+            }
+        }
         try checkJob(jobId)
+        try verifyWire()
         try ensureStarted()
         try checkJob(jobId)
-        let defs = CodexDiscovery.readCodexDefaults(url: configURL)
-
         let activeTid: String
         if let reqTid = threadId, !reqTid.isEmpty {
             stateLock.lock()
-            let known = persistentThreads[reqTid] != nil
+            let known = persistentThreads[reqTid]
             stateLock.unlock()
-            if !known {
-                let res = try sendRequest(method: "thread/resume", params: ["threadId": reqTid], timeout: remaining(60))
-                activeTid = ((res["thread"] as? [String: Any])?["id"] as? String) ?? reqTid
-            } else {
+            let threadCwd: String?
+            if let known {
                 activeTid = reqTid
+                threadCwd = known.cwd
+            } else {
+                let res = try sendRequest(method: "thread/resume", params: ["threadId": reqTid], timeout: remaining(60))
+                let thread = res["thread"] as? [String: Any]
+                activeTid = thread?["id"] as? String ?? reqTid
+                threadCwd = thread?["cwd"] as? String
+            }
+            let differentProject = threadCwd?.nonempty.map { GravdexFmt.normPath($0) != GravdexFmt.normPath(cwd) } ?? false
+            if binding != nil, activeTid != reqTid || differentProject {
+                throw NSError(domain: "GravdexBinding", code: 403, userInfo: [NSLocalizedDescriptionKey: "Codex 返回的会话或项目与连线不符，请重新连接同项目会话。"])
             }
         } else {
             let startSandbox = sandbox == "read-only" ? "read-only" : "danger-full-access"
@@ -942,9 +973,11 @@ final class CodexEngine: @unchecked Sendable {
             "sandboxPolicy": sandboxPolicy,
             "model": model,
             "effort": effort,
+            "serviceTier": serviceTier,
         ]
 
         try checkJob(jobId)
+        try verifyWire()
         let turnRes = try sendRequest(
             method: "turn/start",
             params: turnParams,
@@ -1041,14 +1074,14 @@ final class CodexEngine: @unchecked Sendable {
         }
         let durationMs = Int((ProcessInfo.processInfo.systemUptime - t0) * 1000.0)
         let text = finalAgentText.isEmpty ? streamedText : finalAgentText
-        return (text, activeTid, turnId, model, effort, defs.serviceTier, durationMs, lastTokens)
+        return (text, activeTid, turnId, model, effort, serviceTier, durationMs, lastTokens)
     }
 
     // MARK: - High-Level Public API (Used by MCP Server & SwiftUI App Directly!)
 
-    func ask(prompt: String, cwd: String?, model: String?, effort: String?, threadId: String?, timeoutSec: TimeInterval = 600) throws -> [String: Any] {
-        let targetCwd = (cwd?.isEmpty == false ? cwd! : getAskCwd())
-        let resolved = try resolveBindingAndPolicy(cwd: cwd, model: model, effort: effort, sandbox: "read-only", threadId: threadId)
+    func ask(prompt: String, cwd: String?, model: String?, effort: String?, serviceTier: String? = nil, threadId: String?, agyId: String? = nil, timeoutSec: TimeInterval = 600) throws -> [String: Any] {
+        let resolved = try resolveEffectiveParams(cwd: cwd, model: model, effort: effort, serviceTier: serviceTier, sandbox: "read-only", threadId: threadId, agyId: agyId)
+        let targetCwd = cwd?.nonempty ?? resolved.binding?.cwd ?? getAskCwd()
         let started = ProcessInfo.processInfo.systemUptime
         do {
             var isDir: ObjCBool = false
@@ -1070,11 +1103,11 @@ final class CodexEngine: @unchecked Sendable {
 
             let res = try executeTurn(
                 prompt: prompt, cwd: targetCwd, sandbox: "read-only",
-                model: resolved.model, effort: resolved.effort, threadId: resolved.threadId,
+                model: resolved.model, effort: resolved.effort, serviceTier: resolved.tier, threadId: resolved.threadId, binding: resolved.binding,
                 timeoutSec: timeoutSec
             )
             telemetryStore.appendRecord(
-                tool: "codex_ask", status: "completed", model: res.model, effort: res.effort,
+                tool: "codex_ask", status: "completed", model: res.model, effort: res.effort, serviceTier: res.tier,
                 sandbox: "read-only", cwd: targetCwd, threadId: res.threadId, jobId: nil,
                 durationMs: res.durationMs, tokenUsage: res.tokens,
                 promptPreview: prompt, summaryPreview: res.text, steps: [], changedFiles: [], diffStat: "", error: nil
@@ -1096,7 +1129,7 @@ final class CodexEngine: @unchecked Sendable {
             ]
         } catch {
             let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
-            telemetryStore.appendRecord(tool: "codex_ask", status: "failed", model: resolved.model, effort: resolved.effort, sandbox: "read-only", cwd: targetCwd, threadId: resolved.threadId, jobId: nil, durationMs: ms, tokenUsage: nil, promptPreview: prompt, summaryPreview: "", steps: [], changedFiles: [], diffStat: "", error: error.localizedDescription)
+            telemetryStore.appendRecord(tool: "codex_ask", status: "failed", model: resolved.model, effort: resolved.effort, serviceTier: resolved.tier, sandbox: "read-only", cwd: targetCwd, threadId: resolved.threadId, jobId: nil, durationMs: ms, tokenUsage: nil, promptPreview: prompt, summaryPreview: "", steps: [], changedFiles: [], diffStat: "", error: error.localizedDescription)
             if let b = resolved.binding {
                 _ = bindingStore.appendMessage(bindingId: b.id, agyId: b.agy_conversation_id, codexId: b.codex_thread_id, direction: "codex_to_agy", content: error.localizedDescription, status: "failed", durationMs: ms)
             }
@@ -1113,6 +1146,7 @@ final class CodexEngine: @unchecked Sendable {
         cwd: String,
         model: String?,
         effort: String?,
+        serviceTier: String? = nil,
         sandbox: String = "workspace-write",
         threadId: String?,
         timeoutSec: TimeInterval = 900,
@@ -1121,8 +1155,15 @@ final class CodexEngine: @unchecked Sendable {
         bridgeDirection: String = "agy_to_codex",
         onProgress: ((String, String?, String) -> Void)? = nil,
         onMilestone: ((String, String) -> Void)? = nil
-    ) throws -> (dict: [String: Any], files: [ChangedFile], diffStat: String, tokens: TokenUsage?, durationMs: Int, text: String, threadId: String, turnId: String?, model: String, effort: String, tier: String?) {
-        let resolved = try resolveBindingAndPolicy(cwd: cwd, model: model, effort: effort, sandbox: sandbox, threadId: threadId, agyId: agyId)
+    ) throws -> TaskResult {
+        let resolved = try resolveEffectiveParams(cwd: cwd, model: model, effort: effort, serviceTier: serviceTier, sandbox: sandbox, threadId: threadId, agyId: agyId)
+        return try performTask(prompt: prompt, cwd: cwd, sandbox: sandbox, timeoutSec: timeoutSec, jobId: jobId,
+                               bridgeDirection: bridgeDirection, resolved: resolved, onProgress: onProgress, onMilestone: onMilestone)
+    }
+
+    private func performTask(prompt: String, cwd: String, sandbox: String, timeoutSec: TimeInterval, jobId: String?,
+                             bridgeDirection: String, resolved: EffectiveTaskParams,
+                             onProgress: ((String, String?, String) -> Void)?, onMilestone: ((String, String) -> Void)?) throws -> TaskResult {
         let canonCwd = GravdexFmt.normPath(cwd)
         let ownerId = jobId ?? "run-\(UUID().uuidString.prefix(8).lowercased())"
         var acquiredLock = false
@@ -1173,7 +1214,7 @@ final class CodexEngine: @unchecked Sendable {
         do {
             turnResult = try executeTurn(
                 prompt: prompt, cwd: cwd, sandbox: sandbox,
-                model: resolved.model, effort: resolved.effort, threadId: resolved.threadId,
+                model: resolved.model, effort: resolved.effort, serviceTier: resolved.tier, threadId: resolved.threadId, binding: resolved.binding,
                 timeoutSec: timeoutSec, jobId: jobId, onProgress: onProgress, onMilestone: { kind, label in
                     steps.append(JobStep(ts: GravdexFmt.nowISO(), kind: kind, label: label))
                     onMilestone?(kind, label)
@@ -1184,7 +1225,7 @@ final class CodexEngine: @unchecked Sendable {
             try checkJob(jobId)
             telemetryStore.appendRecord(
                 tool: jobId == nil ? "codex_run_task" : "codex_start_task", status: "failed",
-                model: resolved.model, effort: resolved.effort, sandbox: sandbox, cwd: cwd,
+                model: resolved.model, effort: resolved.effort, serviceTier: resolved.tier, sandbox: sandbox, cwd: cwd,
                 threadId: resolved.threadId, jobId: jobId, durationMs: Int((ProcessInfo.processInfo.systemUptime - started) * 1000), tokenUsage: nil,
                 promptPreview: prompt, summaryPreview: "", steps: steps, changedFiles: [], diffStat: "", error: error.localizedDescription
             )
@@ -1197,7 +1238,7 @@ final class CodexEngine: @unchecked Sendable {
 
         telemetryStore.appendRecord(
             tool: jobId == nil ? "codex_run_task" : "codex_start_task", status: "completed",
-            model: turnResult.model, effort: turnResult.effort, sandbox: sandbox, cwd: cwd,
+            model: turnResult.model, effort: turnResult.effort, serviceTier: turnResult.tier, sandbox: sandbox, cwd: cwd,
             threadId: turnResult.threadId, jobId: jobId, durationMs: turnResult.durationMs,
             tokenUsage: turnResult.tokens, promptPreview: prompt, summaryPreview: turnResult.text,
             steps: steps, changedFiles: files, diffStat: diffStat, error: nil
@@ -1227,6 +1268,7 @@ final class CodexEngine: @unchecked Sendable {
         cwd: String,
         model: String? = nil,
         effort: String? = nil,
+        serviceTier: String? = nil,
         sandbox: String = "workspace-write",
         threadId: String? = nil,
         timeoutSec: TimeInterval = 1800,
@@ -1237,8 +1279,7 @@ final class CodexEngine: @unchecked Sendable {
         guard FileManager.default.fileExists(atPath: cwd, isDirectory: &isDir), isDir.boolValue else {
             throw NSError(domain: "GravdexCodex", code: 400, userInfo: [NSLocalizedDescriptionKey: "目录不存在: \(cwd)"])
         }
-        let resolved = try resolveBindingAndPolicy(cwd: cwd, model: model, effort: effort, sandbox: sandbox, threadId: threadId, agyId: agyId)
-        let defs = CodexDiscovery.readCodexDefaults(url: configURL)
+        let resolved = try resolveEffectiveParams(cwd: cwd, model: model, effort: effort, serviceTier: serviceTier, sandbox: sandbox, threadId: threadId, agyId: agyId)
         let canonCwd = GravdexFmt.normPath(cwd)
         let jid = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(10).lowercased()
         let nowTs = Date().timeIntervalSince1970
@@ -1259,7 +1300,7 @@ final class CodexEngine: @unchecked Sendable {
         let job = JobRecord(
             job_id: jid, status: "running", phase: "connecting",
             cwd: cwd, sandbox: sandbox, effective_sandbox: sandbox == "read-only" ? "read-only" : "danger-full-access", model: resolved.model, reasoning_effort: resolved.effort,
-            service_tier: defs.serviceTier, thread_id: resolved.threadId, turn_id: nil,
+            service_tier: resolved.tier, thread_id: resolved.threadId, turn_id: nil,
             prompt_preview: String(prompt.prefix(240)), progress_note: "启动中…", summary_text: "",
             started_at_ts: nowTs, started_at_iso: GravdexFmt.nowISO(), updated_at_ts: nowTs,
             elapsed_ms: 0, server_pid: Int(getpid()), steps: [], changed_files: [], diff_stat: "",
@@ -1302,10 +1343,9 @@ final class CodexEngine: @unchecked Sendable {
             }
             do {
                 try self.checkJob(jid)
-                let res = try self.runTask(
-                    prompt: prompt, cwd: cwd, model: resolved.model, effort: resolved.effort,
-                    sandbox: sandbox, threadId: resolved.threadId, timeoutSec: timeoutSec,
-                    jobId: jid, agyId: agyId, bridgeDirection: bridgeDirection,
+                let res = try self.performTask(
+                    prompt: prompt, cwd: cwd, sandbox: sandbox, timeoutSec: timeoutSec,
+                    jobId: jid, bridgeDirection: bridgeDirection, resolved: resolved,
                     onProgress: { tid, turnId, note in
                         self.updateRunningJob(jid) { j in
                             j.thread_id = tid
@@ -1484,7 +1524,8 @@ final class CodexEngine: @unchecked Sendable {
         guard b.enabled else {
             throw NSError(domain: "GravdexBinding", code: 403, userInfo: [NSLocalizedDescriptionKey: "该会话连线已暂停"])
         }
-        let targetCwd = (!b.cwd.isEmpty && FileManager.default.fileExists(atPath: b.cwd)) ? b.cwd : FileManager.default.homeDirectoryForCurrentUser.path
+        guard try bindingStore.resolveBinding(agyId: b.agy_conversation_id, cwd: b.cwd)?.id == b.id else { throw POSIXError(.EACCES) }
+        let targetCwd = b.cwd
         return try startTask(
             prompt: prompt, cwd: targetCwd, model: b.model, effort: b.reasoning_effort,
             sandbox: sandbox, threadId: b.codex_thread_id, agyId: b.agy_conversation_id,
