@@ -53,7 +53,8 @@ final class CoreTests: TestCase {
         }
         try check(GravdexFmt.parseISO("1970-01-01T01:00:00.5+01:00")?.timeIntervalSince1970 == 0.5)
         try check(GravdexFmt.parseISO("2024-02-31T00:00:00Z") == nil)
-        try check(GravdexFmt.resetCountdown(Date().timeIntervalSince1970 + 30).hasPrefix("<1m"))
+        try check(GravdexFmt.resetCountdown(Date().timeIntervalSince1970 + 30, lang: .zh).hasPrefix("<1m"))
+        try check(GravdexFmt.resetCountdown(Date().timeIntervalSince1970 + 30, lang: .en) == "Resets in <1m")
     }
 
     #if !canImport(XCTest)

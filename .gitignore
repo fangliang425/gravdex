@@ -1,23 +1,20 @@
-# Node dependencies for building UI (prebuilt ui/dist/*.html is tracked)
-ui/node_modules/
+# SwiftPM & macOS App Bundle build artifacts
+swift/.build/
 swift/build/
 macos/build/
+.swiftpm/
 *.icns
+*.xcodeproj
+*.xcworkspace
 
-# Python caches & virtualenvs
-__pycache__/
-*.py[cod]
-*$py.class
-.venv/
-venv/
-.pytest_cache/
-
-# Local telemetry & runtime logs
+# Local runtime telemetry & logs
 *.jsonl
 *.log
 
-# OS files
+# macOS Finder & OS metadata
 .DS_Store
+.AppleDouble
+.LSOverride
+._*
 Thumbs.db
 desktop.ini
-swift/.build/

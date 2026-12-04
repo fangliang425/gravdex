@@ -1,4 +1,4 @@
-// Gravdex v4.0 — Pure Swift Local Storage, Policy, Bindings, Telemetry & Git Audit
+// Gravdex — Pure Swift Local Storage, Policy, Bindings, Telemetry & Git Audit
 
 import Darwin
 import Foundation
@@ -704,6 +704,11 @@ final class BindingStore {
     private let sessionsPath: String
     private let catalog: AgyCatalog
     private let syncEnabled: Bool
+    private let languageProvider: () -> AppLanguage
+
+    private func t(_ zh: String, _ en: String) -> String {
+        GravdexL10n.text(zh, en, lang: languageProvider())
+    }
 
     init(
         bindingsURL: URL = GravdexPaths.bindingsFile,
@@ -711,7 +716,10 @@ final class BindingStore {
         messagesURL: URL = GravdexPaths.messagesFile,
         runtimeCtxURL: URL = GravdexPaths.runtimeCtxFile,
         projectsDir: URL = GravdexPaths.projectsDir,
-        databaseURL: URL = GravdexPaths.agyDatabase, annotationsDir: URL = GravdexPaths.annotationsDir, syncEnabled: Bool = true
+        databaseURL: URL = GravdexPaths.agyDatabase,
+        annotationsDir: URL = GravdexPaths.annotationsDir,
+        syncEnabled: Bool = true,
+        languageProvider: @escaping () -> AppLanguage = { GravdexL10n.current }
     ) {
         self.bindingsURL = bindingsURL
         self.agySessionsURL = agySessionsURL
@@ -720,6 +728,7 @@ final class BindingStore {
         self.runtimeCtxURL = runtimeCtxURL
         self.projectsDir = projectsDir
         self.syncEnabled = syncEnabled
+        self.languageProvider = languageProvider
         projectIndex = StampedDirectory(projectsDir, extension: "json")
         catalog = AgyCatalog(database: databaseURL, annotations: annotationsDir)
     }
@@ -742,7 +751,7 @@ final class BindingStore {
         } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
             return BindingsDocument()
         } catch {
-            NSLog("Gravdex: 读取连线失败 %@", error.localizedDescription)
+            NSLog("Gravdex: failed to load bindings: %@", error.localizedDescription)
             throw error
         }
     }
@@ -765,7 +774,8 @@ final class BindingStore {
             }
             if didSync == nil && !failed.isEmpty {
                 throw NSError(domain: "GravdexGeminiSync", code: 500, userInfo: [NSLocalizedDescriptionKey:
-                    "连线变更已保存，但未能同步 GEMINI.md：" + failed.joined(separator: "、")])
+                    t("连线变更已保存，但未能同步 GEMINI.md：" + failed.joined(separator: "、"),
+                      "Wire saved, but failed to sync GEMINI.md: " + failed.joined(separator: ", "))])
             }
             return result
         }
@@ -782,34 +792,51 @@ final class BindingStore {
         enabled: Bool = true, codexCwd: String? = nil, serviceTier: String? = nil
     ) throws -> SessionBinding {
         guard !agyId.isEmpty, !codexId.isEmpty, GravdexFmt.isProjectDirectory(cwd) else {
-            throw Self.denied("请选择有效的项目目录和会话。")
+            throw Self.denied(t("请选择有效的项目目录和会话。", "Select a valid project directory and session."))
         }
         if let codexCwd, !GravdexFmt.isProjectDirectory(codexCwd) || GravdexFmt.normPath(cwd) != GravdexFmt.normPath(codexCwd) {
-            throw Self.denied("仅支持同项目连线：Antigravity 属于「\(cwd)」，Codex 属于「\(codexCwd)」。请选择同项目会话或点击「+ 新建」。")
+            throw Self.denied(t(
+                "仅支持同项目连线：Antigravity 属于「\(cwd)」，Codex 属于「\(codexCwd)」。请选择同项目会话或点击「+ 新建」。",
+                "Same-project wiring only: Antigravity is in \"\(cwd)\" while Codex is in \"\(codexCwd)\". Pick a thread in the same project or click \"+ New\"."
+            ))
         }
         let source = catalog.snapshot()
         guard !source.excluded.contains(agyId), source.notes[agyId]?.archived != true else {
-            throw Self.denied("仅支持未归档的项目级主会话。")
+            throw Self.denied(t("仅支持未归档的项目级主会话。", "Only active, non-archived top-level project sessions can be wired."))
         }
         if let row = source.rows.first(where: { $0["id"] as? String == agyId }) ?? sessionRows().first(where: { $0["id"] as? String == agyId }) {
             let pid = row["project_id"] as? String ?? ""
-            guard !["outside-of-project", "default-cli-project"].contains(pid) else { throw Self.denied("仅支持项目级会话连线。") }
+            guard !["outside-of-project", "default-cli-project"].contains(pid) else {
+                throw Self.denied(t("仅支持项目级会话连线。", "Only project-scoped sessions can be wired."))
+            }
             let workspace = (row["workspace_paths"] as? [String])?.first(where: GravdexFmt.isProjectDirectory) ?? (row["workspace_path"] as? String)?.nonempty ?? loadProjects()[pid]?.path.nonempty
             if let workspace, GravdexFmt.normPath(workspace) != GravdexFmt.normPath(cwd) {
-                throw Self.denied("仅支持同项目连线：Antigravity 当前属于「\(workspace)」，所选目录为「\(cwd)」。请刷新后重新选择。")
+                throw Self.denied(t(
+                    "仅支持同项目连线：Antigravity 当前属于「\(workspace)」，所选目录为「\(cwd)」。请刷新后重新选择。",
+                    "Same-project wiring only: Antigravity belongs to \"\(workspace)\", not \"\(cwd)\". Refresh and try again."
+                ))
             }
         }
         lock.lock()
         defer { lock.unlock() }
         return try editDocument(projects: { $0.bindings.filter { $0.agy_conversation_id == agyId }.map(\.cwd) }) { doc in
             if let existing = doc.bindings.first(where: { $0.agy_conversation_id == agyId && $0.codex_thread_id != codexId }) {
-                throw Self.denied("仅支持 1 对 1 连线：左侧「\(existing.agy_title)」已连线至「\(existing.codex_title)」，请先断开旧连线。")
+                throw Self.denied(t(
+                    "仅支持 1 对 1 连线：左侧「\(existing.agy_title)」已连线至「\(existing.codex_title)」，请先断开旧连线。",
+                    "1-to-1 wiring only: \"\(existing.agy_title)\" is already wired to \"\(existing.codex_title)\". Disconnect it first."
+                ))
             }
             if let existing = doc.bindings.first(where: { $0.codex_thread_id == codexId && $0.agy_conversation_id != agyId }) {
-                throw Self.denied("仅支持 1 对 1 连线：右侧 Codex「\(existing.codex_title)」已被「\(existing.agy_title)」占用，请先断开旧连线。")
+                throw Self.denied(t(
+                    "仅支持 1 对 1 连线：右侧 Codex「\(existing.codex_title)」已被「\(existing.agy_title)」占用，请先断开旧连线。",
+                    "1-to-1 wiring only: Codex thread \"\(existing.codex_title)\" is already occupied by \"\(existing.agy_title)\". Disconnect it first."
+                ))
             }
             if codexCwd == nil, let other = doc.bindings.first(where: { $0.codex_thread_id == codexId && GravdexFmt.normPath($0.cwd) != GravdexFmt.normPath(cwd) }) {
-                throw Self.denied("仅支持同项目连线，Codex 会话已属于「\(other.cwd)」。")
+                throw Self.denied(t(
+                    "仅支持同项目连线，Codex 会话已属于「\(other.cwd)」。",
+                    "Same-project wiring only: Codex thread belongs to \"\(other.cwd)\"."
+                ))
             }
             let normCwd = GravdexFmt.normPath(cwd)
             let now = GravdexFmt.nowISO()
@@ -900,7 +927,7 @@ final class BindingStore {
         try lock.withLock {
             try GravdexPaths.withFileLock(url: bindingsURL) {
                 let doc = try loadDocLocked()
-                guard let wire = doc.bindings.first(where: { $0.id == id }) else { throw Self.denied("连线已断开。") }
+                guard let wire = doc.bindings.first(where: { $0.id == id }) else { throw Self.denied(t("连线已断开。", "Wire is disconnected.")) }
                 guard syncEnabled, wire.enabled, !doc.disabled_conversations.contains(wire.agy_conversation_id) else { return .skipped }
                 return GeminiSync.syncProject(cwd: wire.cwd, bindings: doc.bindings, disabledConversations: Set(doc.disabled_conversations))
             }
@@ -912,7 +939,7 @@ final class BindingStore {
             var outcome = GeminiSyncOutcome.skipped
             let wire = try editDocument(projects: { $0.bindings.filter { $0.id == id }.map(\.cwd) },
                                         didSync: { _, state in outcome = state }) { doc in
-                guard let i = doc.bindings.firstIndex(where: { $0.id == id }) else { throw Self.denied("连线已断开。") }
+                guard let i = doc.bindings.firstIndex(where: { $0.id == id }) else { throw Self.denied(t("连线已断开。", "Wire is disconnected.")) }
                 doc.bindings[i].model = model?.isEmpty == false ? model : nil
                 doc.bindings[i].reasoning_effort = effort?.isEmpty == false ? effort : nil
                 doc.bindings[i].service_tier = serviceTier?.isEmpty == false ? serviceTier : nil
@@ -945,32 +972,30 @@ final class BindingStore {
         let doc = try lock.withLock { try loadDocLocked() }
         let norm = GravdexFmt.normPath(cwd ?? "")
         if !norm.isEmpty && doc.disabled_workspaces.map(GravdexFmt.normPath).contains(norm) {
-            throw NSError(domain: "GravdexBinding", code: 403, userInfo: [
-                NSLocalizedDescriptionKey: "Gravdex: 工作区 '\(norm)' 已关闭 Codex 协作。",
-            ])
+            throw Self.denied(t("工作区 '\(norm)' 已关闭 Codex 协作。", "Codex collaboration is disabled for workspace '\(norm)'."))
         }
         let effAgy = (agyId?.isEmpty == false ? agyId : nil) ?? inferRecentAgyId(forCwd: norm)
         if let cid = effAgy {
             if doc.disabled_conversations.contains(cid) {
-                throw NSError(domain: "GravdexBinding", code: 403, userInfo: [
-                    NSLocalizedDescriptionKey: "Gravdex: 此 Antigravity 会话已关闭 Codex 协作，如需恢复请在 Gravdex 中开启。",
-                ])
+                throw Self.denied(t("此 Antigravity 会话已关闭 Codex 协作，如需恢复请在 Gravdex 中开启。", "Codex collaboration is disabled for this Antigravity session. Re-enable it in Gravdex."))
             }
             if let wire = doc.bindings.first(where: { $0.agy_conversation_id == cid }) {
                 if !wire.enabled {
-                    throw NSError(domain: "GravdexBinding", code: 403, userInfo: [
-                        NSLocalizedDescriptionKey: "Gravdex: 会话连线「\(wire.agy_title) → \(wire.codex_title)」已暂停。",
-                    ])
+                    throw Self.denied(t("会话连线「\(wire.agy_title) → \(wire.codex_title)」已暂停。", "Wire \"\(wire.agy_title) → \(wire.codex_title)\" is paused."))
                 }
                 guard GravdexFmt.isProjectDirectory(wire.cwd), !wire.codex_thread_id.isEmpty,
                       norm.isEmpty || GravdexFmt.normPath(wire.cwd) == norm else {
-                    if requireWire { throw Self.denied("禁止跨项目调用 Codex，或连线项目目录已失效。") }
+                    if requireWire { throw Self.denied(t("禁止跨项目调用 Codex，或连线项目目录已失效。", "Cross-project Codex call denied, or wired project directory no longer exists.")) }
                     return nil
                 }
-                if doc.disabled_workspaces.map(GravdexFmt.normPath).contains(GravdexFmt.normPath(wire.cwd)) { throw Self.denied("该项目已停用。") }
+                if doc.disabled_workspaces.map(GravdexFmt.normPath).contains(GravdexFmt.normPath(wire.cwd)) {
+                    throw Self.denied(t("该项目已停用。", "This project is disabled."))
+                }
                 return wire
             }
-            if requireWire { throw Self.denied("当前 Antigravity 会话尚未建立连线，严禁调用 Codex。请先在 Gravdex 连线画布中连接该项目的会话。") }
+            if requireWire {
+                throw Self.denied(t("当前 Antigravity 会话尚未建立连线，严禁调用 Codex。请先在 Gravdex 连线画布中连接该项目的会话。", "This Antigravity conversation is not wired to a Codex thread. Connect it in Gravdex Wiring Studio first."))
+            }
             return nil
         }
         if GravdexFmt.isProjectDirectory(norm) {
@@ -983,7 +1008,9 @@ final class BindingStore {
             }
             if let latest { return latest }
         }
-        if requireWire { throw Self.denied("项目「\(norm)」尚未建立活跃连线，严禁调用 Codex。") }
+        if requireWire {
+            throw Self.denied(t("项目「\(norm)」尚未建立活跃连线，严禁调用 Codex。", "Project \"\(norm)\" has no active wire; Codex calls are denied by default."))
+        }
         return nil
     }
 
@@ -1113,7 +1140,7 @@ final class BindingStore {
                     title: title.isEmpty ? String(cid.prefix(8)) : title,
                     summary: summary,
                     project_id: pid,
-                    project_name: pname.isEmpty ? "工作区" : pname,
+                    project_name: pname.isEmpty ? t("工作区", "Workspace") : pname,
                     workspace_path: ws,
                     run_state: (item["run_state"] as? String) ?? "RUN_STATE_IDLE",
                     update_time: (item["update_time"] as? String) ?? "",

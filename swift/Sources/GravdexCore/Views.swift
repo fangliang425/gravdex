@@ -1,4 +1,4 @@
-// Gravdex v4.0 — Pure SwiftUI ViewModel, 4-Tab Frosted Graphite Main Window & Menu Bar Popover
+// Gravdex — Pure SwiftUI ViewModel, 4-Tab Frosted Graphite Main Window & Menu Bar Popover
 
 import AppKit
 import SwiftUI
@@ -31,6 +31,7 @@ private struct TitleDragArea: NSViewRepresentable {
 final class GravdexViewModel: ObservableObject {
     @Published var activeTab: MainTab = .overview
     @Published var appearanceMode: String = UserDefaults.standard.string(forKey: GravdexMeta.themePrefKey) ?? "dark"
+    @Published var language: AppLanguage
     @Published var stats = TelemetryStats()
     @Published var jobs: [JobRecord] = []
     @Published var quota: QuotaPayload? = nil
@@ -63,9 +64,24 @@ final class GravdexViewModel: ObservableObject {
     var onMenuBarNeedsUpdate: (() -> Void)?
     var onOpenMainWindow: ((MainTab?) -> Void)?
     var onQuitRequested: (() -> Void)?
+    var onLanguageChanged: ((AppLanguage) -> Void)?
 
     nonisolated private let engine: CodexEngine
-    init(engine: CodexEngine = .shared) { self.engine = engine }
+    init(engine: CodexEngine = .shared, language: AppLanguage? = nil) {
+        self.engine = engine
+        self.language = language ?? GravdexL10n.storedOrSystem()
+    }
+
+    func t(_ zh: String, _ en: String) -> String {
+        GravdexL10n.text(zh, en, lang: language)
+    }
+
+    func toggleLanguage() {
+        let next = language.toggled
+        language = next
+        GravdexL10n.setCurrent(next)
+        onLanguageChanged?(next)
+    }
     private var timer: Timer?
     private var toastTask: DispatchWorkItem?
     @Published var isMainWindowVisible = false { didSet { updateTimer() } }
@@ -200,7 +216,7 @@ final class GravdexViewModel: ObservableObject {
                 if self.codexThreads != threads { self.codexThreads = threads }
                 self.refreshLocalState()
                 self.loadingTopology = false
-                if force { self.showToast("已刷新 Antigravity 与 Codex 会话列表") }
+                if force { self.showToast(self.t("已刷新 Antigravity 与 Codex 会话列表", "Refreshed Antigravity & Codex sessions")) }
                 if self.reloadTopologyAfterFetch { self.reloadTopologyAfterFetch = false; self.refreshTopology(force: true) }
             }
         }
@@ -230,7 +246,7 @@ final class GravdexViewModel: ObservableObject {
                 DispatchQueue.main.async {
                     if self.launchAtLogin != actual { self.launchAtLogin = actual }
                     self.updatingLogin = false
-                    self.showToast("自启设置失败：\(error.localizedDescription)")
+                    self.showToast(self.t("自启设置失败：\(error.localizedDescription)", "Launch-at-login failed: \(error.localizedDescription)"))
                 }
             }
         }
@@ -239,7 +255,7 @@ final class GravdexViewModel: ObservableObject {
     func refreshQuotaForce() {
         guard !refreshingQuota else { return }
         refreshingQuota = true
-        showToast("正在同步官方配额…")
+        showToast(t("正在同步官方配额…", "Syncing official quota…"))
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             let q = self.engine.refreshQuota(force: true)
@@ -247,7 +263,9 @@ final class GravdexViewModel: ObservableObject {
                 self.refreshingQuota = false
                 if self.quota != q { self.quota = q }
                 self.onMenuBarNeedsUpdate?()
-                self.showToast(q.available ? "官方配额已刷新" : "刷新失败：\(q.reason ?? "请稍后重试")")
+                self.showToast(q.available
+                    ? self.t("官方配额已刷新", "Official quota refreshed")
+                    : self.t("刷新失败：\(q.reason ?? "请稍后重试")", "Refresh failed: \(q.reason ?? "Please retry later")"))
             }
         }
     }
@@ -255,7 +273,7 @@ final class GravdexViewModel: ObservableObject {
     func resetCodexEngine() {
         guard !resetting else { return }
         resetting = true
-        showToast("正在重载 Codex…")
+        showToast(t("正在重载 Codex…", "Reloading Codex…"))
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             do {
@@ -263,10 +281,10 @@ final class GravdexViewModel: ObservableObject {
                 DispatchQueue.main.async {
                     self.refreshLocalState()
                     self.resetting = false
-                    self.showToast("Codex 引擎已热重载")
+                    self.showToast(self.t("Codex 引擎已热重载", "Codex engine reloaded"))
                 }
             } catch {
-                DispatchQueue.main.async { self.resetting = false; self.showToast("重载失败：\(error.localizedDescription)") }
+                DispatchQueue.main.async { self.resetting = false; self.showToast(self.t("重载失败：\(error.localizedDescription)", "Reload failed: \(error.localizedDescription)")) }
             }
         }
     }
@@ -276,7 +294,7 @@ final class GravdexViewModel: ObservableObject {
             _ = try? self?.engine.manageThreads(action: "close", threadId: tid)
             DispatchQueue.main.async {
                 self?.refreshLocalState()
-                self?.showToast("已释放内存会话")
+                self?.showToast(self?.t("已释放内存会话", "Released in-memory thread") ?? "")
             }
         }
     }
@@ -289,10 +307,10 @@ final class GravdexViewModel: ObservableObject {
                 DispatchQueue.main.async {
                     self?.refreshLocalState()
                     self?.cancelling.remove(jobId)
-                    self?.showToast("已请求中断任务")
+                    self?.showToast(self?.t("已请求中断任务", "Cancel requested") ?? "")
                 }
             } catch {
-                DispatchQueue.main.async { self?.cancelling.remove(jobId); self?.showToast("中断失败：\(error.localizedDescription)") }
+                DispatchQueue.main.async { self?.cancelling.remove(jobId); self?.showToast(self?.t("中断失败：\(error.localizedDescription)", "Cancel failed: \(error.localizedDescription)") ?? "") }
             }
         }
     }
@@ -312,7 +330,10 @@ final class GravdexViewModel: ObservableObject {
 
     func connectWire(agy: AgySession, codex: CodexThreadInfo) {
         if let prior = occupant(of: codex.id, except: agy.id) {
-            showToast("该 Codex 会话已被「\(agyTitle(for: prior))」占用，仅支持 1 对 1 连线，请先断开原连线。")
+            showToast(t(
+                "该 Codex 会话已被「\(agyTitle(for: prior))」占用，仅支持 1 对 1 连线，请先断开原连线。",
+                "This Codex thread is already wired to \"\(agyTitle(for: prior))\" (1-to-1 only). Disconnect it first."
+            ))
             return
         }
         if let bound = bindings.first(where: { $0.agy_conversation_id == agy.id }) {
@@ -321,7 +342,10 @@ final class GravdexViewModel: ObservableObject {
             return
         }
         if let project = agy.normCwd, let target = codex.normCwd, project != target {
-            showToast("仅支持同项目连线。请选择「\(agy.project_name)」中的会话，或点击「+ 新建」。")
+            showToast(t(
+                "仅支持同项目连线。请选择「\(agy.project_name)」中的会话，或点击「+ 新建」。",
+                "Same-project wiring only. Pick a thread in \"\(agy.project_name)\" or click \"+ New\"."
+            ))
             return
         }
         let cwd = agy.workspace_path
@@ -335,14 +359,14 @@ final class GravdexViewModel: ObservableObject {
         }) { wire in
             if self.activeBindingId != wire.id { self.activeBindingId = wire.id }
             if self.pairingAgyId == agy.id { self.pairingAgyId = nil }
-            self.showToast("已建立连线：\(agy.title) ⇄ \(codex.name)")
+            self.showToast(self.t("已建立连线：\(agy.title) ⇄ \(codex.name)", "Wired: \(agy.title) ⇄ \(codex.name)"))
         }
     }
 
     var currentWire: SessionBinding? { activeWires.first { $0.id == activeBindingId } ?? activeWires.first }
 
     func projectName(for wire: SessionBinding) -> String {
-        agySessions.first { $0.id == wire.agy_conversation_id }?.project_name.nonempty ?? GravdexFmt.projectName(wire.cwd)
+        agySessions.first { $0.id == wire.agy_conversation_id }?.project_name.nonempty ?? GravdexFmt.projectName(wire.cwd, lang: language)
     }
 
     func agyTitle(for wire: SessionBinding) -> String {
@@ -350,7 +374,7 @@ final class GravdexViewModel: ObservableObject {
     }
 
     func speedLabel(_ tier: String, model: String) -> String {
-        CodexServiceTierOption.displayName(for: tier, options: modelOptions, modelId: model)
+        CodexServiceTierOption.displayName(for: tier, options: modelOptions, modelId: model, lang: language)
     }
 
     func configLabel(_ wire: SessionBinding) -> String {
@@ -362,7 +386,9 @@ final class GravdexViewModel: ObservableObject {
 
     func syncGemini(_ wire: SessionBinding) {
         editBindings({ try $0.syncBinding(id: wire.id) }) { outcome in
-            self.showToast(outcome == .skipped ? "GEMINI.md 同步失败" : "GEMINI.md 已同步")
+            self.showToast(outcome == .skipped
+                ? self.t("GEMINI.md 同步失败", "Failed to sync GEMINI.md")
+                : self.t("GEMINI.md 已同步", "GEMINI.md synced"))
         }
     }
 
@@ -377,7 +403,9 @@ final class GravdexViewModel: ObservableObject {
                 switch result {
                 case .success(let (updated, outcome)):
                     if let i = self.bindings.firstIndex(where: { $0.id == wire.id }) { self.bindings[i] = updated }
-                    self.showToast(self.configLabel(updated) + (outcome == .skipped ? " · GEMINI.md 同步失败" : " · 已保存"))
+                    self.showToast(self.configLabel(updated) + (outcome == .skipped
+                        ? self.t(" · GEMINI.md 同步失败", " · GEMINI.md sync failed")
+                        : self.t(" · 已保存", " · Saved")))
                     self.refreshLocalState()
                 case .failure(let error): self.showToast(error.localizedDescription)
                 }
@@ -388,13 +416,15 @@ final class GravdexViewModel: ObservableObject {
     func deleteBinding(_ id: String) {
         editBindings({ try $0.deleteBinding(id: id) }) {
             if self.activeBindingId == id { self.activeBindingId = nil }
-            self.showToast("已断开连线")
+            self.showToast(self.t("已断开连线", "Wire disconnected"))
         }
     }
 
     func toggleAgyDisabled(agyId: String, disabled: Bool) {
         editBindings({ try $0.setConversationDisabled(agyId: agyId, disabled: disabled) }) {
-            self.showToast(disabled ? "已关闭该会话的 Codex 协作" : "已重新开启 Codex 协作")
+            self.showToast(disabled
+                ? self.t("已关闭该会话的 Codex 协作", "Disabled Codex for this session")
+                : self.t("已重新开启 Codex 协作", "Re-enabled Codex for this session"))
         }
     }
 
@@ -417,7 +447,7 @@ final class GravdexViewModel: ObservableObject {
     func createCodexThread(name: String, cwd: String, connectTo agy: AgySession? = nil) {
         guard !creatingThread else { return }
         creatingThread = true
-        showToast("正在创建 Codex 会话…")
+        showToast(t("正在创建 Codex 会话…", "Creating Codex thread…"))
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             do {
@@ -426,10 +456,10 @@ final class GravdexViewModel: ObservableObject {
                     self.creatingThread = false
                     self.refreshTopology(force: true)
                     if let agy, self.pairingAgyId == agy.id { self.connectWire(agy: agy, codex: th) }
-                    self.showToast("已创建 Codex 会话「\(th.name)」")
+                    self.showToast(self.t("已创建 Codex 会话「\(th.name)」", "Created Codex thread \"\(th.name)\""))
                 }
             } catch {
-                DispatchQueue.main.async { self.creatingThread = false; self.showToast("创建失败：\(error.localizedDescription)") }
+                DispatchQueue.main.async { self.creatingThread = false; self.showToast(self.t("创建失败：\(error.localizedDescription)", "Creation failed: \(error.localizedDescription)")) }
             }
         }
     }
@@ -445,10 +475,10 @@ final class GravdexViewModel: ObservableObject {
                     self.refreshLocalState()
                     self.isSendingMessage = false
                     sent()
-                    self.showToast("消息已发送到 Codex")
+                    self.showToast(self.t("消息已发送到 Codex", "Message sent to Codex"))
                 }
             } catch {
-                DispatchQueue.main.async { self.isSendingMessage = false; self.showToast("发送失败：\(error.localizedDescription)") }
+                DispatchQueue.main.async { self.isSendingMessage = false; self.showToast(self.t("发送失败：\(error.localizedDescription)", "Send failed: \(error.localizedDescription)")) }
             }
         }
     }
@@ -456,7 +486,7 @@ final class GravdexViewModel: ObservableObject {
     func clearLogs() {
         engine.clearDiagLogs()
         refreshLocalState()
-        showToast("运行日志已清空")
+        showToast(t("运行日志已清空", "Diagnostic logs cleared"))
     }
 
     func toggleAppearance() {
@@ -486,6 +516,7 @@ struct GravdexRootView: View {
         return sysScheme == .dark
     }
     fileprivate var palette: GravdexPalette { GravdexPalette(isDark: isDark) }
+    private func t(_ zh: String, _ en: String) -> String { vm.t(zh, en) }
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -548,18 +579,30 @@ struct GravdexRootView: View {
                     .font(.system(size: 15.5, weight: .bold))
                     .foregroundColor(palette.text)
                 if !vm.runningJobs.isEmpty {
-                    StatusPill(text: "\(vm.runningJobs.count) 运行中", color: palette.warn, dot: true)
+                    StatusPill(text: t("\(vm.runningJobs.count) 运行中", "\(vm.runningJobs.count) Running"), color: palette.warn, dot: true)
                 } else if vm.runtime.mcpListening {
-                    StatusPill(text: "纯 Swift 单进程 · MCP 就绪", color: palette.ok, dot: true)
+                    StatusPill(text: t("纯 Swift 单进程 · MCP 就绪", "Pure Swift · MCP Ready"), color: palette.ok, dot: true)
                 } else {
-                    StatusPill(text: "MCP 端口未监听", color: palette.err, dot: true)
+                    StatusPill(text: t("MCP 端口未监听", "MCP Offline"), color: palette.err, dot: true)
                 }
 
                 Spacer()
 
-                Button("重载 Codex") { vm.resetCodexEngine() }.disabled(vm.resetting)
+                Button(t("重载 Codex", "Reload Codex")) { vm.resetCodexEngine() }.disabled(vm.resetting)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                Button {
+                    vm.toggleLanguage()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "globe")
+                        Text(vm.language.toggleLabel)
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help(t("切换为 English", "Switch to 简体中文"))
                 Button {
                     vm.toggleAppearance()
                 } label: {
@@ -567,7 +610,7 @@ struct GravdexRootView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .help("切换深浅主题")
+                .help(t("切换深浅主题", "Toggle dark/light theme"))
             }
             .padding(.horizontal, 16)
             .padding(.top, 10)
@@ -586,7 +629,7 @@ struct GravdexRootView: View {
                         }
                     } label: {
                         HStack(spacing: 6) {
-                            Text(tab.title)
+                            Text(tab.title(lang: vm.language))
                                 .font(.system(size: 12.5, weight: selected ? .bold : .medium))
                                 .foregroundColor(selected ? palette.text : palette.muted)
                             if tab == .topology && !vm.activeWires.isEmpty {
@@ -657,16 +700,16 @@ struct GravdexRootView: View {
                         .foregroundColor(palette.muted).lineLimit(1).padding(.horizontal, 7).padding(.vertical, 3)
                         .background(Capsule().fill(palette.surfaceSoft)).help(vm.configLabel(wire))
                     Spacer()
-                    Button("管理连线 →") { vm.activeTab = .topology }
+                    Button(t("管理连线 →", "Manage Wires →")) { vm.activeTab = .topology }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                 } else {
                     Image(systemName: "point.3.connected.trianglepath.dotted").foregroundColor(palette.accent)
-                    Text("尚未建立 Antigravity ↔ Codex 会话连线，点两下即可绑定，告别手写 Session ID")
+                    Text(t("尚未建立 Antigravity ↔ Codex 会话连线，点两下即可绑定，告别手写 Session ID", "No Antigravity ↔ Codex wire yet — connect a project pair in two clicks, no manual thread IDs."))
                         .font(.system(size: 12.5))
                         .foregroundColor(palette.muted)
                     Spacer()
-                    Button("去连线 →") { vm.activeTab = .topology }
+                    Button(t("去连线 →", "Wire Now →")) { vm.activeTab = .topology }
                         .buttonStyle(.borderedProminent)
                         .tint(palette.accent)
                         .controlSize(.small)
@@ -698,7 +741,7 @@ struct GravdexRootView: View {
                                 .font(.system(size: 11.5, design: .monospaced))
                                 .foregroundColor(palette.muted)
                         }
-                        Text(GravdexFmt.plainPreview(heroJob?.progress_note ?? "全进程心跳正常，Antigravity 与 Codex 随时待命协作"))
+                        Text(GravdexFmt.plainPreview(heroJob?.progress_note ?? t("全进程心跳正常，Antigravity 与 Codex 随时待命协作", "All systems nominal — Antigravity & Codex ready to collaborate")))
                             .font(.system(size: 12))
                             .foregroundColor(palette.muted)
                             .lineLimit(1)
@@ -739,18 +782,21 @@ struct GravdexRootView: View {
 
                 Rectangle().fill(palette.border).frame(height: 1)
                 HStack {
-                    Text("累计调用 \(vm.stats.totalCalls) · 今日 \(vm.stats.todayCalls) · 平均耗时 \(GravdexFmt.duration(vm.stats.avgDurationMs))")
+                    Text(t(
+                        "累计调用 \(vm.stats.totalCalls) · 今日 \(vm.stats.todayCalls) · 平均耗时 \(GravdexFmt.duration(vm.stats.avgDurationMs))",
+                        "Total \(vm.stats.totalCalls) · Today \(vm.stats.todayCalls) · Avg \(GravdexFmt.duration(vm.stats.avgDurationMs))"
+                    ))
                         .font(.system(size: 11.5))
                         .foregroundColor(palette.subtle)
                     Spacer()
                     if isRunning, let jid = heroJob?.job_id {
-                        Button("中断任务") { vm.cancelJob(jid) }.disabled(vm.cancelling.contains(jid))
+                        Button(t("中断任务", "Cancel")) { vm.cancelJob(jid) }.disabled(vm.cancelling.contains(jid))
                             .buttonStyle(.bordered)
                             .tint(palette.err)
                             .controlSize(.small)
                     }
                     if let jid = heroJob?.job_id {
-                        Button("查看详情与 Diff →") {
+                        Button(t("查看详情与 Diff →", "Details & Diff →")) {
                             vm.selectedJobId = jid
                             vm.activeTab = .jobs
                         }
@@ -766,26 +812,26 @@ struct GravdexRootView: View {
             // 3. Official Codex Quota Card (Dual 28px Ring Gauges)
             VStack(alignment: .leading, spacing: 11) {
                 HStack {
-                    Label("Codex 官方额度", systemImage: "gauge.with.dots.needle.67percent")
+                    Label(t("Codex 官方额度", "Official Codex Quota"), systemImage: "gauge.with.dots.needle.67percent")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundColor(palette.text)
                     Spacer()
                     if let quota = vm.quota {
                         if quota.available {
-                            StatusPill(text: (quota.plan_type?.uppercased() ?? "PRO") + " · 官方 RPC 实时同步", color: palette.ok)
+                            StatusPill(text: (quota.plan_type?.uppercased() ?? "PRO") + t(" · 官方 RPC 实时同步", " · Live Official RPC"), color: palette.ok)
                         } else {
                             let reason = quota.reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                            let shortReason = reason.isEmpty ? "暂无额度" : String(reason.prefix(24)) + (reason.count > 24 ? "…" : "")
-                            StatusPill(text: "同步异常 · " + shortReason, color: palette.warn).help(reason)
+                            let shortReason = reason.isEmpty ? t("暂无额度", "Unavailable") : String(reason.prefix(24)) + (reason.count > 24 ? "…" : "")
+                            StatusPill(text: t("同步异常 · ", "Sync Issue · ") + shortReason, color: palette.warn).help(reason)
                         }
                     } else {
-                        StatusPill(text: "同步中…", color: palette.muted)
+                        StatusPill(text: t("同步中…", "Syncing…"), color: palette.muted)
                     }
-                    Button("刷新额度") { vm.refreshQuotaForce() }.disabled(vm.refreshingQuota)
+                    Button(t("刷新额度", "Refresh Quota")) { vm.refreshQuotaForce() }.disabled(vm.refreshingQuota)
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                 }
-                QuotaCards(quota: vm.quota, palette: palette, compact: false, windowCard: quotaCard)
+                QuotaCards(quota: vm.quota, palette: palette, compact: false, language: vm.language, windowCard: quotaCard)
             }
             .padding(16)
             .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(palette.surface))
@@ -793,7 +839,7 @@ struct GravdexRootView: View {
 
             // 4. 4-Column KPI Grid
             HStack(spacing: 11) {
-                kpiCard(title: "调用次数（今日 / 累计）", icon: "bolt.fill") {
+                kpiCard(title: t("调用次数（今日 / 累计）", "Calls (Today / Total)"), icon: "bolt.fill") {
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
                         Text("\(vm.stats.todayCalls)")
                             .font(.system(size: 21, weight: .bold, design: .monospaced))
@@ -802,12 +848,12 @@ struct GravdexRootView: View {
                             .font(.system(size: 13.5, weight: .medium, design: .monospaced))
                             .foregroundColor(palette.muted)
                     }
-                    Text("成功 \(vm.stats.successCount) · 失败 \(vm.stats.failedCount)")
+                    Text(t("成功 \(vm.stats.successCount) · 失败 \(vm.stats.failedCount)", "\(vm.stats.successCount) passed · \(vm.stats.failedCount) failed"))
                         .font(.system(size: 11))
                         .foregroundColor(palette.subtle)
                 }
 
-                kpiCard(title: "累计 Token", icon: "cpu") {
+                kpiCard(title: t("累计 Token", "Total Tokens"), icon: "cpu") {
                     Text(GravdexFmt.tokens(vm.stats.totalTokens))
                         .font(.system(size: 21, weight: .bold, design: .monospaced))
                         .foregroundColor(palette.text)
@@ -817,12 +863,15 @@ struct GravdexRootView: View {
                         outputTokens: vm.stats.outputTokens,
                         palette: palette
                     )
-                    Text("缓存命中率 \(Int(round(min(1, max(0, vm.stats.cacheHitRate)) * 100)))%")
+                    Text(t(
+                        "缓存命中率 \(Int(round(min(1, max(0, vm.stats.cacheHitRate)) * 100)))%",
+                        "\(Int(round(min(1, max(0, vm.stats.cacheHitRate)) * 100)))% cache hit"
+                    ))
                         .font(.system(size: 11))
                         .foregroundColor(palette.subtle)
                 }
 
-                kpiCard(title: "平均耗时", icon: "clock") {
+                kpiCard(title: t("平均耗时", "Avg Latency"), icon: "clock") {
                     Text(GravdexFmt.duration(vm.stats.avgDurationMs))
                         .font(.system(size: 21, weight: .bold, design: .monospaced))
                         .foregroundColor(palette.text)
@@ -831,12 +880,14 @@ struct GravdexRootView: View {
                         .foregroundColor(palette.subtle)
                 }
 
-                kpiCard(title: "宿主与进程（点击详查）", icon: "waveform.path.ecg") {
+                kpiCard(title: t("宿主与进程（点击详查）", "Host & Process"), icon: "waveform.path.ecg") {
                     Text("Gravdex · PID \(String(vm.runtime.appPid))")
                         .font(.system(size: 14, weight: .bold, design: .monospaced))
                         .foregroundColor(palette.text)
                         .lineLimit(1)
-                    let cxText = vm.runtime.codexState == "running" ? "Codex 运行中" : (vm.runtime.codexState == "exited" ? "Codex 异常" : "Codex 按需待命")
+                    let cxText = vm.runtime.codexState == "running"
+                        ? t("Codex 运行中", "Codex Running")
+                        : (vm.runtime.codexState == "exited" ? t("Codex 异常", "Codex Exited") : t("Codex 按需待命", "Codex Standby"))
                     Text(cxText)
                         .font(.system(size: 11))
                         .foregroundColor(palette.ok)
@@ -849,24 +900,24 @@ struct GravdexRootView: View {
 
             // 5. 7:5 Bento Grid (7-Day Chart + Model Dist + Protocol Health)
             HStack(alignment: .top, spacing: 12) {
-                TrendBarChartView(days: vm.stats.daily7d, mode: $vm.chartMode, palette: palette)
+                TrendBarChartView(days: vm.stats.daily7d, mode: $vm.chartMode, palette: palette, language: vm.language)
                     .frame(maxWidth: .infinity)
 
                 VStack(spacing: 12) {
                     // Model & Effort Distribution
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Label("模型与推理分布", systemImage: "square.stack.3d.up.fill")
+                            Label(t("模型与推理分布", "Models & Reasoning"), systemImage: "square.stack.3d.up.fill")
                                 .font(.system(size: 13.5, weight: .semibold))
                                 .foregroundColor(palette.text)
                             Spacer()
-                            Text("\(vm.stats.byModel.count) 个模型")
+                            Text(t("\(vm.stats.byModel.count) 个模型", "\(vm.stats.byModel.count) model\(vm.stats.byModel.count == 1 ? "" : "s")"))
                                 .font(.system(size: 11))
                                 .foregroundColor(palette.subtle)
                         }
                         let maxCalls = max(1, vm.stats.byModel.map { $0.calls }.max() ?? 1)
                         if vm.stats.byModel.isEmpty {
-                            Text("暂无调用统计").font(.system(size: 12)).foregroundColor(palette.subtle)
+                            Text(t("暂无调用统计", "No calls recorded yet")).font(.system(size: 12)).foregroundColor(palette.subtle)
                         } else {
                             ForEach(vm.stats.byModel.prefix(3)) { bucket in
                                 VStack(alignment: .leading, spacing: 6) {
@@ -906,16 +957,18 @@ struct GravdexRootView: View {
                     // Protocol & Native Health
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Label("官方协议与环境健康", systemImage: "checkmark.shield.fill")
+                            Label(t("官方协议与环境健康", "Official Protocol & Health"), systemImage: "checkmark.shield.fill")
                                 .font(.system(size: 13.5, weight: .semibold))
                                 .foregroundColor(palette.text)
                             Spacer()
-                            StatusPill(text: "官方直连 · 零风控", color: palette.ok)
+                            StatusPill(text: t("官方直连 · 零风控", "Direct Official · Zero Proxy"), color: palette.ok)
                         }
-                        healthRow("运行时架构", "100% 纯 Swift 原生单进程")
-                        healthRow("MCP 端点", vm.runtime.mcpEndpoint)
-                        healthRow("底层协议", "codex app-server --stdio")
-                        healthRow("工作区写锁", vm.runtime.activeWriters.isEmpty ? "无冲突 · 畅通" : "\(vm.runtime.activeWriters.count) 个锁定中")
+                        healthRow(t("运行时架构", "Runtime"), t("100% 纯 Swift 原生单进程", "100% Pure Swift Native"))
+                        healthRow(t("MCP 端点", "MCP Endpoint"), vm.runtime.mcpEndpoint)
+                        healthRow(t("底层协议", "Transport"), "codex app-server --stdio")
+                        healthRow(t("工作区写锁", "Write Locks"), vm.runtime.activeWriters.isEmpty
+                            ? t("无冲突 · 畅通", "Clear · Ready")
+                            : t("\(vm.runtime.activeWriters.count) 个锁定中", "\(vm.runtime.activeWriters.count) active"))
                     }
                     .padding(16)
                     .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(palette.surface))
@@ -925,8 +978,6 @@ struct GravdexRootView: View {
             }
         }
     }
-
-    // MARK: - Tab 3: Jobs & Diff Inspector
 
     // MARK: - Tab 4: Host, MCP Process & Live Diagnostic Logs
 
@@ -944,21 +995,21 @@ struct GravdexRootView: View {
                 // Card 1: Pure Swift Gravdex Unified Process
                 VStack(alignment: .leading, spacing: 11) {
                     HStack {
-                        StatusPill(text: "纯 Swift 单进程", color: palette.accent)
-                        Text("Gravdex 内置 MCP 服务端").lineLimit(1)
+                        StatusPill(text: t("纯 Swift 单进程", "Pure Swift"), color: palette.accent)
+                        Text(t("Gravdex 内置 MCP 服务端", "Gravdex Built-in MCP Server")).lineLimit(1)
                             .font(.system(size: 13.5, weight: .bold))
                             .foregroundColor(palette.text)
                         Spacer()
-                        StatusPill(text: rt.mcpListening ? "运行健康" : "未监听", color: rt.mcpListening ? palette.ok : palette.err, dot: true)
+                        StatusPill(text: rt.mcpListening ? t("运行健康", "Healthy") : t("未监听", "Offline"), color: rt.mcpListening ? palette.ok : palette.err, dot: true)
                     }
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                        metricBox("进程 PID", "\(rt.appPid)")
-                        metricBox("已运行", GravdexFmt.uptime(rt.appUptimeSec))
-                        metricBox("内存 RSS", String(format: "%.1f MB", rt.appRssMb))
+                        metricBox(t("进程 PID", "PID"), "\(rt.appPid)")
+                        metricBox(t("已运行", "Uptime"), GravdexFmt.uptime(rt.appUptimeSec))
+                        metricBox(t("内存 RSS", "Memory RSS"), String(format: "%.1f MB", rt.appRssMb))
                     }
-                    healthRow("MCP 端点", rt.mcpEndpoint)
-                    healthRow("已处理 MCP 请求", "\(rt.mcpRequestsServed) 次")
-                    healthRow("生命周期", "随 Gravdex.app 启动与退出（退出前弹窗警告）")
+                    healthRow(t("MCP 端点", "MCP Endpoint"), rt.mcpEndpoint)
+                    healthRow(t("已处理 MCP 请求", "MCP Requests"), t("\(rt.mcpRequestsServed) 次", "\(rt.mcpRequestsServed)"))
+                    healthRow(t("生命周期", "Lifecycle"), t("随 Gravdex.app 启动与退出（退出前弹窗警告）", "Hosted in Gravdex.app (quit alert guard)"))
                 }
                 .padding(16)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -968,30 +1019,30 @@ struct GravdexRootView: View {
                 // Card 2: Official codex app-server Child Engine
                 VStack(alignment: .leading, spacing: 11) {
                     HStack {
-                        StatusPill(text: "Codex 引擎", color: palette.ok)
+                        StatusPill(text: t("Codex 引擎", "Codex Engine"), color: palette.ok)
                         Text("codex app-server").lineLimit(1)
                             .font(.system(size: 13.5, weight: .bold))
                             .foregroundColor(palette.text)
                         Spacer()
                         StatusPill(
-                            text: rt.codexState == "running" ? "运行中" : (rt.codexState == "exited" ? "异常退出" : "按需待命"),
+                            text: rt.codexState == "running" ? t("运行中", "Running") : (rt.codexState == "exited" ? t("异常退出", "Exited") : t("按需待命", "Standby")),
                             color: rt.codexState == "running" ? palette.ok : (rt.codexState == "exited" ? palette.err : palette.accent),
                             dot: true
                         )
                     }
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                        metricBox("引擎 PID", rt.codexPid.map(String.init) ?? "按需拉起")
-                        metricBox("引擎时长", rt.codexPid != nil ? GravdexFmt.uptime(rt.codexUptimeSec) : "—")
-                        metricBox("内存 RSS", rt.codexRssMb.map { String(format: "%.1f MB", $0) } ?? "—")
+                        metricBox(t("引擎 PID", "Engine PID"), rt.codexPid.map(String.init) ?? t("按需拉起", "On Demand"))
+                        metricBox(t("引擎时长", "Uptime"), rt.codexPid != nil ? GravdexFmt.uptime(rt.codexUptimeSec) : "—")
+                        metricBox(t("内存 RSS", "Memory RSS"), rt.codexRssMb.map { String(format: "%.1f MB", $0) } ?? "—")
                     }
-                    healthRow("默认配置", "\(rt.defaultModel) / \(rt.defaultEffort) / \(rt.serviceTier)")
-                    healthRow("官方二进制", rt.codexExe)
+                    healthRow(t("默认配置", "Defaults"), "\(rt.defaultModel) / \(rt.defaultEffort) / \(rt.serviceTier)")
+                    healthRow(t("官方二进制", "Codex Binary"), rt.codexExe)
                     HStack {
                         Spacer()
-                        Button("立即体检") { vm.refreshLocalState() }
+                        Button(t("立即体检", "Refresh")) { vm.refreshLocalState() }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
-                        Button("重启 Codex 引擎") { vm.resetCodexEngine() }.disabled(vm.resetting)
+                        Button(t("重启 Codex 引擎", "Restart Codex")) { vm.resetCodexEngine() }.disabled(vm.resetting)
                             .buttonStyle(.bordered)
                             .tint(palette.err)
                             .controlSize(.small)
@@ -1007,16 +1058,17 @@ struct GravdexRootView: View {
             // Active Write Locks & In-Memory Threads
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Label("工作区写锁与常驻会话", systemImage: "lock.shield.fill")
+                    Label(t("工作区写锁与常驻会话", "Workspace Write Locks & Active Threads"), systemImage: "lock.shield.fill")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundColor(palette.text)
                     Spacer()
-                    Text("\(rt.persistentThreads.count) 个常驻内存会话").font(.system(size: 11.5)).foregroundColor(palette.subtle)
+                    Text(t("\(rt.persistentThreads.count) 个常驻内存会话", "\(rt.persistentThreads.count) resident thread\(rt.persistentThreads.count == 1 ? "" : "s")"))
+                        .font(.system(size: 11.5)).foregroundColor(palette.subtle)
                 }
                 if rt.activeWriters.isEmpty {
                     HStack(spacing: 8) {
                         Circle().fill(palette.ok).frame(width: 7, height: 7)
-                        Text("当前无活跃工作区写锁 — 所有仓库安全空闲，随时可写入")
+                        Text(t("当前无活跃工作区写锁 — 所有仓库安全空闲，随时可写入", "No active workspace write locks — all repositories are idle and ready."))
                             .font(.system(size: 12))
                             .foregroundColor(palette.ok)
                         Spacer()
@@ -1028,11 +1080,14 @@ struct GravdexRootView: View {
                     ForEach(rt.activeWriters) { w in
                         HStack {
                             Circle().fill(palette.warn).frame(width: 7, height: 7)
-                            Text("写入锁占用：\(w.cwd) (job \(w.ownerId) · 已运行 \(GravdexFmt.uptime(w.elapsedSec)))")
+                            Text(t(
+                                "写入锁占用：\(w.cwd) (job \(w.ownerId) · 已运行 \(GravdexFmt.uptime(w.elapsedSec)))",
+                                "Write lock: \(w.cwd) (job \(w.ownerId) · elapsed \(GravdexFmt.uptime(w.elapsedSec)))"
+                            ))
                                 .font(.system(size: 12, design: .monospaced))
                                 .foregroundColor(palette.warn)
                             Spacer()
-                            Button("中断释放锁") { vm.cancelJob(w.ownerId) }.disabled(vm.cancelling.contains(w.ownerId))
+                            Button(t("中断释放锁", "Cancel & Unlock")) { vm.cancelJob(w.ownerId) }.disabled(vm.cancelling.contains(w.ownerId))
                                 .buttonStyle(.bordered)
                                 .tint(palette.err)
                                 .controlSize(.small)
@@ -1048,18 +1103,21 @@ struct GravdexRootView: View {
                         Text(String(th.threadId.prefix(12)) + "…")
                             .font(.system(size: 12, weight: .semibold, design: .monospaced))
                             .foregroundColor(palette.text)
-                        Text("· \(GravdexFmt.shortPath(th.cwd)) (\(th.model) · \(th.turnCount) 轮)")
+                        Text(t(
+                            "· \(GravdexFmt.shortPath(th.cwd)) (\(th.model) · \(th.turnCount) 轮)",
+                            "· \(GravdexFmt.shortPath(th.cwd)) (\(th.model) · \(th.turnCount) turn\(th.turnCount == 1 ? "" : "s"))"
+                        ))
                             .font(.system(size: 12))
                             .foregroundColor(palette.muted)
                         Spacer()
-                        Button("复制 ID") {
+                        Button(t("复制 ID", "Copy ID")) {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(th.threadId, forType: .string)
-                            vm.showToast("已复制 Thread ID")
+                            vm.showToast(t("已复制 Thread ID", "Copied Thread ID"))
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
-                        Button("释放") { vm.closePersistentThread(th.threadId) }
+                        Button(t("释放", "Release")) { vm.closePersistentThread(th.threadId) }
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
                     }
@@ -1076,27 +1134,27 @@ struct GravdexRootView: View {
             // Live Diagnostic Log Terminal
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Label("实时运行日志（stderr & 生命周期）", systemImage: "terminal.fill")
+                    Label(t("实时运行日志（stderr & 生命周期）", "Live Diagnostics (stderr & Lifecycle)"), systemImage: "terminal.fill")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundColor(palette.text)
                     Spacer()
-                    TextField("搜索日志", text: $logSearch).frame(maxWidth: 150)
+                    TextField(t("搜索日志", "Filter logs"), text: $logSearch).frame(maxWidth: 150)
                     Picker("", selection: $vm.logFilter) {
-                        Text("全部").tag("all")
+                        Text(t("全部", "All")).tag("all")
                         Text("stderr").tag("stderr")
-                        Text("生命周期").tag("lifecycle")
+                        Text(t("生命周期", "Lifecycle")).tag("lifecycle")
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 196)
-                    Button("复制") {
+                    .frame(width: 210)
+                    Button(t("复制", "Copy")) {
                         let txt = filteredLogs.map { "[\($0.ts)] [\($0.source)] \($0.message)" }.joined(separator: "\n")
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(txt, forType: .string)
-                        vm.showToast("已复制日志")
+                        vm.showToast(t("已复制日志", "Copied logs"))
                     }.disabled(filteredLogs.isEmpty)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    Button("清空") { vm.clearLogs() }.disabled(rt.logs.isEmpty)
+                    Button(t("清空", "Clear")) { vm.clearLogs() }.disabled(rt.logs.isEmpty)
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                 }
@@ -1104,7 +1162,8 @@ struct GravdexRootView: View {
                 ScrollViewReader { proxy in ScrollView {
                     LazyVStack(alignment: .leading, spacing: 5) {
                         if filteredLogs.isEmpty {
-                            Text(rt.logs.isEmpty ? "暂无诊断日志" : "无匹配日志").font(.system(size: 12)).foregroundColor(palette.subtle)
+                            Text(rt.logs.isEmpty ? t("暂无诊断日志", "No diagnostic logs yet") : t("无匹配日志", "No matching logs"))
+                                .font(.system(size: 12)).foregroundColor(palette.subtle)
                         } else {
                             ForEach(filteredLogs.suffix(120)) { entry in
                                 HStack(alignment: .top, spacing: 8) {
@@ -1143,25 +1202,27 @@ struct GravdexRootView: View {
     // MARK: - Small Reusable View Builders
 
     private func heroHeadline(job: JobRecord?) -> String {
-        guard let j = job else { return "待命中 · 随时准备协作" }
+        guard let j = job else { return t("待命中 · 随时准备协作", "Standby · Ready to Collaborate") }
         if j.status == "running" {
             return "\(heroPhaseLabel(job: j)) (\(GravdexFmt.duration(j.elapsed_ms)))"
         }
-        return j.status == "completed" ? "最近任务已完成 (\(GravdexFmt.duration(j.elapsed_ms)))" : "最近任务异常 (\(GravdexFmt.jobStatusLabel(j.status)))"
+        return j.status == "completed"
+            ? t("最近任务已完成 (\(GravdexFmt.duration(j.elapsed_ms)))", "Last Task Completed (\(GravdexFmt.duration(j.elapsed_ms)))")
+            : t("最近任务异常 (\(GravdexFmt.jobStatusLabel(j.status, lang: vm.language)))", "Last Task Issue (\(GravdexFmt.jobStatusLabel(j.status, lang: vm.language)))")
     }
 
     private func heroPhaseLabel(job: JobRecord?) -> String {
-        guard let j = job else { return "空闲" }
+        guard let j = job else { return t("空闲", "Idle") }
         if j.status == "running" {
             switch j.orbPhase {
-            case .coding: return "编辑文件"
-            case .executing: return "运行命令"
-            case .waiting: return "等待响应"
-            case .connecting: return "正在连接"
-            default: return "深度思考"
+            case .coding: return t("编辑文件", "Editing Files")
+            case .executing: return t("运行命令", "Running Command")
+            case .waiting: return t("等待响应", "Waiting")
+            case .connecting: return t("正在连接", "Connecting")
+            default: return t("深度思考", "Thinking")
             }
         }
-        return GravdexFmt.jobStatusLabel(j.status)
+        return GravdexFmt.jobStatusLabel(j.status, lang: vm.language)
     }
 
     private func quotaCard(title: String, win: QuotaWindow?) -> some View {
@@ -1174,7 +1235,7 @@ struct GravdexRootView: View {
                 HStack {
                     Text(title).font(.system(size: 12, weight: .semibold)).foregroundColor(palette.muted)
                     Spacer()
-                    Text(win != nil ? "剩余 \(rem)%" : "暂无数据")
+                    Text(win != nil ? t("剩余 \(rem)%", "\(rem)% left") : t("暂无数据", "No data"))
                         .font(.system(size: 15.5, weight: .bold, design: .monospaced))
                         .foregroundColor(palette.text)
                 }
@@ -1189,9 +1250,9 @@ struct GravdexRootView: View {
                 .frame(height: 6)
                 .overlay(Capsule().stroke(palette.border, lineWidth: 1))
                 HStack {
-                    Text(win != nil ? "已用 \(used)%" : "—")
+                    Text(win != nil ? t("已用 \(used)%", "\(used)% used") : "—")
                     Spacer()
-                    Text(GravdexFmt.resetCountdown(win?.resets_at))
+                    Text(GravdexFmt.resetCountdown(win?.resets_at, lang: vm.language))
                 }
                 .font(.system(size: 10.5))
                 .foregroundColor(palette.subtle)
@@ -1248,10 +1309,13 @@ private extension HealthRowProviding {
 
 extension GravdexRootView: HealthRowProviding {}
 
+// MARK: - Tab 3: Jobs & Diff Inspector
+
 private struct JobsPane: View, HealthRowProviding {
     @ObservedObject var vm: GravdexViewModel
     let palette: GravdexPalette
     @ViewState private var jobSearch = ""
+    private func t(_ zh: String, _ en: String) -> String { vm.t(zh, en) }
 
     var body: some View {
         let q = jobSearch.trimmingCharacters(in: .whitespaces).lowercased()
@@ -1272,15 +1336,15 @@ private struct JobsPane: View, HealthRowProviding {
             // Left Job Rail
             VStack(alignment: .leading, spacing: 9) {
                 HStack {
-                    Text("任务流 (\(filtered.count))")
+                    Text(t("任务流 (\(filtered.count))", "Jobs (\(filtered.count))"))
                         .font(.system(size: 13.5, weight: .bold))
                         .foregroundColor(palette.text)
                     Spacer()
-                    Button("刷新") { vm.refreshLocalState() }
+                    Button(t("刷新", "Refresh")) { vm.refreshLocalState() }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
                 }
-                TextField("搜索项目、模型或任务内容…", text: $jobSearch)
+                TextField(t("搜索项目、模型或任务内容…", "Search project, model, or prompt…"), text: $jobSearch)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
                     .padding(.horizontal, 9)
@@ -1290,7 +1354,12 @@ private struct JobsPane: View, HealthRowProviding {
                     .overlay(alignment: .trailing) { if !jobSearch.isEmpty { Button("×") { jobSearch = "" }.buttonStyle(.plain).padding(.trailing, 6) } }
 
                 HStack(spacing: 5) {
-                    ForEach([("all", "全部"), ("running", "运行中"), ("completed", "已完成"), ("failed", "异常")], id: \.0) { k, label in
+                    ForEach([
+                        ("all", t("全部", "All")),
+                        ("running", t("运行中", "Running")),
+                        ("completed", t("已完成", "Done")),
+                        ("failed", t("异常", "Issues")),
+                    ], id: \.0) { k, label in
                         Button(label) { vm.jobFilter = k }
                             .buttonStyle(.plain)
                             .font(.system(size: 11, weight: .semibold))
@@ -1304,7 +1373,7 @@ private struct JobsPane: View, HealthRowProviding {
 
                 ScrollView {
                     LazyVStack(spacing: 7) {
-                        if filtered.isEmpty { Text("无匹配任务"); Button("重置筛选") { jobSearch = ""; vm.jobFilter = "all" } }
+                        if filtered.isEmpty { Text(t("无匹配任务", "No matching jobs")); Button(t("重置筛选", "Reset Filters")) { jobSearch = ""; vm.jobFilter = "all" } }
                         ForEach(filtered) { j in
                             let sel = activeJob?.job_id == j.job_id
                             VStack(alignment: .leading, spacing: 4) {
@@ -1315,7 +1384,7 @@ private struct JobsPane: View, HealthRowProviding {
                                         .lineLimit(1)
                                     Spacer()
                                     StatusPill(
-                                        text: GravdexFmt.jobStatusLabel(j.status),
+                                        text: GravdexFmt.jobStatusLabel(j.status, lang: vm.language),
                                         color: j.status == "running" ? palette.warn : (j.status == "completed" ? palette.ok : palette.err)
                                     )
                                 }
@@ -1357,7 +1426,7 @@ private struct JobsPane: View, HealthRowProviding {
                                     .font(.system(size: 14.5, weight: .bold))
                                     .foregroundColor(palette.text)
                                 StatusPill(
-                                    text: GravdexFmt.jobStatusLabel(job.status),
+                                    text: GravdexFmt.jobStatusLabel(job.status, lang: vm.language),
                                     color: job.status == "running" ? palette.warn : (job.status == "completed" ? palette.ok : palette.err)
                                 )
                                 EffortSignalBars(effort: job.reasoning_effort, palette: palette)
@@ -1376,7 +1445,7 @@ private struct JobsPane: View, HealthRowProviding {
                     if let tok = job.token_usage {
                         HStack(spacing: 10) {
                             TokenVialBar(inputTokens: tok.input_tokens, cachedTokens: tok.cached_input_tokens, outputTokens: tok.output_tokens, palette: palette)
-                            Text("\(GravdexFmt.tokens(tok.total_tokens)) tok · 缓存命中 \(tok.cacheHitPercent)%")
+                            Text(t("\(GravdexFmt.tokens(tok.total_tokens)) tok · 缓存命中 \(tok.cacheHitPercent)%", "\(GravdexFmt.tokens(tok.total_tokens)) tok · \(tok.cacheHitPercent)% cached"))
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundColor(palette.muted)
                                 .fixedSize()
@@ -1385,10 +1454,10 @@ private struct JobsPane: View, HealthRowProviding {
 
                     HStack {
                         ForEach([
-                            ("steps", "实时步骤 (\(job.steps.count))"),
-                            ("summary", "交付摘要"),
-                            ("diff", "文件 Diff (\(job.changed_files.count))"),
-                            ("meta", "元数据"),
+                            ("steps", t("实时步骤 (\(job.steps.count))", "Steps (\(job.steps.count))")),
+                            ("summary", t("交付摘要", "Summary")),
+                            ("diff", t("文件 Diff (\(job.changed_files.count))", "Diff (\(job.changed_files.count))")),
+                            ("meta", t("元数据", "Metadata")),
                         ], id: \.0) { k, label in
                             Button(label) { vm.jobDetailTab = k }
                                 .buttonStyle(.plain)
@@ -1401,15 +1470,15 @@ private struct JobsPane: View, HealthRowProviding {
                         }
                         Spacer()
                         if job.status == "running" {
-                            Button("中断任务") { vm.cancelJob(job.job_id) }.disabled(vm.cancelling.contains(job.job_id))
+                            Button(t("中断任务", "Cancel")) { vm.cancelJob(job.job_id) }.disabled(vm.cancelling.contains(job.job_id))
                                 .buttonStyle(.bordered)
                                 .tint(palette.err)
                                 .controlSize(.small)
                         }
-                        Button("复制摘要") {
+                        Button(t("复制摘要", "Copy Summary")) {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(job.summary_text.isEmpty ? job.progress_note : job.summary_text, forType: .string)
-                            vm.showToast("已复制摘要")
+                            vm.showToast(t("已复制摘要", "Summary copied"))
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -1419,7 +1488,7 @@ private struct JobsPane: View, HealthRowProviding {
                         LazyVStack(alignment: .leading, spacing: 8) {
                             if vm.jobDetailTab == "steps" {
                                 if job.steps.isEmpty {
-                                    Text("暂无细粒度步骤记录").font(.system(size: 12)).foregroundColor(palette.subtle)
+                                    Text(t("暂无细粒度步骤记录", "No step events recorded")).font(.system(size: 12)).foregroundColor(palette.subtle)
                                 } else {
                                     ForEach(job.steps) { st in
                                         HStack(spacing: 8) {
@@ -1454,7 +1523,9 @@ private struct JobsPane: View, HealthRowProviding {
                                     }
                                     Rectangle().fill(palette.border).frame(height: 1)
                                 }
-                                let diff = job.diff_stat.isEmpty ? (job.changed_files.isEmpty ? "本次任务无文件改动" : "共改动 \(job.changed_files.count) 个文件") : job.diff_stat
+                                let diff = job.diff_stat.isEmpty
+                                    ? (job.changed_files.isEmpty ? t("本次任务无文件改动", "No files changed in this task") : t("共改动 \(job.changed_files.count) 个文件", "\(job.changed_files.count) file\(job.changed_files.count == 1 ? "" : "s") changed"))
+                                    : job.diff_stat
                                 ForEach(Array(diff.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
                                     Text(line).font(.system(size: 11.5, design: .monospaced))
                                         .foregroundColor(line.hasPrefix("-") ? palette.err : (line.hasPrefix("+") || line.hasPrefix("??") ? palette.ok : palette.muted))
@@ -1463,15 +1534,15 @@ private struct JobsPane: View, HealthRowProviding {
                             } else {
                                 healthRow("Job ID", job.job_id)
                                 healthRow("Codex Thread", job.thread_id ?? "—")
-                                healthRow("工作目录", job.cwd)
-                                healthRow("请求权限", job.sandbox)
-                                healthRow("实际权限", job.effective_sandbox ?? "未记录")
-                                healthRow("开始时间", job.started_at_iso)
-                                healthRow("服务层级", job.service_tier ?? "—")
-                                healthRow("模型 / 思考", "\(job.model) / \(job.reasoning_effort)")
+                                healthRow(t("工作目录", "Workspace"), job.cwd)
+                                healthRow(t("请求权限", "Requested Sandbox"), job.sandbox)
+                                healthRow(t("实际权限", "Effective Sandbox"), job.effective_sandbox ?? t("未记录", "Not recorded"))
+                                healthRow(t("开始时间", "Started At"), job.started_at_iso)
+                                healthRow(t("服务层级", "Service Tier"), job.service_tier ?? "—")
+                                healthRow(t("模型 / 思考", "Model / Effort"), "\(job.model) / \(job.reasoning_effort)")
                                 if let tok = job.token_usage {
-                                    healthRow("推理输出 Token", String(tok.reasoning_output_tokens))
-                                    healthRow("输入 / 缓存 / 输出", "\(tok.input_tokens) / \(tok.cached_input_tokens) / \(tok.output_tokens)")
+                                    healthRow(t("推理输出 Token", "Reasoning Tokens"), String(tok.reasoning_output_tokens))
+                                    healthRow(t("输入 / 缓存 / 输出", "Input / Cached / Output"), "\(tok.input_tokens) / \(tok.cached_input_tokens) / \(tok.output_tokens)")
                                 }
                             }
                         }
@@ -1482,7 +1553,7 @@ private struct JobsPane: View, HealthRowProviding {
                     .background(RoundedRectangle(cornerRadius: 11).fill(palette.surfaceSoft))
                     .overlay(RoundedRectangle(cornerRadius: 11).stroke(palette.border, lineWidth: 1))
                 } else {
-                    Text("暂无任务记录").font(.system(size: 13)).foregroundColor(palette.subtle).padding(24)
+                    Text(t("暂无任务记录", "No job records yet")).font(.system(size: 13)).foregroundColor(palette.subtle).padding(24)
                 }
             }
             .padding(16)
@@ -1507,14 +1578,16 @@ enum SecondaryQuotaCard: Equatable {
     case window(String, QuotaWindow?)
     case resetCredits(Int)
 
-    init(quota: QuotaPayload?) {
+    init(quota: QuotaPayload?, lang: AppLanguage = GravdexL10n.current) {
+        let weeklyFallback = GravdexL10n.text("周额度 (7 天)", "Weekly Limit (7d)", lang: lang)
+        let shortFallback = GravdexL10n.text("短期额度", "Short-Term Limit", lang: lang)
         if let window = quota?.secondary {
-            self = .window(GravdexFmt.quotaWindowTitle(window, fallback: "周额度 (7 天)"), window)
+            self = .window(GravdexFmt.quotaWindowTitle(window, fallback: weeklyFallback, lang: lang), window)
         } else if let credits = quota?.reset_credits_available, credits > 0 {
             self = .resetCredits(credits)
         } else {
             let longPrimary = (quota?.primary?.window_minutes ?? 0) >= 1440
-            self = .window(longPrimary ? "短期额度" : "周额度 (7 天)", nil)
+            self = .window(longPrimary ? shortFallback : weeklyFallback, nil)
         }
     }
 }
@@ -1523,13 +1596,16 @@ private struct QuotaCards<WindowCard: View>: View {
     let quota: QuotaPayload?
     let palette: GravdexPalette
     let compact: Bool
+    var language: AppLanguage = GravdexL10n.current
     let windowCard: (String, QuotaWindow?) -> WindowCard
+
+    private func t(_ zh: String, _ en: String) -> String { GravdexL10n.text(zh, en, lang: language) }
 
     var body: some View {
         HStack(spacing: compact ? 8 : 12) {
             let primary = quota?.primary
-            windowCard(GravdexFmt.quotaWindowTitle(primary, fallback: "5 小时额度"), primary)
-            switch SecondaryQuotaCard(quota: quota) {
+            windowCard(GravdexFmt.quotaWindowTitle(primary, fallback: t("5 小时额度", "5-Hour Limit"), lang: language), primary)
+            switch SecondaryQuotaCard(quota: quota, lang: language) {
             case let .window(title, window):
                 windowCard(title, window)
             case let .resetCredits(credits):
@@ -1538,10 +1614,10 @@ private struct QuotaCards<WindowCard: View>: View {
                         .font(.system(size: compact ? 28 : 30))
                         .foregroundColor(palette.ok)
                     VStack(alignment: .leading, spacing: compact ? 1 : 5) {
-                        Text("额外重置额度").font(.system(size: compact ? 10 : 12)).foregroundColor(palette.muted)
-                        Text("\(credits) 次可用").font(.system(size: compact ? 13 : 15.5, weight: .bold, design: .monospaced))
+                        Text(t("额外重置额度", "Reset Credits")).font(.system(size: compact ? 10 : 12)).foregroundColor(palette.muted)
+                        Text(t("\(credits) 次可用", "\(credits) available")).font(.system(size: compact ? 13 : 15.5, weight: .bold, design: .monospaced))
                             .foregroundColor(palette.text)
-                        Text("官方重置次数").font(.system(size: compact ? 9.5 : 10.5)).foregroundColor(palette.muted)
+                        Text(t("官方重置次数", "Official reset passes")).font(.system(size: compact ? 9.5 : 10.5)).foregroundColor(palette.muted)
                     }
                 }
                 .padding(compact ? 9 : 13)
@@ -1558,6 +1634,7 @@ struct MenuBarPopoverView: View {
     @ObservedObject var vm: GravdexViewModel
 
     private var palette: GravdexPalette { GravdexPalette(isDark: vm.appearanceMode != "light") }
+    private func t(_ zh: String, _ en: String) -> String { vm.t(zh, en) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
@@ -1568,11 +1645,11 @@ struct MenuBarPopoverView: View {
                     .font(.system(size: 14.5, weight: .bold))
                 Spacer()
                 if !vm.runningJobs.isEmpty {
-                    StatusPill(text: "\(vm.runningJobs.count) 运行中", color: palette.warn, dot: true).padding(0.5)
+                    StatusPill(text: t("\(vm.runningJobs.count) 运行中", "\(vm.runningJobs.count) Running"), color: palette.warn, dot: true).padding(0.5)
                 } else if vm.runtime.mcpListening {
-                    StatusPill(text: "MCP 运行健康", color: palette.ok, dot: true).padding(0.5)
+                    StatusPill(text: t("MCP 运行健康", "MCP Healthy"), color: palette.ok, dot: true).padding(0.5)
                 } else {
-                    StatusPill(text: "端口异常", color: palette.err, dot: true).padding(0.5)
+                    StatusPill(text: t("端口异常", "Port Issue"), color: palette.err, dot: true).padding(0.5)
                 }
             }
 
@@ -1589,12 +1666,12 @@ struct MenuBarPopoverView: View {
                             .foregroundColor(palette.muted).fixedSize(horizontal: false, vertical: true)
                     }.help("\(vm.agyTitle(for: wire)) → \(wire.codex_title)")
                 } else {
-                    Text("尚未建立会话连线")
+                    Text(t("尚未建立会话连线", "No active session wire"))
                         .font(.system(size: 12))
                         .foregroundColor(palette.muted)
                 }
                 Spacer()
-                Button("连线画布") { vm.onOpenMainWindow?(.topology) }
+                Button(t("连线画布", "Wiring")) { vm.onOpenMainWindow?(.topology) }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
             }
@@ -1605,10 +1682,10 @@ struct MenuBarPopoverView: View {
             // 3. Dual Process Heartbeat Row
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("MCP 服务（纯 Swift）").font(.system(size: 10, weight: .semibold)).foregroundColor(palette.muted)
+                    Text(t("MCP 服务（纯 Swift）", "MCP Server (Swift)")).font(.system(size: 10, weight: .semibold)).foregroundColor(palette.muted)
                     Text("PID \(String(vm.runtime.appPid)) · \(String(format: "%.0f", vm.runtime.appRssMb)) MB")
                         .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                    Text("已运行 \(GravdexFmt.uptime(vm.runtime.appUptimeSec))")
+                    Text(t("已运行 \(GravdexFmt.uptime(vm.runtime.appUptimeSec))", "Up \(GravdexFmt.uptime(vm.runtime.appUptimeSec))"))
                         .font(.system(size: 10.5)).foregroundColor(palette.muted)
                 }
                 .padding(9)
@@ -1619,7 +1696,7 @@ struct MenuBarPopoverView: View {
                     let running = vm.runtime.codexState == "running"
                     HStack(spacing: 4) {
                         Circle().fill(running ? palette.ok : palette.subtle).frame(width: 6, height: 6)
-                        Text(running ? "Codex 引擎 · 运行中" : "Codex 引擎 · 待命")
+                        Text(running ? t("Codex 引擎 · 运行中", "Codex · Running") : t("Codex 引擎 · 待命", "Codex · Standby"))
                             .font(.system(size: 10, weight: .semibold)).foregroundColor(palette.muted)
                     }
                     Text(vm.runtime.defaultModel)
@@ -1635,20 +1712,20 @@ struct MenuBarPopoverView: View {
             }
 
             // 4. Dual Official Quota Mini-Rings
-            QuotaCards(quota: vm.quota, palette: palette, compact: true, windowCard: miniQuota)
+            QuotaCards(quota: vm.quota, palette: palette, compact: true, language: vm.language, windowCard: miniQuota)
 
             // 5. Running Job Interrupt Strip (only when busy)
             if let active = vm.runningJobs.first {
                 HStack(spacing: 8) {
                     ParticleOrbView(phase: active.orbPhase, size: 22, palette: palette, isVisible: vm.isPopoverShown)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("\(GravdexFmt.projectName(active.cwd)) · \(GravdexFmt.duration(active.elapsed_ms))")
+                        Text("\(GravdexFmt.projectName(active.cwd, lang: vm.language)) · \(GravdexFmt.duration(active.elapsed_ms))")
                             .font(.system(size: 11.5, weight: .semibold))
                             .lineLimit(1)
                         Text(active.progress_note).font(.system(size: 10.5)).foregroundColor(palette.muted).lineLimit(1)
                     }
                     Spacer()
-                    Button("中断") { vm.cancelJob(active.job_id) }.disabled(vm.cancelling.contains(active.job_id))
+                    Button(t("中断", "Stop")) { vm.cancelJob(active.job_id) }.disabled(vm.cancelling.contains(active.job_id))
                         .buttonStyle(.bordered)
                         .tint(.red)
                         .controlSize(.mini)
@@ -1661,7 +1738,7 @@ struct MenuBarPopoverView: View {
             Button {
                 vm.onOpenMainWindow?(.overview)
             } label: {
-                Text("打开 Gravdex 主控制台")
+                Text(t("打开 Gravdex 主控制台", "Open Gravdex Console"))
                     .foregroundColor(.white)
                     .font(.system(size: 12.5, weight: .semibold))
                     .frame(maxWidth: .infinity)
@@ -1672,9 +1749,9 @@ struct MenuBarPopoverView: View {
 
             // 7. Quick Controls
             HStack(spacing: 6) {
-                Button("刷新额度") { vm.refreshQuotaForce() }.disabled(vm.refreshingQuota).frame(maxWidth: .infinity)
-                Button("重载 Codex") { vm.resetCodexEngine() }.disabled(vm.resetting).frame(maxWidth: .infinity)
-                Button("退出 Gravdex") { vm.onQuitRequested?() }
+                Button(t("刷新额度", "Quota")) { vm.refreshQuotaForce() }.disabled(vm.refreshingQuota).frame(maxWidth: .infinity)
+                Button(t("重载 Codex", "Reload")) { vm.resetCodexEngine() }.disabled(vm.resetting).frame(maxWidth: .infinity)
+                Button(t("退出 Gravdex", "Quit")) { vm.onQuitRequested?() }
                     .tint(.red)
                     .frame(maxWidth: .infinity)
             }
@@ -1684,32 +1761,44 @@ struct MenuBarPopoverView: View {
             if let error = vm.serverBindError { Text(error).font(.caption).foregroundColor(palette.warn) }
             if let toast = vm.toastMessage { Text(toast).font(.caption).foregroundColor(palette.text).allowsHitTesting(false) }
 
-            // 8. Optional Quiet Toggles
-            HStack(spacing: 14) {
-                Toggle("完成通知", isOn: $vm.notifyEnabled)
+            // 8. Optional Quiet Toggles & Language Switch
+            HStack(spacing: 12) {
+                Toggle(t("完成通知", "Notify"), isOn: $vm.notifyEnabled)
                     .toggleStyle(.checkbox)
                     .font(.system(size: 11))
                     .onChange(of: vm.notifyEnabled) { on in
                         UserDefaults.standard.set(on, forKey: GravdexMeta.notifyPrefKey)
                         if on {
-                            guard GravdexMeta.supportsUserNotifications else { vm.notifyEnabled = false; vm.showToast("请从 App 打开以启用通知"); return }
+                            guard GravdexMeta.supportsUserNotifications else { vm.notifyEnabled = false; vm.showToast(t("请从 App 打开以启用通知", "Open Gravdex.app to enable notifications")); return }
                             UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
                                 if !granted {
                                     DispatchQueue.main.async {
                                         UserDefaults.standard.set(false, forKey: GravdexMeta.notifyPrefKey)
                                         vm.notifyEnabled = false
-                                        vm.showToast("通知权限未开启")
+                                        vm.showToast(t("通知权限未开启", "Notification permission denied"))
                                     }
                                 }
                             }
                         }
                     }
-                Toggle("开机自启", isOn: Binding(get: { vm.launchAtLogin }, set: vm.setLaunchAtLogin))
+                Toggle(t("开机自启", "Launch at Login"), isOn: Binding(get: { vm.launchAtLogin }, set: vm.setLaunchAtLogin))
                     .disabled(vm.updatingLogin)
                     .toggleStyle(.checkbox)
                     .font(.system(size: 11))
 
                 Spacer()
+
+                Button {
+                    vm.toggleLanguage()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "globe")
+                        Text(vm.language.toggleLabel)
+                    }
+                    .font(.system(size: 10.5, weight: .semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
             }
         }
         .padding(14)
@@ -1724,9 +1813,9 @@ struct MenuBarPopoverView: View {
             QuotaRingGauge(remainingPercent: win?.remaining_percent ?? 0, size: 28, palette: palette)
             VStack(alignment: .leading, spacing: 1) {
                 Text(title).font(.system(size: 10)).foregroundColor(palette.muted)
-                Text(win != nil ? "剩余 \(win!.remaining_percent)%" : "—")
+                Text(win != nil ? t("剩余 \(win!.remaining_percent)%", "\(win!.remaining_percent)% left") : "—")
                     .font(.system(size: 13, weight: .bold, design: .monospaced))
-                Text(GravdexFmt.resetCountdown(win?.resets_at))
+                Text(GravdexFmt.resetCountdown(win?.resets_at, lang: vm.language))
                     .font(.system(size: 9.5)).foregroundColor(palette.muted).lineLimit(1)
             }
         }

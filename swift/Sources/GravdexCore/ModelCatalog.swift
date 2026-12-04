@@ -20,9 +20,9 @@ struct CodexServiceTierOption: Codable, Equatable, Identifiable {
         }
     }
 
-    var label: String {
+    func label(lang: AppLanguage = GravdexL10n.current) -> String {
         switch Self.canonicalID(id) {
-        case "default": return "标准"
+        case "default": return GravdexL10n.text("标准", "Standard", lang: lang)
         case "ultrafast": return "Ultrafast"
         case "priority":
             let detail = (name + " " + description).lowercased()
@@ -34,10 +34,12 @@ struct CodexServiceTierOption: Codable, Equatable, Identifiable {
         }
     }
 
-    static func displayName(for id: String, options: [CodexModelOption], modelId: String) -> String {
+    var label: String { label() }
+
+    static func displayName(for id: String, options: [CodexModelOption], modelId: String, lang: AppLanguage = GravdexL10n.current) -> String {
         let key = canonicalID(id)
         let option = options.first { $0.id == modelId }?.service_tiers.first { canonicalID($0.id) == key }
-        return (option ?? Self(id: key, name: key, description: "")).label
+        return (option ?? Self(id: key, name: key, description: "")).label(lang: lang)
     }
 }
 
@@ -61,7 +63,7 @@ struct CodexModelOption: Codable, Equatable, Identifiable {
         }
         let effort = (row["defaultReasoningEffort"] ?? row["default_reasoning_effort"] ?? row["default_reasoning_level"]) as? String ?? "medium"
         if efforts.isEmpty { efforts = [effort] }
-        let standard = CodexServiceTierOption(id: "default", name: "标准", description: "")
+        let standard = CodexServiceTierOption(id: "default", name: "Standard", description: "")
         var tiers = [standard]
         for item in (row["serviceTiers"] ?? row["service_tiers"]) as? [Any] ?? [] {
             let d = item as? [String: Any]

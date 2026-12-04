@@ -27,7 +27,7 @@ import Testing
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let (vm, store) = isolatedModel(in: dir)
-        let wire = try store.upsertBinding(agyId: "a", agyTitle: "交易工作台", codexId: "b", codexTitle: "Codex",
+        let wire = try store.upsertBinding(agyId: "a", agyTitle: "核心服务", codexId: "b", codexTitle: "Codex",
                                            cwd: dir.path, model: nil, effort: nil)
         vm.activeTab = .topology
         vm.appearanceMode = "dark"
@@ -71,12 +71,22 @@ import Testing
     }
 
     @Test func quotaWindowTitles() {
-        for (minutes, expected) in [(300, "5 小时额度"), (10080, "周额度 (7 天)"), (1440, "1 天额度"),
-                                    (2880, "2 天额度"), (45, "45 分钟额度"), (90, "90 分钟额度"), (0, "备用"), (-1, "备用")] {
+        for (minutes, expectedZh, expectedEn) in [
+            (300, "5 小时额度", "5-Hour Limit"),
+            (10080, "周额度 (7 天)", "Weekly Limit (7d)"),
+            (1440, "1 天额度", "1-Day Limit"),
+            (2880, "2 天额度", "2-Day Limit"),
+            (45, "45 分钟额度", "45-Min Limit"),
+            (90, "90 分钟额度", "90-Min Limit"),
+            (0, "备用", "Fallback"),
+            (-1, "备用", "Fallback"),
+        ] {
             let win = QuotaWindow(used_percent: 22, remaining_percent: 78, window_minutes: minutes)
-            #expect(GravdexFmt.quotaWindowTitle(win, fallback: "备用") == expected)
+            #expect(GravdexFmt.quotaWindowTitle(win, fallback: "备用", lang: .zh) == expectedZh)
+            #expect(GravdexFmt.quotaWindowTitle(win, fallback: "Fallback", lang: .en) == expectedEn)
         }
-        #expect(GravdexFmt.quotaWindowTitle(nil, fallback: "备用") == "备用")
+        #expect(GravdexFmt.quotaWindowTitle(nil, fallback: "备用", lang: .zh) == "备用")
+        #expect(GravdexFmt.quotaWindowTitle(nil, fallback: "Fallback", lang: .en) == "Fallback")
     }
 
     @Test func secondaryQuotaAndProResetCredits() {
@@ -84,21 +94,32 @@ import Testing
         let short = QuotaWindow(used_percent: 0, remaining_percent: 100, window_minutes: 300)
         var quota = QuotaPayload(available: true, mode: "chatgpt_official", plan_type: "pro",
                                  primary: week, secondary: nil, reset_credits_available: 1)
-        #expect(SecondaryQuotaCard(quota: quota) == .resetCredits(1))
+        #expect(SecondaryQuotaCard(quota: quota, lang: .zh) == .resetCredits(1))
+        #expect(SecondaryQuotaCard(quota: quota, lang: .en) == .resetCredits(1))
         quota.secondary = short
-        #expect(SecondaryQuotaCard(quota: quota) == .window("5 小时额度", short))
+        #expect(SecondaryQuotaCard(quota: quota, lang: .zh) == .window("5 小时额度", short))
+        #expect(SecondaryQuotaCard(quota: quota, lang: .en) == .window("5-Hour Limit", short))
         quota.secondary = nil
         quota.reset_credits_available = 0
-        #expect(SecondaryQuotaCard(quota: quota) == .window("短期额度", nil))
+        #expect(SecondaryQuotaCard(quota: quota, lang: .zh) == .window("短期额度", nil))
+        #expect(SecondaryQuotaCard(quota: quota, lang: .en) == .window("Short-Term Limit", nil))
         quota.primary = short
-        #expect(SecondaryQuotaCard(quota: quota) == .window("周额度 (7 天)", nil))
+        #expect(SecondaryQuotaCard(quota: quota, lang: .zh) == .window("周额度 (7 天)", nil))
+        #expect(SecondaryQuotaCard(quota: quota, lang: .en) == .window("Weekly Limit (7d)", nil))
     }
 
     @Test func jobStatusLabels() {
-        for (status, label) in [("running", "运行中"), ("completed", "已完成"), ("failed", "失败"),
-                                ("cancelled", "已取消"), ("interrupted", "已中断"), ("needs_input", "等待确认"),
-                                ("custom", "custom")] {
-            #expect(GravdexFmt.jobStatusLabel(status) == label)
+        for (status, zh, en) in [
+            ("running", "运行中", "Running"),
+            ("completed", "已完成", "Completed"),
+            ("failed", "失败", "Failed"),
+            ("cancelled", "已取消", "Cancelled"),
+            ("interrupted", "已中断", "Interrupted"),
+            ("needs_input", "等待确认", "Needs Input"),
+            ("custom", "custom", "custom"),
+        ] {
+            #expect(GravdexFmt.jobStatusLabel(status, lang: .zh) == zh)
+            #expect(GravdexFmt.jobStatusLabel(status, lang: .en) == en)
         }
     }
 
@@ -119,10 +140,37 @@ import Testing
             try #require(CodexModelOption.parse(["slug": "m\(index)", "service_tiers": [
                 ["id": "priority", "name": "Fast", "description": "\(multiplier) speed"]]]))
         }
-        for (id, model, label) in [("priority", "m0", "Fast (2x)"), ("fast", "m1", "Fast (1.5x)"), ("priority", "m2", "Fast"),
-                                   ("priority", "missing", "Fast"), ("default", "m0", "标准"), ("standard", "m0", "标准"), ("ultrafast", "m1", "Ultrafast")] {
-            #expect(CodexServiceTierOption.displayName(for: id, options: options, modelId: model) == label)
+        for (id, model, zh, en) in [
+            ("priority", "m0", "Fast (2x)", "Fast (2x)"),
+            ("fast", "m1", "Fast (1.5x)", "Fast (1.5x)"),
+            ("priority", "m2", "Fast", "Fast"),
+            ("priority", "missing", "Fast", "Fast"),
+            ("default", "m0", "标准", "Standard"),
+            ("standard", "m0", "标准", "Standard"),
+            ("ultrafast", "m1", "Ultrafast", "Ultrafast"),
+        ] {
+            #expect(CodexServiceTierOption.displayName(for: id, options: options, modelId: model, lang: .zh) == zh)
+            #expect(CodexServiceTierOption.displayName(for: id, options: options, modelId: model, lang: .en) == en)
         }
+    }
+
+    @MainActor @Test func bilingualTabsAndLiveLanguageSwitch() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        #expect(MainTab.allCases.map { $0.title(lang: .zh) } == ["概览", "连线协作", "任务与历史", "宿主与进程"])
+        #expect(MainTab.allCases.map { $0.title(lang: .en) } == ["Overview", "Wiring", "Jobs & History", "Host & Process"])
+        #expect(AppLanguage.zh.toggleLabel == "EN" && AppLanguage.en.toggleLabel == "中文")
+        let (vm, _) = isolatedModel(in: dir, language: .en)
+        defer { vm.stopObserving() }
+        #expect(vm.language == .en && vm.t("中文", "English") == "English")
+        var observed: [AppLanguage] = []
+        vm.onLanguageChanged = { observed.append($0) }
+        vm.language = .zh
+        #expect(vm.t("中文", "English") == "中文")
+        vm.language = .en
+        #expect(GravdexFmt.projectName("", lang: .en) == "General")
+        #expect(GravdexFmt.projectName("", lang: .zh) == "通用")
+        #expect(observed.isEmpty)
     }
 
     @MainActor @Test func firstLocalRefreshLoadsModelsAndBoundCardSelectsChannel() async throws {
@@ -164,17 +212,17 @@ import Testing
         let store = BindingStore(bindingsURL: dir.appendingPathComponent("bindings.json"), agySessionsURL: sessions,
                                  messagesURL: dir.appendingPathComponent("messages"), runtimeCtxURL: dir.appendingPathComponent("ctx"),
                                  projectsDir: dir.appendingPathComponent("projects"), databaseURL: dir.appendingPathComponent("agy.db"), annotationsDir: dir.appendingPathComponent("annotations"))
-        let project = "auto-trading-system"
+        let project = "sample-workspace"
         let rows = [("project", project), ("blank", ""), ("custom", "独立会话"), ("unwired", project)]
         let data = rows.map { ["id": $0.0, "title": $0.1, "project_name": project, "workspace_path": dir.path, "summary": "最近消息"] }
         try JSONSerialization.data(withJSONObject: ["conversations": data]).write(to: sessions)
         for id in ["project", "blank", "custom"] {
-            _ = try store.upsertBinding(agyId: id, agyTitle: "交易工作台", codexId: id, codexTitle: "", cwd: dir.path, model: nil, effort: nil)
+            _ = try store.upsertBinding(agyId: id, agyTitle: "核心服务", codexId: id, codexTitle: "", cwd: dir.path, model: nil, effort: nil)
         }
         let loaded = Dictionary(uniqueKeysWithValues: store.listAgySessions().map { ($0.id, $0) })
-        #expect(loaded["project"]?.title == "交易工作台")
+        #expect(loaded["project"]?.title == "核心服务")
         #expect(loaded["project"]?.project_name == project)
-        #expect(loaded["blank"]?.title == "交易工作台")
+        #expect(loaded["blank"]?.title == "核心服务")
         #expect(loaded["custom"]?.title == "独立会话")
         #expect(loaded["unwired"]?.title == project)
     }
@@ -205,10 +253,10 @@ import Testing
         #expect(DottedProgressBar(progress: 0.88, isCompleted: false, isIdle: false, palette: palette, isFailed: true).barColor == palette.err)
     }
 
-    @MainActor private func isolatedModel(in dir: URL) -> (GravdexViewModel, BindingStore) {
-        let bindings = BindingStore(bindingsURL: dir.appendingPathComponent("b"), agySessionsURL: dir.appendingPathComponent("a"), messagesURL: dir.appendingPathComponent("m"), runtimeCtxURL: dir.appendingPathComponent("r"), projectsDir: dir, databaseURL: dir.appendingPathComponent("agy.db"), annotationsDir: dir.appendingPathComponent("annotations"))
+    @MainActor private func isolatedModel(in dir: URL, language: AppLanguage = .zh) -> (GravdexViewModel, BindingStore) {
+        let bindings = BindingStore(bindingsURL: dir.appendingPathComponent("b"), agySessionsURL: dir.appendingPathComponent("a"), messagesURL: dir.appendingPathComponent("m"), runtimeCtxURL: dir.appendingPathComponent("r"), projectsDir: dir, databaseURL: dir.appendingPathComponent("agy.db"), annotationsDir: dir.appendingPathComponent("annotations"), languageProvider: { language })
         let engine = CodexEngine(jobStore: JobFileStore(dir: dir), telemetryStore: TelemetryStore(fileURL: dir.appendingPathComponent("t")), bindingStore: bindings, quotaURL: dir.appendingPathComponent("q"), configURL: dir.appendingPathComponent("c"), binaryLookup: { nil })
-        return (GravdexViewModel(engine: engine), bindings)
+        return (GravdexViewModel(engine: engine, language: language), bindings)
     }
 
     @MainActor @Test func refreshGates() throws {

@@ -107,7 +107,7 @@ enum GeminiSync {
             }
             return exists ? .updated : .created
         } catch {
-            NSLog("Gravdex: 同步 %@ 失败 %@", url.path, error.localizedDescription)
+            NSLog("Gravdex: failed to sync %@: %@", url.path, error.localizedDescription)
             return .skipped
         }
     }

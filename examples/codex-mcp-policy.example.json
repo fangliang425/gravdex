@@ -1,11 +1,9 @@
 {
-  "pinned_thread_id": "replace-with-your-fixed-thread-id-or-remove",
-  "enforce_pinned_thread": true,
-  "default_model": "gpt-6.2-astra",
-  "default_reasoning_effort": "low",
+  "use_gravdex_bindings": true,
   "allow_sandbox": [
     "read-only",
     "workspace-write"
   ],
-  "prevent_concurrent_writers": true
+  "prevent_concurrent_writers": true,
+  "codex_disabled": false
 }

@@ -1,4 +1,4 @@
-// Gravdex v4.0 — Pure Swift Official `codex app-server --stdio` JSON-RPC Engine
+// Gravdex — Pure Swift Official `codex app-server --stdio` JSON-RPC Engine
 
 import Darwin
 import Foundation
@@ -142,7 +142,7 @@ final class CodexEngine: @unchecked Sendable {
         stateLock.lock()
         diagLogs.removeAll()
         stateLock.unlock()
-        recordDiag(source: "mcp", level: "info", message: "诊断日志已清空")
+        recordDiag(source: "mcp", level: "info", message: "Diagnostic logs cleared")
     }
 
     private let notificationLock = NSLock()
@@ -206,7 +206,10 @@ final class CodexEngine: @unchecked Sendable {
 
         guard let exe = binaryLookup() else {
             throw NSError(domain: "GravdexCodex", code: 404, userInfo: [
-                NSLocalizedDescriptionKey: "未找到本机官方 Codex 二进制文件（请确认已安装 ChatGPT / Codex CLI）。",
+                NSLocalizedDescriptionKey: GravdexL10n.text(
+                    "未找到本机官方 Codex 二进制文件（请确认已安装 ChatGPT / Codex CLI）。",
+                    "Official local Codex binary not found (install OpenAI Codex CLI or Codex Desktop)."
+                ),
             ])
         }
 
@@ -236,7 +239,7 @@ final class CodexEngine: @unchecked Sendable {
         do {
             try p.run()
         } catch {
-            recordDiag(source: "codex", level: "error", message: "无法拉起 codex app-server: \(error.localizedDescription)")
+            recordDiag(source: "codex", level: "error", message: "Failed to spawn codex app-server: \(error.localizedDescription)")
             throw error
         }
 
@@ -247,7 +250,7 @@ final class CodexEngine: @unchecked Sendable {
         self.procLastExitCode = nil
         stateLock.unlock()
 
-        recordDiag(source: "codex", level: "info", message: "已拉起官方 codex app-server (pid=\(p.processIdentifier))")
+        recordDiag(source: "codex", level: "info", message: "Spawned official codex app-server (pid=\(p.processIdentifier))")
 
         // Background stderr reader (O(N) scan)
         let errFH = errPipe.fileHandleForReading
@@ -277,7 +280,10 @@ final class CodexEngine: @unchecked Sendable {
             let aType = (acct["type"] as? String) ?? ""
             if !allowApiKey() && aType != "chatgpt" {
                 throw NSError(domain: "GravdexCodex", code: 401, userInfo: [
-                    NSLocalizedDescriptionKey: "Codex 未登录 ChatGPT 官方账号，请先执行 codex login。",
+                    NSLocalizedDescriptionKey: GravdexL10n.text(
+                        "Codex 未登录 ChatGPT 官方账号，请先执行 codex login。",
+                        "Codex is not signed in to an official ChatGPT account. Run `codex login` first."
+                    ),
                 ])
             }
             stateLock.lock()
@@ -339,7 +345,7 @@ final class CodexEngine: @unchecked Sendable {
             for ch in threadChannels.values { ch.push(nil) }
         }
         stateLock.unlock()
-        recordDiag(source: "codex", level: "info", message: "codex app-server 已退出 (exit=\(p.terminationStatus))")
+        recordDiag(source: "codex", level: "info", message: "codex app-server exited (exit=\(p.terminationStatus))")
     }
 
     private func handleRPCLine(_ obj: [String: Any], process: Process) {
@@ -407,8 +413,8 @@ final class CodexEngine: @unchecked Sendable {
         for (jid, var job) in jobs where job.status == "running" {
             job.status = "interrupted"
             job.phase = "failed"
-            job.error = "Gravdex 已退出，运行中的任务已中断。"
-            job.progress_note = "Gravdex 已关闭"
+            job.error = GravdexL10n.text("Gravdex 已退出，运行中的任务已中断。", "Gravdex exited; running task was interrupted.")
+            job.progress_note = GravdexL10n.text("Gravdex 已关闭", "Gravdex stopped")
             job.updated_at_ts = Date().timeIntervalSince1970
             jobs[jid] = job
             interrupted.append(job)
@@ -445,7 +451,7 @@ final class CodexEngine: @unchecked Sendable {
         stateLock.unlock()
         guard alive, let handle = fh else {
             throw NSError(domain: "GravdexCodex", code: 503, userInfo: [
-                NSLocalizedDescriptionKey: "Codex app-server 未运行。",
+                NSLocalizedDescriptionKey: GravdexL10n.text("Codex app-server 未运行。", "Codex app-server is not running."),
             ])
         }
         try handle.write(contentsOf: payload)
@@ -468,18 +474,18 @@ final class CodexEngine: @unchecked Sendable {
         try sendJSON(["id": rid, "method": method, "params": params])
         if waiter.sem.wait(timeout: .now() + timeout) == .timedOut {
             throw NSError(domain: "GravdexCodex", code: 504, userInfo: [
-                NSLocalizedDescriptionKey: "Codex \(method) 响应超时（\(Int(timeout))s）。",
+                NSLocalizedDescriptionKey: GravdexL10n.text("Codex \(method) 响应超时（\(Int(timeout))s）。", "Codex \(method) timed out (\(Int(timeout))s)."),
             ])
         }
         guard let resp = stateLock.withLock({ waiter.response }) else {
             throw NSError(domain: "GravdexCodex", code: 502, userInfo: [
-                NSLocalizedDescriptionKey: "等待 \(method) 时 Codex app-server 连接已关闭。",
+                NSLocalizedDescriptionKey: GravdexL10n.text("等待 \(method) 时 Codex app-server 连接已关闭。", "Codex app-server closed while waiting for \(method)."),
             ])
         }
         if let err = resp["error"] as? [String: Any] {
             let msg = (err["message"] as? String) ?? "\(err)"
             throw NSError(domain: "GravdexCodex", code: 500, userInfo: [
-                NSLocalizedDescriptionKey: "Codex \(method) 失败: \(msg)",
+                NSLocalizedDescriptionKey: GravdexL10n.text("Codex \(method) 失败: \(msg)", "Codex \(method) failed: \(msg)"),
             ])
         }
         return (resp["result"] as? [String: Any]) ?? [:]
@@ -502,7 +508,11 @@ final class CodexEngine: @unchecked Sendable {
             item["is_configured_default"] = option.id == defs.model
             models.append(item)
         }
-        guard !options.isEmpty else { throw NSError(domain: "GravdexCodex", code: 502, userInfo: [NSLocalizedDescriptionKey: "Codex 未返回模型目录"]) }
+        guard !options.isEmpty else {
+            throw NSError(domain: "GravdexCodex", code: 502, userInfo: [
+                NSLocalizedDescriptionKey: GravdexL10n.text("Codex 未返回模型目录", "Codex returned an empty model catalog"),
+            ])
+        }
         stateLock.withLock { modelCache = (ProcessInfo.processInfo.systemUptime, options) }
         return [
             "configured_default_model": defs.model,
@@ -685,7 +695,7 @@ final class CodexEngine: @unchecked Sendable {
                 )
             }
         } catch {
-            recordDiag(source: "codex", level: "warn", message: "拉取 Codex 会话列表失败: \(error.localizedDescription)")
+            recordDiag(source: "codex", level: "warn", message: "Failed to list Codex threads: \(error.localizedDescription)")
             return Array((cached?.items ?? []).lazy.filter { GravdexFmt.isProjectDirectory($0.cwd) }.prefix(max(0, limit)))
         }
         do {
@@ -699,7 +709,7 @@ final class CodexEngine: @unchecked Sendable {
     func createCodexThread(cwd: String, name: String, model: String? = nil, effort: String? = nil) throws -> CodexThreadInfo {
         let targetCwd = cwd.trimmingCharacters(in: .whitespaces).isEmpty ? FileManager.default.homeDirectoryForCurrentUser.path : cwd
         guard GravdexFmt.isProjectDirectory(targetCwd) else {
-            throw NSError(domain: "GravdexCodex", code: 400, userInfo: [NSLocalizedDescriptionKey: "目录不存在: \(targetCwd)"])
+            throw NSError(domain: "GravdexCodex", code: 400, userInfo: [NSLocalizedDescriptionKey: GravdexL10n.text("目录不存在: \(targetCwd)", "Directory does not exist: \(targetCwd)")])
         }
         try ensureStarted()
         let defs = CodexDiscovery.readCodexDefaults(url: configURL)
@@ -717,7 +727,7 @@ final class CodexEngine: @unchecked Sendable {
         )
         let tid = ((res["thread"] as? [String: Any])?["id"] as? String) ?? ""
         guard !tid.isEmpty else {
-            throw NSError(domain: "GravdexCodex", code: 500, userInfo: [NSLocalizedDescriptionKey: "Codex thread/start 未返回 thread_id"])
+            throw NSError(domain: "GravdexCodex", code: 500, userInfo: [NSLocalizedDescriptionKey: GravdexL10n.text("Codex thread/start 未返回 thread_id", "Codex thread/start did not return a thread_id")])
         }
         let cleanName = name.trimmingCharacters(in: .whitespaces).isEmpty ? GravdexFmt.projectName(targetCwd) : name.trimmingCharacters(in: .whitespaces)
         _ = try? sendRequest(method: "thread/name/set", params: ["threadId": tid, "name": cleanName], timeout: 10.0)
@@ -725,7 +735,7 @@ final class CodexEngine: @unchecked Sendable {
         persistentThreads[tid] = PersistentThreadMeta(threadId: tid, model: effModel, reasoningEffort: effEffort, cwd: targetCwd, turnCount: 0)
         threadsCatalogCache = nil
         stateLock.unlock()
-        recordDiag(source: "codex", level: "info", message: "新建 Codex 会话「\(cleanName)」(\(tid.prefix(8)))")
+        recordDiag(source: "codex", level: "info", message: "Created Codex thread \"\(cleanName)\" (\(tid.prefix(8)))")
         notifyUI()
         return CodexThreadInfo(
             id: tid, name: cleanName, preview: "", cwd: targetCwd,
@@ -750,7 +760,7 @@ final class CodexEngine: @unchecked Sendable {
             ]
         case "close":
             guard let tid = threadId, !tid.isEmpty else {
-                throw NSError(domain: "GravdexCodex", code: 400, userInfo: [NSLocalizedDescriptionKey: "close 需要 thread_id"])
+                throw NSError(domain: "GravdexCodex", code: 400, userInfo: [NSLocalizedDescriptionKey: "close requires thread_id"])
             }
             stateLock.lock()
             let existed = persistentThreads.removeValue(forKey: tid) != nil
@@ -771,11 +781,11 @@ final class CodexEngine: @unchecked Sendable {
             threadsCatalogCache = nil
             stateLock.unlock()
             lifecycleLock.unlock()
-            recordDiag(source: "codex", level: "info", message: "已重置 Codex 引擎并清理 \(count) 个内存会话")
+            recordDiag(source: "codex", level: "info", message: "Reset Codex engine and cleared \(count) resident thread(s)")
             notifyUI()
             return ["action": "reset", "cleared_threads": count, "restarted": true]
         default:
-            throw NSError(domain: "GravdexCodex", code: 400, userInfo: [NSLocalizedDescriptionKey: "action 仅支持 list / close / reset"])
+            throw NSError(domain: "GravdexCodex", code: 400, userInfo: [NSLocalizedDescriptionKey: "action must be one of list / close / reset"])
         }
     }
 
@@ -901,7 +911,7 @@ final class CodexEngine: @unchecked Sendable {
             guard let binding else { return }
             let current = try bindingStore.resolveBinding(agyId: binding.agy_conversation_id, cwd: cwd)
             guard current?.id == binding.id, current?.codex_thread_id == threadId else {
-                throw NSError(domain: "GravdexBinding", code: 403, userInfo: [NSLocalizedDescriptionKey: "任务排队期间连线已切换，请重新派发。"])
+                throw NSError(domain: "GravdexBinding", code: 403, userInfo: [NSLocalizedDescriptionKey: GravdexL10n.text("任务排队期间连线已切换，请重新派发。", "Wire changed while queued; please dispatch again.")])
             }
         }
         try checkJob(jobId)
@@ -925,7 +935,7 @@ final class CodexEngine: @unchecked Sendable {
             }
             let differentProject = threadCwd?.nonempty.map { GravdexFmt.normPath($0) != GravdexFmt.normPath(cwd) } ?? false
             if binding != nil, activeTid != reqTid || differentProject {
-                throw NSError(domain: "GravdexBinding", code: 403, userInfo: [NSLocalizedDescriptionKey: "Codex 返回的会话或项目与连线不符，请重新连接同项目会话。"])
+                throw NSError(domain: "GravdexBinding", code: 403, userInfo: [NSLocalizedDescriptionKey: GravdexL10n.text("Codex 返回的会话或项目与连线不符，请重新连接同项目会话。", "Codex thread/project does not match the active wire; reconnect a same-project thread.")])
             }
         } else {
             let startSandbox = sandbox == "read-only" ? "read-only" : "danger-full-access"
@@ -937,7 +947,7 @@ final class CodexEngine: @unchecked Sendable {
             activeTid = ((res["thread"] as? [String: Any])?["id"] as? String) ?? ""
         }
         guard !activeTid.isEmpty else {
-            throw NSError(domain: "GravdexCodex", code: 500, userInfo: [NSLocalizedDescriptionKey: "无法获取有效 Codex thread_id"])
+            throw NSError(domain: "GravdexCodex", code: 500, userInfo: [NSLocalizedDescriptionKey: GravdexL10n.text("无法获取有效 Codex thread_id", "Failed to obtain a valid Codex thread_id")])
         }
 
         let channel = ThreadEventChannel()
@@ -959,7 +969,7 @@ final class CodexEngine: @unchecked Sendable {
             stateLock.unlock()
         }
 
-        onProgress?(activeTid, nil, "已连接会话，开始思考…")
+        onProgress?(activeTid, nil, GravdexL10n.text("已连接会话，开始思考…", "Connected to thread, thinking…"))
 
         let sandboxPolicy: [String: Any] = sandbox == "read-only"
             ? ["type": "readOnly"]
@@ -993,7 +1003,7 @@ final class CodexEngine: @unchecked Sendable {
             if let turnId { _ = try? sendRequest(method: "turn/interrupt", params: ["threadId": activeTid, "turnId": turnId], timeout: 5) }
             throw CancellationError()
         }
-        onProgress?(activeTid, turnId, "Codex 正在执行…")
+        onProgress?(activeTid, turnId, GravdexL10n.text("Codex 正在执行…", "Codex is running…"))
 
         do { try checkJob(jobId) } catch {
             if let turnId { _ = try? sendRequest(method: "turn/interrupt", params: ["threadId": activeTid, "turnId": turnId], timeout: 5) }
@@ -1014,14 +1024,14 @@ final class CodexEngine: @unchecked Sendable {
                     _ = try? sendRequest(method: "turn/interrupt", params: ["threadId": activeTid, "turnId": tidTurn], timeout: 5.0)
                 }
                 throw NSError(domain: "GravdexCodex", code: 504, userInfo: [
-                    NSLocalizedDescriptionKey: "Codex 空闲超时（\(Int(timeoutSec))s 无新事件）。",
+                    NSLocalizedDescriptionKey: GravdexL10n.text("Codex 空闲超时（\(Int(timeoutSec))s 无新事件）。", "Codex idle timeout (\(Int(timeoutSec))s without events)."),
                 ])
             }
             let pop = channel.pop(timeout: min(2.0, rem))
             if pop.timedOut { continue }
             guard let evt = pop.event else {
                 throw NSError(domain: "GravdexCodex", code: 502, userInfo: [
-                    NSLocalizedDescriptionKey: "执行期间 codex app-server 连接中断。",
+                    NSLocalizedDescriptionKey: GravdexL10n.text("执行期间 codex app-server 连接中断。", "codex app-server disconnected during execution."),
                 ])
             }
             lastActivity = ProcessInfo.processInfo.systemUptime
@@ -1058,7 +1068,7 @@ final class CodexEngine: @unchecked Sendable {
                     let errObj = (turnObj["error"] as? [String: Any]) ?? [:]
                     turnFailedErr = (errObj["message"] as? String) ?? "Codex turn failed"
                 } else if st == "interrupted" {
-                    turnFailedErr = "任务已被中断"
+                    turnFailedErr = GravdexL10n.text("任务已被中断", "Task was interrupted")
                 }
                 break
             } else if method == "error" {
@@ -1277,7 +1287,7 @@ final class CodexEngine: @unchecked Sendable {
     ) throws -> JobRecord {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: cwd, isDirectory: &isDir), isDir.boolValue else {
-            throw NSError(domain: "GravdexCodex", code: 400, userInfo: [NSLocalizedDescriptionKey: "目录不存在: \(cwd)"])
+            throw NSError(domain: "GravdexCodex", code: 400, userInfo: [NSLocalizedDescriptionKey: GravdexL10n.text("目录不存在: \(cwd)", "Directory does not exist: \(cwd)")])
         }
         let resolved = try resolveEffectiveParams(cwd: cwd, model: model, effort: effort, serviceTier: serviceTier, sandbox: sandbox, threadId: threadId, agyId: agyId)
         let canonCwd = GravdexFmt.normPath(cwd)
@@ -1301,7 +1311,7 @@ final class CodexEngine: @unchecked Sendable {
             job_id: jid, status: "running", phase: "connecting",
             cwd: cwd, sandbox: sandbox, effective_sandbox: sandbox == "read-only" ? "read-only" : "danger-full-access", model: resolved.model, reasoning_effort: resolved.effort,
             service_tier: resolved.tier, thread_id: resolved.threadId, turn_id: nil,
-            prompt_preview: String(prompt.prefix(240)), progress_note: "启动中…", summary_text: "",
+            prompt_preview: String(prompt.prefix(240)), progress_note: GravdexL10n.text("启动中…", "Starting…"), summary_text: "",
             started_at_ts: nowTs, started_at_iso: GravdexFmt.nowISO(), updated_at_ts: nowTs,
             elapsed_ms: 0, server_pid: Int(getpid()), steps: [], changed_files: [], diff_stat: "",
             token_usage: nil, error: nil, wait_command: waitCommandForJob(jid),
@@ -1311,7 +1321,7 @@ final class CodexEngine: @unchecked Sendable {
         jobStore.writeJob(job)
         stateLock.unlock()
         jobStore.pruneOld()
-        recordDiag(source: "job", level: "info", message: "启动任务 \(jid) (effective_sandbox=\(sandbox == "read-only" ? "read-only" : "danger-full-access"), \(GravdexFmt.projectName(cwd)))")
+        recordDiag(source: "job", level: "info", message: "Started job \(jid) (effective_sandbox=\(sandbox == "read-only" ? "read-only" : "danger-full-access"), \(GravdexFmt.projectName(cwd)))")
         if let b = resolved.binding {
             _ = bindingStore.appendMessage(
                 bindingId: b.id, agyId: b.agy_conversation_id, codexId: resolved.threadId ?? b.codex_thread_id,
@@ -1383,7 +1393,7 @@ final class CodexEngine: @unchecked Sendable {
                 }
                 self.stateLock.unlock()
                 guard terminalJob != nil else { return }
-                self.recordDiag(source: "job", level: "info", message: "任务完成 \(jid) (\(GravdexFmt.duration(res.durationMs)))")
+                self.recordDiag(source: "job", level: "info", message: "Completed job \(jid) (\(GravdexFmt.duration(res.durationMs)))")
                 if let b = resolved.binding {
                     _ = self.bindingStore.appendMessage(
                         bindingId: b.id, agyId: b.agy_conversation_id, codexId: res.threadId,
@@ -1407,11 +1417,11 @@ final class CodexEngine: @unchecked Sendable {
                 }
                 self.stateLock.unlock()
                 guard terminalJob != nil else { return }
-                self.recordDiag(source: "job", level: "error", message: "任务失败 \(jid): \(error.localizedDescription)")
+                self.recordDiag(source: "job", level: "error", message: "Job \(jid) failed: \(error.localizedDescription)")
                 if let b = resolved.binding {
                     _ = self.bindingStore.appendMessage(
                         bindingId: b.id, agyId: b.agy_conversation_id, codexId: resolved.threadId ?? b.codex_thread_id,
-                        direction: "codex_to_agy", content: "执行失败：\(error.localizedDescription)",
+                        direction: "codex_to_agy", content: GravdexL10n.text("执行失败：\(error.localizedDescription)", "Execution failed: \(error.localizedDescription)"),
                         status: "failed", jobId: jid, model: resolved.model, effort: resolved.effort
                     )
                 }
@@ -1497,8 +1507,8 @@ final class CodexEngine: @unchecked Sendable {
         if j.status == "running" {
             j.status = "cancelled"
             j.phase = "failed"
-            j.progress_note = "已手动中断"
-            j.error = "用户已取消任务"
+            j.progress_note = GravdexL10n.text("已手动中断", "Cancelled manually")
+            j.error = GravdexL10n.text("用户已取消任务", "Cancelled by user")
             j.updated_at_ts = Date().timeIntervalSince1970
             jobs[jobId] = j
         }
@@ -1511,7 +1521,7 @@ final class CodexEngine: @unchecked Sendable {
         }
         jobStore.writeJob(j)
         for s in sems { s.signal() }
-        recordDiag(source: "job", level: "warn", message: "已中断任务 \(jobId)")
+        recordDiag(source: "job", level: "warn", message: "Cancelled job \(jobId)")
         notifyUI(immediate: true)
         return j
     }
@@ -1519,10 +1529,10 @@ final class CodexEngine: @unchecked Sendable {
     func sendDirectMessage(bindingId: String, prompt: String, sandbox: String) throws -> JobRecord {
         let doc = bindingStore.loadDocument()
         guard let b = doc.bindings.first(where: { $0.id == bindingId }) else {
-            throw NSError(domain: "GravdexBinding", code: 404, userInfo: [NSLocalizedDescriptionKey: "找不到该会话连线"])
+            throw NSError(domain: "GravdexBinding", code: 404, userInfo: [NSLocalizedDescriptionKey: GravdexL10n.text("找不到该会话连线", "Session wire not found")])
         }
         guard b.enabled else {
-            throw NSError(domain: "GravdexBinding", code: 403, userInfo: [NSLocalizedDescriptionKey: "该会话连线已暂停"])
+            throw NSError(domain: "GravdexBinding", code: 403, userInfo: [NSLocalizedDescriptionKey: GravdexL10n.text("该会话连线已暂停", "Session wire is paused")])
         }
         guard try bindingStore.resolveBinding(agyId: b.agy_conversation_id, cwd: b.cwd)?.id == b.id else { throw POSIXError(.EACCES) }
         let targetCwd = b.cwd
@@ -1588,7 +1598,7 @@ final class CodexEngine: @unchecked Sendable {
             codexUptimeSec: (alive && pStart != nil) ? max(0, Int(now - pStart!)) : 0,
             codexRssMb: sampleProcess ? cPid.flatMap { GravdexPaths.processRssMB(Int32($0)) } : nil,
             codexLastExitCode: pExit,
-            codexExe: CodexDiscovery.findCodexBinary() ?? "未检测到",
+            codexExe: CodexDiscovery.findCodexBinary() ?? GravdexL10n.text("未检测到", "Not found"),
             authMode: allowApiKey() ? "api_key_opt_in" : "chatgpt_official",
             planType: pType,
             defaultModel: defs.model,

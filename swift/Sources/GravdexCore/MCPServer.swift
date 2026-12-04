@@ -1,4 +1,4 @@
-// Gravdex v4.0 — Pure Swift Zero-Dependency MCP Streamable HTTP + Stdio Server
+// Gravdex — Pure Swift Zero-Dependency MCP Streamable HTTP + Stdio Server
 
 import Darwin
 import Foundation
@@ -428,7 +428,10 @@ final class LocalMCPHTTPServer {
             let e = errno
             close(fd)
             throw NSError(domain: "GravdexHTTP", code: Int(e), userInfo: [
-                NSLocalizedDescriptionKey: "端口 127.0.0.1:\(port) 已被占用 (errno=\(e))，请先释放原进程后重启 Gravdex。",
+                NSLocalizedDescriptionKey: GravdexL10n.text(
+                    "端口 127.0.0.1:\(port) 已被占用 (errno=\(e))，请先释放原进程后重启 Gravdex。",
+                    "Port 127.0.0.1:\(port) is already in use (errno=\(e)). Release the existing process and restart Gravdex."
+                ),
             ])
         }
         guard listen(fd, 64) == 0 else {
@@ -453,7 +456,7 @@ final class LocalMCPHTTPServer {
         }
         actualPort = UInt16(bigEndian: addr.sin_port)
         engine.setMCPListening(true)
-        engine.recordDiag(source: "mcp", level: "info", message: "纯 Swift MCP Streamable HTTP 已监听 http://127.0.0.1:\(actualPort)/mcp")
+        engine.recordDiag(source: "mcp", level: "info", message: "Pure Swift MCP Streamable HTTP listening at http://127.0.0.1:\(actualPort)/mcp")
 
         acceptEnded.enter()
         let thread = Thread {

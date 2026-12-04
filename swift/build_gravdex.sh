@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# Reproducible zero-dependency Pure Swift builder for /Applications/Gravdex.app (v4.2.0)
+# Reproducible zero-dependency Pure Swift builder for Gravdex.app
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-APP_NAME="Gravdex"
+APP_NAME="${APP_NAME:-Gravdex}"
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
-BUNDLE_ID="com.fangliang.gravdex"
-VERSION="4.2.0"
+BUNDLE_ID="${BUNDLE_ID:-com.fangliang.gravdex}"
+VERSION="$(sed -n 's/.*static let version = "\([^"]*\)".*/\1/p' "$ROOT/swift/Sources/GravdexCore/Models.swift" | head -n 1)"
+VERSION="${VERSION:-4.2.0}"
 BUILD_DIR="$ROOT/swift/build"
 APP_BUNDLE="$BUILD_DIR/${APP_NAME}.app"
-INSTALL_DEST="/Applications/${APP_NAME}.app"
+INSTALL_DEST="${INSTALL_DEST:-/Applications/${APP_NAME}.app}"
 
 echo "==> Generating Retina App Icon (.icns)..."
 rm -rf "$BUILD_DIR"
@@ -79,7 +80,8 @@ codesign --force --deep --sign "$CODESIGN_IDENTITY" "$APP_BUNDLE" >/dev/null
 
 if [[ "${1:-}" == "--install" ]]; then
   echo "==> Installing to ${INSTALL_DEST}..."
-  staging="/Applications/.Gravdex.app.staging.$$"
+  install_dir="$(dirname "$INSTALL_DEST")"
+  staging="${install_dir}/.${APP_NAME}.app.staging.$$"
   mkdir "$staging"
   trap 'rm -rf "$staging"' EXIT
   ditto "$APP_BUNDLE" "$staging"

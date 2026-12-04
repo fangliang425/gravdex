@@ -1,4 +1,4 @@
-// Gravdex v4.0 — Pure Swift Single-Binary Entry Point, Menu Bar, Main Window & Exit Confirmation Guard
+// Gravdex — Pure Swift Single-Binary Entry Point, Menu Bar, Main Window & Exit Confirmation Guard
 
 import AppKit
 import Foundation
@@ -69,7 +69,7 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     private var bindRetryTimer: Timer?
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
-        DistributedNotificationCenter.default().addObserver(self, selector: #selector(reopenWindow(_:)), name: Notification.Name("com.fangliang.gravdex.reopen"), object: nil)
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(reopenWindow(_:)), name: GravdexMeta.reopenNotificationName, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(powerOff(_:)), name: NSWorkspace.willPowerOffNotification, object: nil)
         setupAppMenu()
         setupStatusBar()
@@ -125,19 +125,36 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         popover.performClose(nil)
         popover.animates = true
         let running = vm.runningJobs.count
+        let lang = vm.language
         let alert = NSAlert()
         if running > 0 {
             alert.alertStyle = .critical
-            alert.messageText = "当前有 \(running) 个 Codex 任务正在运行"
-            alert.informativeText = "退出 Gravdex 将立即停止内置的本地 MCP 服务（\(GravdexMeta.mcpURLString)）并中断运行中的任务。建议点击「保持后台运行」退回顶部菜单栏。"
-            alert.addButton(withTitle: "保持后台运行")
-            alert.addButton(withTitle: "强行退出并停止服务")
+            alert.messageText = GravdexL10n.text(
+                "当前有 \(running) 个 Codex 任务正在运行",
+                "\(running) Codex task\(running == 1 ? "" : "s") currently running",
+                lang: lang
+            )
+            alert.informativeText = GravdexL10n.text(
+                "退出 Gravdex 将立即停止内置的本地 MCP 服务（\(GravdexMeta.mcpURLString)）并中断运行中的任务。建议点击「保持后台运行」退回顶部菜单栏。",
+                "Quitting Gravdex will stop the built-in local MCP server (\(GravdexMeta.mcpURLString)) and interrupt running tasks. Keep it running in the menu bar instead.",
+                lang: lang
+            )
+            alert.addButton(withTitle: GravdexL10n.text("保持后台运行", "Keep Running in Background", lang: lang))
+            alert.addButton(withTitle: GravdexL10n.text("强行退出并停止服务", "Force Quit & Stop Server", lang: lang))
         } else {
             alert.alertStyle = .warning
-            alert.messageText = "确定要退出 Gravdex 并停止服务吗？"
-            alert.informativeText = "Gravdex 与本地 Codex MCP 服务合二为一，退出后将同时关闭 \(GravdexMeta.mcpURLString)，Antigravity 将暂时无法调用 Codex，直到再次打开 Gravdex。"
-            alert.addButton(withTitle: "保持后台运行")
-            alert.addButton(withTitle: "确认退出并停止服务")
+            alert.messageText = GravdexL10n.text(
+                "确定要退出 Gravdex 并停止服务吗？",
+                "Quit Gravdex and stop the MCP server?",
+                lang: lang
+            )
+            alert.informativeText = GravdexL10n.text(
+                "Gravdex 与本地 Codex MCP 服务合二为一，退出后将同时关闭 \(GravdexMeta.mcpURLString)，Antigravity 将暂时无法调用 Codex，直到再次打开 Gravdex。",
+                "Gravdex hosts the local Codex MCP server at \(GravdexMeta.mcpURLString). Quitting will close the endpoint until Gravdex is opened again.",
+                lang: lang
+            )
+            alert.addButton(withTitle: GravdexL10n.text("保持后台运行", "Keep Running in Background", lang: lang))
+            alert.addButton(withTitle: GravdexL10n.text("确认退出并停止服务", "Quit & Stop Server", lang: lang))
         }
 
         alert.buttons[0].keyEquivalent = "\u{1b}"
@@ -176,7 +193,6 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     private func setupStatusBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let btn = statusItem.button {
-
             btn.imagePosition = .imageLeading
             btn.title = " Gravdex"
             btn.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
@@ -189,7 +205,6 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         popover.delegate = self
         popover.behavior = .transient
         popover.animates = true
-
     }
 
     public func popoverDidShow(_ notification: Notification) {
@@ -231,6 +246,10 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         vm.onQuitRequested = {
             NSApp.terminate(nil)
         }
+        vm.onLanguageChanged = { [weak self] _ in
+            self?.setupAppMenu()
+            self?.updateStatusBar()
+        }
         MCPDispatcher.onBringWindowToFront = { [weak self] in
             Task { @MainActor in self?.showMainWindow(tab: nil) }
         }
@@ -254,7 +273,7 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         }
         let title: String
         if offline {
-            title = " 端口占用"
+            title = GravdexL10n.text(" 端口占用", " Port Busy", lang: vm.language)
         } else if let active = vm.runningJobs.first {
             let sec = active.elapsed_ms / 1000
             let m = sec / 60, s = sec % 60
@@ -356,12 +375,19 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     private func maybePostNotification(_ job: JobRecord) {
         guard UserDefaults.standard.bool(forKey: GravdexMeta.notifyPrefKey),
               GravdexMeta.supportsUserNotifications else { return }
+        let lang = vm.language
         let content = UNMutableNotificationContent()
-        let proj = GravdexFmt.projectName(job.cwd)
-        content.title = job.status == "completed" ? "Codex 已完成 · \(proj)" : "Codex 任务异常 · \(proj)"
+        let proj = GravdexFmt.projectName(job.cwd, lang: lang)
+        content.title = job.status == "completed"
+            ? GravdexL10n.text("Codex 已完成 · \(proj)", "Codex Completed · \(proj)", lang: lang)
+            : GravdexL10n.text("Codex 任务异常 · \(proj)", "Codex Task Issue · \(proj)", lang: lang)
         content.body = job.changed_files.isEmpty
-            ? "点击打开 Gravdex 查看结果摘要。"
-            : "共改动 \(job.changed_files.count) 个文件，点击查看 Diff 与摘要。"
+            ? GravdexL10n.text("点击打开 Gravdex 查看结果摘要。", "Click to open Gravdex and inspect the summary.", lang: lang)
+            : GravdexL10n.text(
+                "共改动 \(job.changed_files.count) 个文件，点击查看 Diff 与摘要。",
+                "\(job.changed_files.count) file\(job.changed_files.count == 1 ? "" : "s") changed. Click to inspect diff & summary.",
+                lang: lang
+            )
         content.sound = .default
         let req = UNNotificationRequest(identifier: "gravdex-\(job.job_id)", content: content, trigger: nil)
         UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
@@ -389,42 +415,45 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     }
 
     private func setupAppMenu() {
+        let lang = vm.language
+        func t(_ zh: String, _ en: String) -> String { GravdexL10n.text(zh, en, lang: lang) }
         let mainMenu = NSMenu()
 
         let appItem = NSMenuItem()
         let appMenu = NSMenu(title: "Gravdex")
-        appMenu.addItem(withTitle: "打开主控制台", action: #selector(menuOpenWindow), keyEquivalent: "o")
-        appMenu.addItem(withTitle: "刷新数据", action: #selector(menuRefresh), keyEquivalent: "r")
+        appMenu.addItem(withTitle: t("打开主控制台", "Open Console"), action: #selector(menuOpenWindow), keyEquivalent: "o")
+        appMenu.addItem(withTitle: t("刷新数据", "Refresh Data"), action: #selector(menuRefresh), keyEquivalent: "r")
+        appMenu.addItem(withTitle: t("切换为 English", "Switch to 简体中文"), action: #selector(menuToggleLanguage), keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "退出 Gravdex", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: t("退出 Gravdex", "Quit Gravdex"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         mainMenu.addItem(appItem)
 
         let viewItem = NSMenuItem()
-        let viewMenu = NSMenu(title: "视图")
-        viewMenu.addItem(withTitle: "概览", action: #selector(menuTab1), keyEquivalent: "1")
-        viewMenu.addItem(withTitle: "连线协作", action: #selector(menuTab2), keyEquivalent: "2")
-        viewMenu.addItem(withTitle: "任务与历史", action: #selector(menuTab3), keyEquivalent: "3")
-        viewMenu.addItem(withTitle: "宿主与进程", action: #selector(menuTab4), keyEquivalent: "4")
+        let viewMenu = NSMenu(title: t("视图", "View"))
+        viewMenu.addItem(withTitle: MainTab.overview.title(lang: lang), action: #selector(menuTab1), keyEquivalent: "1")
+        viewMenu.addItem(withTitle: MainTab.topology.title(lang: lang), action: #selector(menuTab2), keyEquivalent: "2")
+        viewMenu.addItem(withTitle: MainTab.jobs.title(lang: lang), action: #selector(menuTab3), keyEquivalent: "3")
+        viewMenu.addItem(withTitle: MainTab.runtime.title(lang: lang), action: #selector(menuTab4), keyEquivalent: "4")
         viewMenu.addItem(.separator())
-        viewMenu.addItem(withTitle: "隐藏到菜单栏（保持服务运行）", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        viewMenu.addItem(withTitle: t("隐藏到菜单栏（保持服务运行）", "Hide to Menu Bar (Keep Server Running)"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         viewItem.submenu = viewMenu
         mainMenu.addItem(viewItem)
 
         let editItem = NSMenuItem()
-        let editMenu = NSMenu(title: "编辑")
-        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
-        editMenu.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "z").keyEquivalentModifierMask = [.shift, .command]
-        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let editMenu = NSMenu(title: t("编辑", "Edit"))
+        editMenu.addItem(withTitle: t("撤销", "Undo"), action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: t("重做", "Redo"), action: Selector(("redo:")), keyEquivalent: "z").keyEquivalentModifierMask = [.shift, .command]
+        editMenu.addItem(withTitle: t("剪切", "Cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: t("拷贝", "Copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: t("粘贴", "Paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: t("全选", "Select All"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editItem.submenu = editMenu
         mainMenu.addItem(editItem)
 
         let windowItem = NSMenuItem()
-        let windowMenu = NSMenu(title: "窗口")
-        windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        let windowMenu = NSMenu(title: t("窗口", "Window"))
+        windowMenu.addItem(withTitle: t("最小化", "Minimize"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         windowItem.submenu = windowMenu
         mainMenu.addItem(windowItem)
         NSApp.windowsMenu = windowMenu
@@ -432,8 +461,9 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     }
 
     @objc private func menuOpenWindow() { showMainWindow(tab: nil) }
+    @objc private func menuToggleLanguage() { vm.toggleLanguage() }
     @objc private func menuRefresh() {
-        vm.showToast("正在刷新数据…")
+        vm.showToast(vm.t("正在刷新数据…", "Refreshing data…"))
         vm.refreshLocalState()
         if vm.activeTab == .topology { vm.refreshTopology(force: true) }
     }

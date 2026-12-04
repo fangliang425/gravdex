@@ -1,4 +1,4 @@
-// Gravdex v4.0 — Ultra-Fast Pure Swift Native CLI Subcommands (<8ms startup)
+// Gravdex — Ultra-Fast Pure Swift Native CLI Subcommands (<8ms startup)
 // Handles: --wait <job_id>, --hook-sync, --hook-no-poll, --doctor, --mcp-stdio
 
 import Foundation
@@ -86,7 +86,7 @@ public enum CLISubcommands {
         if mentionsCodex && mentionsPoll {
             let reply: [String: Any] = [
                 "decision": "deny",
-                "reason": "Gravdex v4.0 Native Guard: 严禁使用 schedule 定时器轮询 Codex 任务状态。请直接后台运行 codex_start_task 返回的 wait_command（Gravdex --wait <job_id>）实现零轮询单次唤醒。",
+                "reason": "Gravdex Native Guard: Never poll Codex task status with schedule timers. Run the wait_command returned by codex_start_task (Gravdex --wait <job_id>) in the background for zero-polling completion wakeup.",
             ]
             if let data = try? JSONSerialization.data(withJSONObject: reply), let s = String(data: data, encoding: .utf8) {
                 print(s)

@@ -7,38 +7,26 @@ on:
     branches: [main]
 
 jobs:
-  python-tests:
-    name: Python (${{ matrix.os }} / ${{ matrix.python-version }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-        python-version: ["3.11", "3.13"]
+  swift-tests:
+    name: Swift Tests (macOS)
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-      - name: Run unit tests
-        run: python -m unittest discover -s tests -v
+      - name: Show Swift version
+        run: swift --version
+      - name: Run SwiftPM test suite
+        working-directory: swift
+        run: swift test
 
-  ui-build:
-    name: UI Bundle Check
-    runs-on: ubuntu-latest
+  build-app-bundle:
+    name: Build & Verify Gravdex.app (macOS)
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: ui/package-lock.json
-      - name: Install UI dependencies and build
-        working-directory: ui
+      - name: Build Gravdex.app bundle
+        run: bash swift/build_gravdex.sh
+      - name: Verify ad-hoc signature and CLI entrypoints
         run: |
-          npm ci
-          npm run build
-      - name: Verify prebuilt bundles are non-empty
-        run: |
-          test -s ui/dist/sidebar.html
-          test -s ui/dist/dashboard.html
+          codesign --verify --deep --strict swift/build/Gravdex.app
+          swift/build/Gravdex.app/Contents/MacOS/Gravdex --version
+          swift/build/Gravdex.app/Contents/MacOS/Gravdex --help

@@ -1,0 +1,44 @@
+{
+  "gravdex-sync": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "\"/Applications/Gravdex.app/Contents/MacOS/Gravdex\" --hook-sync",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "\"/Applications/Gravdex.app/Contents/MacOS/Gravdex\" --hook-sync",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"/Applications/Gravdex.app/Contents/MacOS/Gravdex\" --hook-sync",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "gravdex-no-poll": {
+    "PreToolUse": [
+      {
+        "matcher": "schedule",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"/Applications/Gravdex.app/Contents/MacOS/Gravdex\" --hook-no-poll",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

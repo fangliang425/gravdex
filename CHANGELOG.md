@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to `antigravity-codex-mcp` will be documented in this file.
+All notable changes to **Gravdex** (originally evolved from [`poliucode/antigravity-codex-mcp`](https://github.com/poliucode/antigravity-codex-mcp)) are documented in this file.
 
 ## [4.2.0] - 2026-12-04
 
@@ -19,7 +19,11 @@ All notable changes to `antigravity-codex-mcp` will be documented in this file.
   - `CodexEngine.listModelOptions` (24 models): **`396–447 µs` → `2.5–3.1 µs`** (**141×–159× faster**).
   - Live settled idle CPU: **`0.0%`**, RSS **`42.6 MB`**, Keep-Alive `/api/runtime` median **`0.239 ms`**.
 - **Apple Studio Visual Hierarchy Polish**: Refined muted eyebrow project badges with 13pt bold session titles, compact divider-separated Model/Effort/Speed controls, single-row Overview wire banner, humanized speed labels (`标准` / `Fast (2x)` / `Ultrafast`), live Antigravity titles across all ribbons, and Markdown table noise stripping in one-line previews.
-- **Expanded Test Suite**: **31/31 Swift Testing tests (6 suites)** + **26/26 Python CI tests** passing, including 8-way concurrent 1-to-1 lock race, WAL/annotation/symlink cache invalidation, worktree `info/exclude`, offscreen Retina wire pixels, and WCAG AA contrast.
+- **Live Bilingual UI (`EN / 中文`, `L10n.swift`)**: Auto-detects macOS system locale on first launch and supports instant in-place switching between English and Simplified Chinese across the main 4-tab window, menu bar popover, native `NSMenu`, quit confirmation `NSAlert`, system notifications, and user-facing error messages.
+- **Expanded Test Suite**: **32/32 Swift Testing tests (6 suites)** passing, including 8-way concurrent 1-to-1 lock race, WAL/annotation/symlink cache invalidation, worktree `info/exclude`, offscreen Retina wire pixels, WCAG AA contrast, and EN/ZH localization coverage.
+
+### Repository & Open-Source Polish
+- **Pure Swift Repository Cleanup**: Removed legacy v3.0 Python MCP server, TypeScript Web UI, obsolete screenshots, and unused artifacts; added root `Makefile`, macOS Swift GitHub Actions CI, dual-attribution MIT `LICENSE`, updated v4.2 Antigravity MCP/Hooks/Rules/Skills examples, and bilingual `README.md` / `README.zh-CN.md` with freshly rendered native Retina screenshots.
 
 ## [4.1.0] - 2026-12-04
 

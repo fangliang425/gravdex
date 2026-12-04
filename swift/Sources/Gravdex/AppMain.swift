@@ -14,7 +14,7 @@ struct GravdexEntry {
         let runningApps = NSRunningApplication.runningApplications(withBundleIdentifier: GravdexMeta.bundleId)
         let myPid = ProcessInfo.processInfo.processIdentifier
         if let other = runningApps.first(where: { $0.processIdentifier != myPid }) {
-            DistributedNotificationCenter.default().postNotificationName(Notification.Name("com.fangliang.gravdex.reopen"), object: nil, userInfo: nil, deliverImmediately: true)
+            DistributedNotificationCenter.default().postNotificationName(GravdexMeta.reopenNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
             other.activate(options: [.activateIgnoringOtherApps])
             Darwin.exit(0)
         }

@@ -4,11 +4,11 @@ import Testing
 @testable import GravdexCore
 
 @Suite struct ProjectWireTests {
-    private func store(_ dir: URL) -> BindingStore {
+    private func store(_ dir: URL, language: AppLanguage = .zh) -> BindingStore {
         BindingStore(bindingsURL: dir.appendingPathComponent("bindings.json"), agySessionsURL: dir.appendingPathComponent("sessions.json"),
                      messagesURL: dir.appendingPathComponent("messages"), runtimeCtxURL: dir.appendingPathComponent("ctx"),
                      projectsDir: dir.appendingPathComponent("projects"), databaseURL: dir.appendingPathComponent("sessions.db"),
-                     annotationsDir: dir.appendingPathComponent("annotations"))
+                     annotationsDir: dir.appendingPathComponent("annotations"), languageProvider: { language })
     }
 
     @discardableResult private func bind(_ store: BindingStore, _ cwd: URL, agy: String = "a", codex: String = "t") throws -> SessionBinding {
@@ -24,10 +24,10 @@ import Testing
     @Test func catalogWithLiveWALAndAnnotations() throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let project = dir.appendingPathComponent("币安 操作"), notes = dir.appendingPathComponent("annotations")
+        let project = dir.appendingPathComponent("示例 项目"), notes = dir.appendingPathComponent("annotations")
         let store = store(dir)
         for path in [project, notes, store.projectsDir] { try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true) }
-        let mapping: [String: Any] = ["id": "p", "name": "交易项目", "projectResources": ["resources": [["folder": ["folderUri": project.absoluteString]]]]]
+        let mapping: [String: Any] = ["id": "p", "name": "演示项目", "projectResources": ["resources": [["folder": ["folderUri": project.absoluteString]]]]]
         try JSONSerialization.data(withJSONObject: mapping).write(to: store.projectsDir.appendingPathComponent("p.json"))
         var db: OpaquePointer?
         try #require(sqlite3_open(dir.appendingPathComponent("sessions.db").path, &db) == SQLITE_OK)
@@ -67,7 +67,7 @@ import Testing
         let first = try #require(sessions.first)
         #expect(first.id == "primary" && first.pinned && first.title == "项目「中文」\"A\"")
         #expect(GravdexFmt.normPath(first.workspace_path) == GravdexFmt.normPath(project.path))
-        #expect(first.project_name == "交易项目" && first.run_state == "RUN_STATE_RUNNING")
+        #expect(first.project_name == "演示项目" && first.run_state == "RUN_STATE_RUNNING")
         #expect(sessions.first { $0.id == "fallback" }?.run_state == "RUN_STATE_RUNNING")
         try insert("new-wal", "p", uris)
         try Data("archived: true".utf8).write(to: annotation, options: .atomic)
@@ -106,6 +106,13 @@ import Testing
             } catch {
                 #expect((error as NSError).code == 403 && error.localizedDescription.contains(message))
             }
+        }
+        let englishStore = store(dir, language: .en)
+        do {
+            _ = try bind(englishStore, dir, agy: "b", codex: "t")
+            Issue.record("Expected English 1-to-1 conflict error")
+        } catch {
+            #expect((error as NSError).code == 403 && error.localizedDescription.contains("already occupied"))
         }
         #expect(try Data(contentsOf: first.bindingsURL) == original)
         let updated = try second.upsertBinding(agyId: "a", agyTitle: "新标题", codexId: "t", codexTitle: "线程",

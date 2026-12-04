@@ -1,66 +1,21 @@
 {
   "mcpServers": {
     "codex": {
-      "command": "python3",
-      "args": [
-        "/path/to/antigravity-codex-mcp/run_server.py"
-      ],
+      "url": "http://127.0.0.1:18923/mcp",
       "enabled": true,
       "tools": {
-        "codex_list_models": {
-          "approval_mode": "approve"
-        },
-        "codex_ask": {
-          "approval_mode": "approve"
-        },
-        "codex_run_task": {
-          "approval_mode": "approve"
-        },
-        "codex_start_task": {
-          "approval_mode": "approve"
-        },
-        "codex_task_status": {
-          "approval_mode": "approve"
-        },
-        "codex_wait_task": {
-          "approval_mode": "approve"
-        },
-        "codex_list_jobs": {
-          "approval_mode": "approve"
-        },
-        "codex_cancel_task": {
-          "approval_mode": "approve"
-        },
-        "codex_manage_threads": {
-          "approval_mode": "approve"
-        },
-        "codex_open_live_app": {
-          "approval_mode": "approve"
-        },
-        "codex_open_monitor": {
-          "approval_mode": "approve"
-        },
-        "codex_open_status": {
-          "approval_mode": "approve"
-        },
-        "codex_get_telemetry": {
-          "approval_mode": "approve"
-        },
-        "codex_clear_telemetry": {
-          "approval_mode": "approve"
-        },
-        "codex_app_health": {
-          "approval_mode": "approve"
-        },
-        "codex_app_quota": {
-          "approval_mode": "approve"
-        },
-        "codex_app_models": {
-          "approval_mode": "approve"
-        },
-        "codex_app_threads": {
-          "approval_mode": "approve"
-        }
+        "codex_list_models": { "approval_mode": "approve" },
+        "codex_ask": { "approval_mode": "approve" },
+        "codex_run_task": { "approval_mode": "approve" },
+        "codex_start_task": { "approval_mode": "approve" },
+        "codex_task_status": { "approval_mode": "approve" },
+        "codex_wait_task": { "approval_mode": "approve" },
+        "codex_list_jobs": { "approval_mode": "approve" },
+        "codex_cancel_task": { "approval_mode": "approve" },
+        "codex_manage_threads": { "approval_mode": "approve" },
+        "codex_open_live_app": { "approval_mode": "approve" },
+        "codex_open_monitor": { "approval_mode": "approve" },
+        "codex_open_status": { "approval_mode": "approve" }
       }
     }
   }

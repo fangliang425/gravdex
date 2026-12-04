@@ -1,4 +1,4 @@
-// Gravdex v4.0 — Pure Swift Data Models, Helpers & Secret Redaction
+// Gravdex — Pure Swift Data Models, Helpers & Secret Redaction
 
 import Foundation
 
@@ -6,7 +6,13 @@ public enum GravdexMeta {
     static var supportsUserNotifications: Bool { Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil }
     static let appName = "Gravdex"
     static let version = "4.2.0"
-    public static let bundleId = "com.fangliang.gravdex"
+    public static let bundleId: String = {
+        if Bundle.main.bundleURL.pathExtension == "app", let id = Bundle.main.bundleIdentifier, !id.isEmpty {
+            return id
+        }
+        return "com.fangliang.gravdex"
+    }()
+    public static var reopenNotificationName: Notification.Name { Notification.Name("\(bundleId).reopen") }
     static let defaultPort: Int = {
         if let raw = ProcessInfo.processInfo.environment["CODEX_LIVE_PORT"]?.trimmingCharacters(in: .whitespaces),
            let p = Int(raw), p >= 1024, p <= 65535 {
@@ -16,36 +22,41 @@ public enum GravdexMeta {
     }()
     static var baseURLString: String { "http://127.0.0.1:\(defaultPort)" }
     static var mcpURLString: String { "http://127.0.0.1:\(defaultPort)/mcp" }
-    static let launchAgentLabel = "com.fangliang.gravdex"
+    static var launchAgentLabel: String { bundleId }
     static var launchAgentURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/LaunchAgents/\(launchAgentLabel).plist")
     }
     static let notifyPrefKey = "gravdex.notifications.enabled"
     static let themePrefKey = "gravdex.appearance.mode" // "system" | "dark" | "light"
+    static let languagePrefKey = "gravdex.language.code" // "zh" | "en"
 }
 
 // MARK: - Formatting & Redaction
 
 enum GravdexFmt {
-    static func quotaWindowTitle(_ win: QuotaWindow?, fallback: String) -> String {
+    static func quotaWindowTitle(_ win: QuotaWindow?, fallback: String, lang: AppLanguage = GravdexL10n.current) -> String {
         guard let minutes = win?.window_minutes, minutes > 0 else { return fallback }
         if minutes.isMultiple(of: 1440) {
             let days = minutes / 1440
+            if lang == .en { return days == 7 ? "Weekly Limit (7d)" : "\(days)-Day Limit" }
             return days == 7 ? "周额度 (7 天)" : "\(days) 天额度"
         }
-        if minutes.isMultiple(of: 60) { return "\(minutes / 60) 小时额度" }
-        return "\(minutes) 分钟额度"
+        if minutes.isMultiple(of: 60) {
+            let hours = minutes / 60
+            return lang == .en ? "\(hours)-Hour Limit" : "\(hours) 小时额度"
+        }
+        return lang == .en ? "\(minutes)-Min Limit" : "\(minutes) 分钟额度"
     }
 
-    static func jobStatusLabel(_ status: String) -> String {
+    static func jobStatusLabel(_ status: String, lang: AppLanguage = GravdexL10n.current) -> String {
         switch status {
-        case "running": return "运行中"
-        case "completed": return "已完成"
-        case "failed": return "失败"
-        case "cancelled": return "已取消"
-        case "interrupted": return "已中断"
-        case "needs_input": return "等待确认"
+        case "running": return GravdexL10n.text("运行中", "Running", lang: lang)
+        case "completed": return GravdexL10n.text("已完成", "Completed", lang: lang)
+        case "failed": return GravdexL10n.text("失败", "Failed", lang: lang)
+        case "cancelled": return GravdexL10n.text("已取消", "Cancelled", lang: lang)
+        case "interrupted": return GravdexL10n.text("已中断", "Interrupted", lang: lang)
+        case "needs_input": return GravdexL10n.text("等待确认", "Needs Input", lang: lang)
         default: return status
         }
     }
@@ -209,7 +220,7 @@ enum GravdexFmt {
         return value >= Double(Int.max) ? Int.max : Int(value)
     }
 
-    static func relativeTime(iso: String?, epoch: Double? = nil) -> String {
+    static func relativeTime(iso: String?, epoch: Double? = nil, lang: AppLanguage = GravdexL10n.current) -> String {
         var ts: TimeInterval? = nil
         if let e = epoch, e > 0 {
             ts = e > 1e12 ? e / 1000.0 : e
@@ -218,24 +229,24 @@ enum GravdexFmt {
         }
         guard let t = ts else { return "—" }
         let diff = nonnegativeInt(Date().timeIntervalSince1970 - t)
-        if diff < 45 { return "刚刚" }
-        if diff < 3600 { return "\(diff / 60) 分钟前" }
-        if diff < 86400 { return "\(diff / 3600) 小时前" }
-        return "\(diff / 86400) 天前"
+        if diff < 45 { return GravdexL10n.text("刚刚", "Just now", lang: lang) }
+        if diff < 3600 { return lang == .en ? "\(diff / 60)m ago" : "\(diff / 60) 分钟前" }
+        if diff < 86400 { return lang == .en ? "\(diff / 3600)h ago" : "\(diff / 3600) 小时前" }
+        return lang == .en ? "\(diff / 86400)d ago" : "\(diff / 86400) 天前"
     }
 
-    static func resetCountdown(_ resetsAt: Double?) -> String {
+    static func resetCountdown(_ resetsAt: Double?, lang: AppLanguage = GravdexL10n.current) -> String {
         guard let r = resetsAt, r > 0 else { return "—" }
         let target = r > 1e12 ? r / 1000.0 : r
         let diff = nonnegativeInt(target - Date().timeIntervalSince1970)
-        if diff <= 0 { return "即将重置" }
-        if diff < 60 { return "<1m 后重置" }
+        if diff <= 0 { return GravdexL10n.text("即将重置", "Resetting soon", lang: lang) }
+        if diff < 60 { return lang == .en ? "Resets in <1m" : "<1m 后重置" }
         let d = diff / 86400
         let h = (diff % 86400) / 3600
         let m = (diff % 3600) / 60
-        if d > 0 { return "\(d)d \(h)h 后重置" }
-        if h > 0 { return "\(h)h \(m)m 后重置" }
-        return "\(m)m 后重置"
+        if d > 0 { return lang == .en ? "Resets in \(d)d \(h)h" : "\(d)d \(h)h 后重置" }
+        if h > 0 { return lang == .en ? "Resets in \(h)h \(m)m" : "\(h)h \(m)m 后重置" }
+        return lang == .en ? "Resets in \(m)m" : "\(m)m 后重置"
     }
 
     static func shortPath(_ path: String) -> String {
@@ -245,9 +256,9 @@ enum GravdexFmt {
         return ".../" + parts.suffix(2).joined(separator: "/")
     }
 
-    static func projectName(_ path: String) -> String {
+    static func projectName(_ path: String, lang: AppLanguage = GravdexL10n.current) -> String {
         let path = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        if path.isEmpty { return "通用" }
+        if path.isEmpty { return GravdexL10n.text("通用", "General", lang: lang) }
         return URL(fileURLWithPath: path).lastPathComponent
     }
 
@@ -747,14 +758,15 @@ enum MainTab: String, CaseIterable, Identifiable {
     case runtime = "runtime"
 
     var id: String { rawValue }
-    var title: String {
+    func title(lang: AppLanguage = GravdexL10n.current) -> String {
         switch self {
-        case .overview: return "概览"
-        case .topology: return "连线协作"
-        case .jobs: return "任务与历史"
-        case .runtime: return "宿主与进程"
+        case .overview: return GravdexL10n.text("概览", "Overview", lang: lang)
+        case .topology: return GravdexL10n.text("连线协作", "Wiring", lang: lang)
+        case .jobs: return GravdexL10n.text("任务与历史", "Jobs & History", lang: lang)
+        case .runtime: return GravdexL10n.text("宿主与进程", "Host & Process", lang: lang)
         }
     }
+    var title: String { title() }
 }
 
 extension JobRecord {

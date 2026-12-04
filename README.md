@@ -1,218 +1,285 @@
 <div align="center">
 
-# Antigravity Codex MCP (`antigravity-codex-mcp`)
+<img src="./macos/assets/AppIcon-1024.png" width="112" height="112" alt="Gravdex App Icon" />
 
-**让 Google Antigravity（尤其是 Orchestrator 编排模式）无缝调度本机官方 OpenAI Codex，内置右侧 Frosted Graphite 监控面板、3D 旋转连线粒子球与中英文实时切换**
+# Gravdex
 
-**简体中文** · [English](./README.en.md)
+**A pure Swift native macOS control center & MCP bridge for orchestrating your local official OpenAI Codex from Google Antigravity.**
 
-[![CI](https://github.com/poliucode/antigravity-codex-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/poliucode/antigravity-codex-mcp/actions/workflows/ci.yml)
-[![Python](https://img.shields.io/badge/Python-3.11%2B%20(Zero%20Deps)-3776ab?style=flat-square)](https://www.python.org/)
+**English** · [简体中文](./README.zh-CN.md)
+
+[![CI](https://github.com/fangliang425/gravdex/actions/workflows/ci.yml/badge.svg)](https://github.com/fangliang425/gravdex/actions/workflows/ci.yml)
+[![Platform](https://img.shields.io/badge/macOS-13%2B%20Native-111827?style=flat-square&logo=apple&logoColor=white)](https://www.apple.com/macos/)
+[![Swift](https://img.shields.io/badge/Swift-Pure%20Native%20(Zero%20Deps)-F05138?style=flat-square&logo=swift&logoColor=white)](https://www.swift.org/)
 [![Protocol](https://img.shields.io/badge/Protocol-Official%20codex%20app--server-10b981?style=flat-square)](https://openai.com/codex/)
-[![MCP Apps](https://img.shields.io/badge/MCP-Tools%20%2B%20SEP--1865%20Apps-6366f1?style=flat-square)](https://modelcontextprotocol.io/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-10b981?style=flat-square)](./LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-3b82f6?style=flat-square)](./LICENSE)
 
 </div>
 
----
-
-## v3.0 架构跃迁 · 零轮询阻塞引擎 + 独立实时控制台 + 硬策略护栏
-
-- **零轮询文件阻塞等待（`run_server.py --wait <job_id>` / `codex_wait_task`）**：每个异步任务实时原子落盘至 `~/.gemini/config/codex-jobs/<job_id>.json` 与 `.events.jsonl`，自动检测僵尸进程并自愈；通过一条后台 `--wait` 进程在 0.3 秒内单次精准唤醒，彻底告别聊天刷屏、定时轮询与 3 分钟 MCP 超时。
-- **独立实时 Web 控制台（`Codex Live Command Center`，`http://127.0.0.1:18923`）**：零依赖纯标准库 HTTP + SSE 毫秒级推送驾驶舱（支持 `codex_open_live_app`、`run_server.py --live` 或双击 `Codex Live.command`），提供 7 态粒子球、真实命令与文件修改实时终端流、5h/周配额条、全量历史任务检索与一键中断/重载。
-- **单卡原地自刷新（`ui://codex/card.html`）**：聊天内联任务卡在运行中每 1.5s 原地静默刷新粒子球、实时步骤与取消按钮，完成后原地平滑切换为变更文件、彩色 Diff 与交付摘要。
-- **项目级物理硬策略（`.codex-mcp-policy.json`）**：支持强绑定固定 `thread_id`（拒绝另开或切换他会话）、兜底默认 `model`/`reasoning_effort`、自动透传 `service_tier`（如 `priority` 快速模式）并物理阻止同 `cwd` 并发双写。
-
----
-
-## 官方协议直连 · 无风控与封号风险说明
-
 > [!IMPORTANT]
-> **本项目 100% 基于 OpenAI 官方本地客户端与官方 `codex app-server --stdio` 协议运行，绝非逆向网页版、抓包 Cookie、劫持 OAuth 或第三方中转反代。**
+> **Special Thanks to the Original Author**
+>
+> Gravdex was born from and deeply inspired by [**`poliucode/antigravity-codex-mcp`**](https://github.com/poliucode/antigravity-codex-mcp) by [**@poliucode**](https://github.com/poliucode).
+> The official `codex app-server --stdio` integration model, the Frosted Graphite visual language, the 7-state morphing particle orb, and official rate-limit quota telemetry all trace back to `@poliucode`'s original design. Huge gratitude to the original author for open-sourcing such a thoughtful foundation!
+>
+> Looking for a **cross-platform Python** version for Windows or Linux? Check out the upstream project [`poliucode/antigravity-codex-mcp`](https://github.com/poliucode/antigravity-codex-mcp) — or feel free to fork Gravdex and adapt its ideas to your own OS and agent stack.
 
-为什么没有非官方接入导致的封号 / 风控风险？
+<div align="center">
+  <img src="./docs/images/en/overview-dark.png" alt="Gravdex Overview (Dark Mode)" width="96%" />
+</div>
 
-1. **纯官方二进制与官方协议**：服务端直接拉起你本机安装的 OpenAI 官方 Codex 可执行文件执行 `codex app-server --stdio`——这是 OpenAI 官方 Codex 桌面端与官方 IDE 插件自身使用的标准本地 JSON-RPC 接口。
-2. **零凭证接触**：代码**不会**读取、解析或上传 `~/.codex` 中的任何 Cookie、Session 或 Token；所有登录与鉴权完全交由 OpenAI 官方客户端自身维护。
-3. **零外部网络请求、零第三方中转**：本 MCP 服务本身不发起任何对外 HTTP 请求，不伪造请求头，也不经过任何中转服务器；网络通信 100% 由官方 `codex` 进程直连 OpenAI 官方服务，**与你在终端中正常使用官方 `codex` 完全等价**。
-4. **遥测数据仅存本机**：所有调用统计仅保存在本机 `~/.gemini/config/codex-mcp-telemetry.jsonl`，不上传任何第三方。
-
-| 安全维度 | 本项目 (`antigravity-codex-mcp`) | 常见非官方反代 / Cookie 逆向工具 |
-| :--- | :--- | :--- |
-| **底层协议** | OpenAI 官方 `codex app-server --stdio` | 逆向网页接口 / 非公开私有 API |
-| **凭证处理** | 不接触任何凭证，完全由官方 CLI 管理 | 提取并转发 ChatGPT Cookie / OAuth Token |
-| **网络链路** | 本机官方 `codex` 进程直连 OpenAI | 经由第三方代理服务器 / 共享号池 |
-| **遥测隐私** | 仅存本机 JSONL 文件，零外传 | 常在远程中转端留存请求日志 |
-| **账号安全性** | **无非官方接入封号 / 风控风险**（遵循官方正常配额） | 高风控，极易触发异常风控或封号 |
-
-> 提示：正常开发使用完全遵循 OpenAI 官方 ChatGPT 订阅配额，无封号风险；如果你有超高频自动化批处理需求，希望使用更高的按量配额上限，可设置环境变量 `CODEX_ALLOW_API_KEY=1` 切换为官方 API Key 计费模式。
-
----
-
-## 界面预览（v2.2 Frosted Graphite · 7 态物理变形粒子球 + 线性图标微动效 + 官方 5h/周额度）
-
-右侧辅助面板与左侧全局视图**职责彻底分离**，聊天对话内零卡片干扰、同时精简模型返回载荷节省 Token；两套视图均自动跟随宿主深/浅主题（零首帧白闪），支持一键 **`EN / 中文`** 切换。
-
-### 1. 右侧辅助面板（极简任务执行视图 · 36px 7 态变形粒子球）
-
-只保留当前 / 最近一次任务执行信息（零冗余）：根据 Codex 实时阶段自动切换 **7 种专属粒子物理动效**（等待响应声呐脉冲 / 深度思考 3D 星网 / 修改代码双轨流 / 执行测试动能核心 / 已完成弹性收敛为虚线点环+对勾 `✓` / 失败阻尼微震红环+`×`），配合按动作类型分色的线性步骤图标与一键复制回弹反馈。
-
-![Codex Monitor Right Sidebar](./docs/images/dashboard-sidebar.png)
-
-### 2. Codex 官方 5 小时额度 & 周额度实时监控（28px 环形微仪表 · 中英切换）
-
-直接通过 OpenAI 官方本地 `codex app-server --stdio` 的原生 **`account/rateLimits/read`** RPC 读取订阅配额（**零逆向、零抓包、不接触凭证**），内置 60 秒本地内存缓存，全程经由 `app`-only 工具 `codex_app_quota` 拉取，**不消耗主模型 Token**：
-
-- **5 小时滑动窗口额度**：实时展示剩余百分比、已用占比、语义水位条（正常蓝 / `>=70%` 暖琥珀 / `>=90%` 珊瑚红）及精确重置倒计时（如 `2h 18m 后重置`）。
-- **周额度（7 天窗口）**：实时展示剩余与已用占比，以及精确重置日期时间（如 `12-03 20:27 重置`）。
-- **订阅与免费重置券**：自动识别当前官方订阅类型（如 `PLUS` / `PRO` / `TEAM`）与官方赠送的免费重置券次数；若开启 `CODEX_ALLOW_API_KEY=1` 走官方 API Key 按量计费，则自动友好提示无窗口限制。
-
-![Official Codex Quota](./docs/images/quota-overview.png)
-
-### 3. 左侧全局大盘 — 浅色主题（Light）
-
-![Codex Monitor Light](./docs/images/dashboard-light.png)
-
-### 4. 左侧全局大盘 — 深色主题（Dark）
-
-![Codex Monitor Dark](./docs/images/dashboard-dark.png)
-
-**核心功能说明**：
-- **7 态形态变换粒子球（36px 侧栏 / 40px 大盘）**：联动 Codex 事件流自动平滑变形——`idle`（慢旋星轨呼吸环）⇄ `connecting`（声呐脉冲）⇄ `thinking`（3D 神经星网+突触闪光）⇄ `coding`（双轨粒子流）⇄ `executing`（高频动能核心）⇄ `completed`（弹性舒张收敛为虚线点环+描边 `✓`）⇄ `failed`（阻尼微震红环+`×`），后台不可见时自动休眠 0% CPU。
-- **线性图标体系与克制微动效**：统一 `1.5px` 线性 SVG 图标、刷新 360° 旋动、复制弹性变绿 `✓`、玻璃流光进度条、卡片微浮与 DOM 签名脏检查（零闪烁）。
-- **Codex 官方 5 小时额度 & 周额度**：通过 OpenAI 官方原生 `account/rateLimits/read` RPC 直接读取（60 秒缓存，零逆向），配 28px SVG 环形微仪表、重置倒计时与免费重置券统计。
-- **KPI 指标与近 7 天趋势**：近 7 天柱状图配 3 条参考虚线、纵向微渐变、自定义毛玻璃悬浮 Tooltip 与 **`调用数 / Token 量`** 切换，并与右侧卡片等高对齐。
-- **官方协议与环境健康卡**：实时展示 `codex app-server --stdio` 协议状态、官方认证模式、无外部代理状态与本机 JSONL 存储说明；在「系统与线程」中可管理本机模型矩阵与活跃线程（全通过 `app`-only 工具轮询，**不消耗主模型 Token**）。
+<details>
+<summary>Preview Light Mode (Frosted Graphite Light)</summary>
+<br />
+<div align="center">
+  <img src="./docs/images/en/overview-light.png" alt="Gravdex Overview (Light Mode)" width="96%" />
+</div>
+</details>
 
 ---
 
-## 架构与 Orchestrator 工作流
+## Highlights
+
+- **100% Pure Swift Native Single-Binary (~5 MB)** — Zero Python, zero Node.js, zero Electron/WebView, and zero third-party packages. One self-contained macOS app (`Gravdex.app`) simultaneously runs the SwiftUI + Metal control center, the menu bar popover, the built-in MCP Streamable HTTP server (`http://127.0.0.1:18923/mcp`), and ultra-fast (`<8 ms`) native CLI subcommands.
+- **2-Click Visual 1-to-1 Session Wiring & Default-Deny Guard** — Reads local Antigravity project sessions directly from SQLite (`WAL`-safe read-only) on the left and live official Codex `thread/list` threads on the right. Connect same-project pairs with two clicks; cross-process `flock` enforces strict bidirectional uniqueness, and unwired or cross-project conversations fail closed (default-deny).
+- **Automatic Idempotent `GEMINI.md` Sync** — Wiring a project automatically maintains a marked `<!-- GRAVDEX:AUTO-WIRE:START -->` block in `<project>/GEMINI.md` (preserving handwritten rules and registering untracked files in `.git/info/exclude`, including linked Git worktrees) and cleanly removes it when disconnected.
+- **Per-Wire Live Model, Effort & Speed Controls** — Dynamically reads Codex's live `model/list` (`serviceTiers` + `supportedReasoningEfforts`). Switch Model, Reasoning Effort (`low`–`ultra`), and Speed (`Standard` / `Fast` / `Ultrafast`) independently per wire without restarting `codex app-server`.
+- **Zero-Polling Kernel `kqueue` Task Wakeup** — Async jobs (`codex_start_task`) return a native `Gravdex --wait <job_id>` command powered by macOS `kqueue` (`EVFILT_VNODE`), waking Antigravity in `~0.11 ms` (`1.7 ms` end-to-end CLI stdout) with zero LLM tokens spent polling.
+- **Live Bilingual UI (`EN / 中文`)** — Auto-detects macOS locale on first launch and switches instantaneously between English and Simplified Chinese from the topbar, menu bar popover, or app menu — updating all four tabs, quota labels, menu bar items, quit alerts, and notifications in real time without restarting.
+- **Official Protocol Only · Localhost Hardened** — Talks exclusively to your locally installed official OpenAI Codex via `codex app-server --stdio`. Never touches cookies, never proxies traffic, binds strictly to `127.0.0.1` with fail-closed `Host` / `Origin` DNS-rebinding protection, and redacts sensitive secrets from logs and steps.
+
+---
+
+## Visual Tour
+
+### Visual Session Wiring Studio & Bidirectional Bridge
+Two-click same-project wiring with animated Metal Bezier conduits, occupied-thread locks, live per-wire Model / Effort / Speed pickers, and a direct bidirectional message composer.
+
+<div align="center">
+  <img src="./docs/images/en/wiring-dark.png" alt="Gravdex Visual Session Wiring Studio" width="96%" />
+</div>
+
+### Native Menu Bar Popover (Dark & Light)
+Closing the main window tucks Gravdex quietly into the macOS menu bar while keeping the MCP server alive. Quitting (`⌘Q`) displays a native `NSAlert` safety confirmation (escalating to critical if Codex jobs are actively running).
+
+<div align="center">
+  <img src="./docs/images/en/menubar-popover.png" alt="Gravdex Menu Bar Popover (Dark & Light)" width="78%" />
+</div>
+
+<details>
+<summary>More Views: Jobs & Diff Inspector · Host & Process Telemetry</summary>
+<br />
+<div align="center">
+  <img src="./docs/images/en/jobs-dark.png" alt="Gravdex Jobs & Diff Inspector" width="96%" />
+  <br /><br />
+  <img src="./docs/images/en/runtime-dark.png" alt="Gravdex Host & Process Telemetry" width="96%" />
+</div>
+</details>
+
+---
+
+## Performance Benchmarks
+
+Measured on Apple Silicon macOS (reproducible via `make test` — see `CoreTests`, `HTTPTests`, `LifecycleTests`, and `ProjectWireTests`):
+
+| Subsystem | Baseline / Uncached | Gravdex (v4.2 Native Swift) | Improvement |
+| :--- | :--- | :--- | :--- |
+| **Settled Idle CPU** | `23.3%` (unpaused canvas + polling) | **`0.0%`** (`0.00s` CPU over 5s idle) | Zero background drain |
+| **Resident Memory (RSS)** | Python + WebView stack | **`~42.6 MB`** (single native binary) | Lightweight native |
+| **Telemetry Hot Read (`LineCache`)** | `108.2 ms` (cold full JSONL scan) | **`3.85 µs`** (inode + tail cache) | **~28,000× faster** |
+| **Process RSS Sampling** | `1.92 ms` (`/bin/ps` subprocess) | **`0.61 µs`** (`proc_pidinfo` syscall) | **~3,199× faster** |
+| **Zero-Alloc ISO-8601 Parse** | `449 µs` (`ISO8601DateFormatter`) | **`0.21–0.24 µs`** (UTF-8 byte parser) | **~2,000× faster** |
+| **Antigravity Session Catalog (100 rows)** | `6.33 ms` (cold SQLite + annotations) | **`26.5–31.8 µs`** (`kqueue` + WAL stamp) | **~214–239× faster** |
+| **Model Catalog Read (24 models)** | `396–447 µs` (disk JSON decode) | **`2.5–3.1 µs`** (stamped memory cache) | **~141–159× faster** |
+| **Local HTTP `/api/runtime`** | `10.10 ms` | **`0.15–0.24 ms`** (HTTP/1.1 Keep-Alive) | **~42–68× faster** |
+| **Async Job Wakeup (`--wait`)** | `250 ms` (4 Hz `usleep` poll) | **`0.11 ms`** kernel / **`1.7 ms`** CLI stdout | Kernel `EVFILT_VNODE` |
+| **CLI Hook Latency (`--hook-no-poll`)** | `16.52 ms` median (max `72.7 ms`) | **`7.92 ms`** median (max `9.06 ms`) | Sub-10 ms guard |
+
+---
+
+## Architecture
 
 ```mermaid
 flowchart LR
-    subgraph AGY["Google Antigravity (Orchestrator)"]
-        P["Planner (强推理规划)<br/>读取 codex-orchestrator Rule"]
-        E["Executor (轻量执行/验收)<br/>遵循 codex-orchestration Skill"]
-        UI["右侧辅助面板<br/>Codex Monitor (3D 粒子球 · 中英切换)"]
+    subgraph AGY["Google Antigravity"]
+        ORCH["Planner / Executor<br/>Reads GEMINI.md + Rules"]
+        HOOK["Lifecycle Hooks<br/>--hook-sync · --hook-no-poll"]
+        WAIT["Background Waiter<br/>Gravdex --wait &lt;job_id&gt;"]
     end
 
-    subgraph MCP["antigravity-codex-mcp (零依赖 Python)"]
-        SRV["run_server.py<br/>MCP Tools + ui://dashboard.html"]
-        PKG["codex_mcp/ 模块包<br/>client · discovery · git_audit · telemetry"]
+    subgraph GRAVDEX["Gravdex.app (Single Pure Swift Binary · ~5 MB)"]
+        UI["SwiftUI + Metal Studio<br/>Menu Bar · 4 Tabs · 3D Orb"]
+        MCP["Local MCP HTTP Server<br/>127.0.0.1:18923/mcp"]
+        CORE["GravdexCore<br/>SQLite WAL · kqueue · flock · GitAudit"]
     end
 
-    CODEX["本机 OpenAI 官方 Codex<br/>codex app-server --stdio<br/>(官方进程直连，零代理)"]
+    CODEX["Official Local OpenAI Codex<br/>codex app-server --stdio<br/>(Direct official process, zero proxy)"]
 
-    P -->|"拆解并委派复杂编码 / 评审"| E
-    E <-->|"MCP stdio (精简 JSON 省 Token)"| SRV
-    SRV <--> UI
-    SRV <--> PKG
-    PKG <-->|"官方本地 JSON-RPC"| CODEX
+    ORCH <-->|"Streamable HTTP MCP"| MCP
+    HOOK -->|"PreToolUse auto-wire / default-deny"| CORE
+    WAIT -.->|"kqueue EVFILT_VNODE (&lt;2ms)"| CORE
+    UI <--> CORE
+    MCP <--> CORE
+    CORE <-->|"Official local JSON-RPC"| CODEX
 ```
 
 ---
 
-## 快速开始
+## Official Protocol & Security Guarantee
 
-### 1. 前置条件
-- Python **3.11+**（推荐 Python 3.13，**零外部依赖**，无需 `pip install`）
-- 本机已安装并登录 **OpenAI 官方 Codex**（桌面版或 CLI 均可，确认 `codex login` 状态正常）
+> [!NOTE]
+> **100% Official Protocol — Zero Reverse-Engineering, Zero Proxies, Zero Account Risk.**
 
-### 2. 克隆仓库并注册 MCP
+- **Official Local Binary**: Gravdex spawns your locally installed official OpenAI `codex` binary in `codex app-server --stdio` mode — the exact JSON-RPC transport used by OpenAI's official IDE extensions and Codex Desktop.
+- **Zero Credential Handling**: Gravdex never reads, extracts, or transmits ChatGPT cookies, OAuth sessions, or tokens from `~/.codex`. Authentication stays 100% inside official Codex. (Set `CODEX_ALLOW_API_KEY=1` if you explicitly want API-key billing.)
+- **Strict Localhost Isolation**: Binds strictly to `127.0.0.1` with fail-closed `Host` and `Origin` validation (`null` and cross-origin requests receive `403 Forbidden`), `job_id` path traversal rejection, POSIX `flock` multi-process locking, and automatic secret redaction for Bearer tokens, JWTs, API keys, and basic-auth URLs.
+- **Local-Only Telemetry**: Job states and telemetry stay locally under `~/.gemini/config/` and never leave your machine.
 
-```powershell
-git clone https://github.com/poliucode/antigravity-codex-mcp.git
+---
+
+## Quick Start
+
+### 1. Prerequisites
+- **macOS 13.0+** (Ventura / Sonoma / Sequoia; Apple Silicon & Intel supported)
+- **Xcode Command Line Tools** (`xcode-select --install`)
+- **Official OpenAI Codex** installed and authenticated locally (`codex login` or Codex Desktop app)
+
+### 2. Clone, Build & Install
+
+```bash
+git clone https://github.com/fangliang425/gravdex.git
+cd gravdex
+
+# Build Gravdex.app and atomically install to /Applications/Gravdex.app
+make install
+
+# Launch Gravdex (hosts http://127.0.0.1:18923/mcp immediately)
+open /Applications/Gravdex.app
 ```
 
-打开 Antigravity 全局 MCP 配置文件 `~/.gemini/config/mcp_config.json`，参考 [examples/mcp_config.json](./examples/mcp_config.json) 添加 `"codex"` 服务（将路径替换为实际克隆路径）：
+> `make install` compiles a standalone ad-hoc-signed `/Applications/Gravdex.app` using APFS atomic swap (`renameatx_np` + `RENAME_SWAP`) with strict signature verification and automatic rollback on failure.
+
+### 3. Connect Antigravity MCP
+
+Add the `codex` server to `~/.gemini/config/mcp_config.json` (full template in [examples/mcp_config.json](./examples/mcp_config.json)):
 
 ```json
 {
   "mcpServers": {
     "codex": {
-      "command": "python",
-      "args": [
-        "C:/path/to/antigravity-codex-mcp/run_server.py"
-      ],
-      "enabled": true,
-      "tools": {
-        "codex_list_models": { "approval_mode": "approve" },
-        "codex_ask": { "approval_mode": "approve" },
-        "codex_run_task": { "approval_mode": "approve" },
-        "codex_start_task": { "approval_mode": "approve" },
-        "codex_task_status": { "approval_mode": "approve" },
-        "codex_cancel_task": { "approval_mode": "approve" },
-        "codex_manage_threads": { "approval_mode": "approve" },
-        "codex_open_monitor": { "approval_mode": "approve" },
-        "codex_open_status": { "approval_mode": "approve" },
-        "codex_get_telemetry": { "approval_mode": "approve" },
-        "codex_clear_telemetry": { "approval_mode": "approve" },
-        "codex_app_health": { "approval_mode": "approve" },
-        "codex_app_quota": { "approval_mode": "approve" },
-        "codex_app_models": { "approval_mode": "approve" },
-        "codex_app_threads": { "approval_mode": "approve" }
-      }
+      "url": "http://127.0.0.1:18923/mcp",
+      "enabled": true
     }
   }
 }
 ```
 
-运行一键环境自检：
+> **Stdio fallback**: If your MCP client does not support Streamable HTTP, point it to `"/Applications/Gravdex.app/Contents/MacOS/Gravdex"` with `args: ["--mcp-stdio"]`.
 
-```powershell
-python run_server.py --doctor
+### 4. Enable Lifecycle Hooks & Orchestrator Rules (Recommended)
+
+Copy or merge the bundled templates into `~/.gemini/config/`:
+
+- **Lifecycle & Anti-Polling Hooks**: [examples/hooks.json](./examples/hooks.json) → `~/.gemini/config/hooks.json`
+- **Orchestrator Routing Rule**: [examples/rules/codex-orchestrator.md](./examples/rules/codex-orchestrator.md) → `~/.gemini/config/rules/codex-orchestrator.md`
+- **Delegation Playbook Skill**: [examples/skills/codex-orchestration/SKILL.md](./examples/skills/codex-orchestration/SKILL.md) → `~/.gemini/config/skills/codex-orchestration/SKILL.md`
+- **Optional Per-Repo Policy**: [examples/codex-mcp-policy.example.json](./examples/codex-mcp-policy.example.json) → `<your-repo>/.codex-mcp-policy.json`
+
+### 5. Run Self-Check & Wire a Project
+
+```bash
+/Applications/Gravdex.app/Contents/MacOS/Gravdex --doctor
 ```
 
-### 3. 开启 Orchestrator 自主分派（推荐）
-将仓库自带的规则与 Skill 模板复制到你的 Antigravity 全局配置目录：
-- Rule：[examples/rules/codex-orchestrator.md](./examples/rules/codex-orchestrator.md) → `~/.gemini/config/rules/codex-orchestrator.md`
-- Skill：[examples/skills/codex-orchestration/SKILL.md](./examples/skills/codex-orchestration/SKILL.md) → `~/.gemini/config/skills/codex-orchestration/SKILL.md`
-
-刷新或重启 Antigravity MCP Servers 后即可生效。
+Open the **Wiring Studio (`连线协作`)** tab in Gravdex, click an Antigravity session on the left, click a matching Codex thread on the right — done. Gravdex automatically syncs `<project>/GEMINI.md` and routes future Codex delegations cleanly through that wire.
 
 ---
 
-## MCP 工具与资源一览
+## CLI Subcommands & MCP Tools
 
-| 名称 | 类型 | 可见性 | 说明 |
-| :--- | :--- | :--- | :--- |
-| `codex_list_models` | 只读查询 | Model | 列出本机官方 Codex 可用模型、推理等级与默认配置 |
-| `codex_ask` | 只读问答 | Model | 只读技术咨询、架构二审、根因分析与代码评审（聊天内零卡片干扰） |
-| `codex_run_task` | 同步任务 | Model | 在指定 `cwd` 串行执行编码任务，返回精简 JSON、`changed_files` 与 `diff_stat` |
-| `codex_start_task` | 异步任务 | Model | 后台启动长耗时任务并立即返回 `job_id` |
-| `codex_task_status` | 状态查询 | Model | 查询异步任务实时进度、模型、耗时与最终结果 |
-| `codex_cancel_task` | 任务控制 | Model + App | 中断运行中的异步任务 |
-| `codex_manage_threads` | 会话管理 | Model | 查看活跃 `thread_id`、关闭或重置 `app-server` 进程 |
-| `codex_open_monitor` | Dashboard | Model + 左侧全局 | 打开完整全局 **Codex Monitor**（5h/周官方额度、KPI、7 天趋势、历史、线程管控） |
-| `codex_open_status` | Sidebar | Model + 右侧面板 | 在右侧辅助面板打开极简 **Codex Status**（仅展示当前任务执行进度与 4 态变形粒子球） |
-| `codex_get_telemetry` | 数据拉取 | App-only | 供面板轮询实时在途调用、7 天趋势、统计与历史（零主模型 Token） |
-| `codex_clear_telemetry` | 数据清理 | App-only | 清空本地持久化遥测记录 |
-| `codex_app_health` | 健康诊断 | App-only | 供面板展示官方协议直连状态、认证模式、二进制路径与 UI 产物健康度 |
-| `codex_app_quota` | 官方额度 | App-only | 通过官方 `account/rateLimits/read` 读取 5 小时额度与周额度（60s 缓存，零主模型 Token） |
-| `codex_app_models` | 模型列表 | App-only | 供「系统与线程」面板读取本机 Codex 模型矩阵 |
-| `codex_app_threads` | 线程管控 | App-only | 供「系统与线程」面板列出、关闭或重置 `app-server` 线程 |
+### Native CLI Subcommands (`Gravdex`)
+
+| Command | Description |
+| :--- | :--- |
+| `Gravdex` (no args) | Launch GUI app + menu bar + built-in MCP HTTP server (single-instance safe) |
+| `Gravdex --wait <job_id> [--timeout SEC]` | Zero-polling `kqueue` blocker that exits with final job JSON on completion |
+| `Gravdex --hook-sync` | Antigravity `SessionStart` / `PreInvocation` / `PreToolUse` auto-wire & default-deny hook |
+| `Gravdex --hook-no-poll` | Antigravity `PreToolUse` guard that blocks `schedule` polling loops on Codex jobs |
+| `Gravdex --doctor` | Inspect local Codex binary, auth mode, config paths, and resident Gravdex health |
+| `Gravdex --mcp-stdio` | Optional MCP JSON-RPC 2.0 server over stdio |
+| `Gravdex --version` / `--help` | Print version or CLI usage |
+
+<details>
+<summary>MCP Tools Reference (12 tools exposed at <code>/mcp</code>)</summary>
+<br />
+
+| Tool | Purpose |
+| :--- | :--- |
+| `codex_list_models` | List available local official Codex models, reasoning efforts, and service tiers |
+| `codex_ask` | Read-only Q&A, architecture second-opinion, root-cause analysis, or code review |
+| `codex_run_task` | Synchronous coding/review task in `cwd` returning `changed_files` and `diff_stat` |
+| `codex_start_task` | Start an async background task; returns `job_id` and native `Gravdex --wait <job_id>` |
+| `codex_task_status` | Inspect live phase, steps, elapsed time, and final result of an async job |
+| `codex_wait_task` | Block in-process until an async job completes (zero polling) |
+| `codex_list_jobs` | List running and recent persisted Codex jobs |
+| `codex_cancel_task` | Interrupt a running async job and release its workspace write lock |
+| `codex_manage_threads` | List, close, or reset persistent `codex app-server` threads |
+| `codex_open_live_app` | Bring the native Gravdex window to the foreground and return runtime status |
+| `codex_open_monitor` | Return telemetry statistics, 7-day trends, model breakdown, and cached quota |
+| `codex_open_status` | Return active Codex engine state, write locks, active jobs, and session wires |
+
+</details>
 
 ---
 
-## 环境变量说明
+## Configuration & Environment Variables
 
-| 变量名 | 默认值 | 说明 |
+| Variable | Default | Description |
 | :--- | :--- | :--- |
-| `CODEX_BIN` | 自动探测 | 显式指定官方 `codex.exe`（或 `codex`）可执行文件路径 |
-| `CODEX_ALLOW_API_KEY` | 未开启 | 设为 `1` / `true` 时使用官方 `OPENAI_API_KEY` / `CODEX_API_KEY` 按量计费 |
-| `CODEX_TELEMETRY_FILE` | `~/.gemini/config/codex-mcp-telemetry.jsonl` | 自定义本机遥测历史文件路径 |
-| `CODEX_DEFAULT_TIMEOUT_SEC` | `ask=600` / `run=900` / `start=1800` | 全局覆盖默认空闲无响应超时（秒）；Codex 持续输出推理或工具事件时会自动续期，不误杀长思考任务 |
+| `CODEX_LIVE_PORT` | `18923` | Localhost port for the built-in MCP Streamable HTTP server (`1024`–`65535`) |
+| `CODEX_BIN` | Auto-detected | Explicit path to the official `codex` binary |
+| `CODEX_ALLOW_API_KEY` | Disabled | Set to `1` / `true` to authenticate Codex using `OPENAI_API_KEY` / `CODEX_API_KEY` |
+| `GRAVDEX_CONFIG_DIR` | `~/.gemini/config` | Override directory for bindings, telemetry, and runtime state |
+| `CODEX_JOBS_DIR` | `~/.gemini/config/codex-jobs` | Override directory for persisted async job records |
+| `CODEX_TELEMETRY_FILE` | `~/.gemini/config/codex-mcp-telemetry.jsonl` | Override path for local telemetry JSONL log |
+| `BUNDLE_ID` *(build time)* | `com.fangliang.gravdex` | Custom macOS bundle identifier when running `swift/build_gravdex.sh` |
+| `INSTALL_DEST` *(build time)* | `/Applications/Gravdex.app` | Custom install target for `swift/build_gravdex.sh --install` |
 
 ---
 
-## 二次开发与测试
+## Community, Forking & Platform Ports
 
-```powershell
-# 运行 Python 单元测试（零依赖）
-python -m unittest discover -s tests -v
+> [!TIP]
+> **Built for hacking, remixing, and porting!**
 
-# 修改 ui/src/ 后重新打包单文件 UI
-cd ui && npm install && npm run build
+Gravdex was crafted around my own macOS + Google Antigravity + OpenAI Codex workflow. Because every developer's environment, macOS version, and agent setup differs, **you may encounter rough edges or occasional bugs** — please feel welcome to fix them, open an issue, or submit a PR.
+
+More importantly, **you are warmly encouraged to fork this repository and adapt it to your own platform**:
+- **Windows / Linux ports**: Reuse the architecture — local Streamable HTTP MCP server, strict 1-to-1 project wiring, file-watcher zero-polling `--wait` (`inotify` / `ReadDirectoryChangesW`), and automatic workspace instruction sync.
+- **Other AI coding agents**: Swap out `AgyCatalog.swift` and `GeminiSync.swift` to wire Codex (or another worker CLI) to Claude Code, Cursor, Windsurf, or your own orchestrator.
+- **More UI languages**: Built-in live `EN / 中文` switching lives in `L10n.swift`; PRs adding additional locales are very welcome!
+
+### Development & Testing
+
+```bash
+# Run all 32 Swift Testing tests across 6 suites
+make test
+
+# Build Gravdex.app locally without installing
+make build
+
+# Regenerate the 1024x1024 macOS app icon
+make icon
+
+# Clean build artifacts
+make clean
 ```
 
-版本变更记录请参见 [CHANGELOG.md](./CHANGELOG.md)。
+Full release history is documented in [CHANGELOG.md](./CHANGELOG.md).
+
+---
+
+## License
+
+Released under the [MIT License](./LICENSE) — Copyright (c) 2026 `poliucode`, Copyright (c) 2026 `fangliang425`.
+You are free to use, modify, fork, port, and distribute this software for personal or commercial projects.

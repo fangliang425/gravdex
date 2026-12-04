@@ -1,4 +1,4 @@
-// Gravdex v4.0 — Pure SwiftUI + Metal Canvas Components (Frosted Graphite Design System)
+// Gravdex — Pure SwiftUI + Metal Canvas Components (Frosted Graphite Design System)
 
 import SwiftUI
 
@@ -334,24 +334,28 @@ struct TrendBarChartView: View {
     @Binding var mode: String // "calls" | "tokens"
     @ViewState private var hoveredDate: String?
     let palette: GravdexPalette
+    var language: AppLanguage = GravdexL10n.current
 
-
+    private func t(_ zh: String, _ en: String) -> String { GravdexL10n.text(zh, en, lang: language) }
 
     var body: some View {
         let todayStr = GravdexFmt.todayString()
         let maxVal = max(1, days.map { mode == "calls" ? $0.calls : $0.tokens }.max() ?? 1)
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("近 7 天趋势", systemImage: "chart.bar.fill")
+                Label(t("近 7 天趋势", "7-Day Activity"), systemImage: "chart.bar.fill")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundColor(palette.text)
                 Spacer()
                 if let d = days.first(where: { $0.date == hoveredDate }) {
-                    Text("\(d.label) · \(d.calls) 次 · \(GravdexFmt.tokens(d.tokens)) tokens").font(.caption).foregroundColor(palette.muted)
+                    Text(language == .en
+                         ? "\(d.label) · \(d.calls) calls · \(GravdexFmt.tokens(d.tokens)) tokens"
+                         : "\(d.label) · \(d.calls) 次 · \(GravdexFmt.tokens(d.tokens)) tokens")
+                        .font(.caption).foregroundColor(palette.muted)
                 }
                 HStack(spacing: 2) {
-                    segButton("调用数", id: "calls")
-                    segButton("Token 量", id: "tokens")
+                    segButton(t("调用数", "Calls"), id: "calls")
+                    segButton(t("Token 量", "Tokens"), id: "tokens")
                 }
                 .padding(2)
                 .background(RoundedRectangle(cornerRadius: 8).fill(palette.surfaceSoft))
@@ -416,7 +420,7 @@ struct TrendBarChartView: View {
                     }
                 }
             }
-            .overlay { if days.allSatisfy({ $0.calls == 0 && $0.tokens == 0 }) { Text("暂无趋势数据").foregroundColor(palette.muted) } }
+            .overlay { if days.allSatisfy({ $0.calls == 0 && $0.tokens == 0 }) { Text(t("暂无趋势数据", "No activity yet")).foregroundColor(palette.muted) } }
             .frame(minHeight: 196)
         }
         .padding(16)
