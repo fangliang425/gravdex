@@ -1,5 +1,8 @@
 # Node dependencies for building UI (prebuilt ui/dist/*.html is tracked)
 ui/node_modules/
+swift/build/
+macos/build/
+*.icns
 
 # Python caches & virtualenvs
 __pycache__/

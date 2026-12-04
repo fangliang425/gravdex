@@ -1,3 +1,3 @@
-"""Package version for antigravity-codex-mcp."""
+"""Package version metadata."""
 
-__version__ = "3.0.0"
+__version__ = "3.2.0"

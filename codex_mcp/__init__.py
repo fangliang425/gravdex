@@ -1,6 +1,7 @@
 """Zero-dependency official OpenAI Codex MCP server package."""
 
 from codex_mcp.__version__ import __version__
+from codex_mcp.bindings import SessionBindingStore
 from codex_mcp.client import CodexAppServerClient, _PendingRequest
 from codex_mcp.discovery import (
     _extract_windowsapps_root_from_config,
@@ -26,6 +27,7 @@ __all__ = [
     "CodexAppServerClient",
     "JobStore",
     "LiveCommandServer",
+    "SessionBindingStore",
     "TelemetryStore",
     "apply_policy",
     "load_workspace_policy",

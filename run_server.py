@@ -682,24 +682,35 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if report["ok"] else 1
 
     if "--live" in args_list:
+        import signal
+
         parser = argparse.ArgumentParser(prog="run_server.py")
         parser.add_argument("--live", action="store_true")
         parser.add_argument("--port", type=int, default=resolve_live_port())
         parser.add_argument("--open", action="store_true", dest="open_browser")
         parsed = parser.parse_args(args_list)
+        client._server_mode = "standalone_live"
+        client._host_name_cache = None
         live = LiveCommandServer(client, port=parsed.port)
-        url = live.start(allow_fallback_port=True)
+        url = live.start(allow_fallback_port=False)
         client._live_server = live
         client.live_url = url
-        print(f"Codex Live Command Center running at {url}", flush=True)
+        stop_ev = threading.Event()
+
+        def _handle_term(_signum: int, _frame: Any) -> None:
+            stop_ev.set()
+
+        signal.signal(signal.SIGTERM, _handle_term)
+        signal.signal(signal.SIGINT, _handle_term)
+        print(f"Gravdex unified MCP + Control Plane running at {url} (MCP: {url}/mcp)", flush=True)
         if parsed.open_browser:
             open_in_browser(url)
         try:
-            while True:
-                time.sleep(1.0)
-        except KeyboardInterrupt:
-            live.stop()
-            return 0
+            while not stop_ev.is_set():
+                stop_ev.wait(timeout=1.0)
+        finally:
+            client.shutdown()
+        return 0
 
     _ensure_live_server(client)
 

@@ -69,6 +69,11 @@ def apply_policy(
     if not policy:
         return model, reasoning_effort, thread_id, {}
 
+    if bool(policy.get("codex_disabled", False)):
+        raise PermissionError(
+            "Policy violation: Codex collaboration is disabled for this workspace (.codex-mcp-policy.json)."
+        )
+
     allowed_sandboxes = policy.get("allow_sandbox")
     if isinstance(allowed_sandboxes, list) and allowed_sandboxes:
         if sandbox not in allowed_sandboxes:

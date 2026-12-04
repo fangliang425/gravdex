@@ -2,6 +2,15 @@
 
 All notable changes to `antigravity-codex-mcp` will be documented in this file.
 
+## [4.0.0] - 2026-12-04
+
+### Added
+- **100% Pure Swift Native Single-Binary `Gravdex.app` (`swift/Sources/Gravdex/`, `swift/build_gravdex.sh`)**: Zero Python, zero Node, zero WebView, zero third-party dependencies (~3.7 MB native Apple Silicon arm64 binary installed to `/Applications/Gravdex.app`).
+- **True All-in-One Lifecycle + Native `NSAlert` Exit Guard**: Launching `Gravdex.app` immediately hosts the built-in MCP Streamable HTTP server (`http://127.0.0.1:18923/mcp`) with automatic 2s self-healing port handoff; closing the main window hides peacefully into the macOS Menu Bar; quitting (`⌘Q` or Menu Bar Quit) shows a native macOS `NSAlert` warning (critical warning if Codex jobs are actively running) and cleanly shuts down `codex app-server` on confirmation.
+- **Frosted Graphite SwiftUI + Metal Canvas Interface**: 4-tab native UI (`概览` / `连线协作` / `任务与历史` / `宿主与进程`) with 120Hz 3D Fibonacci `ParticleOrbView`, 28px official Quota Rings, interactive 7-day trend bar chart, and live process/write-lock/`stderr` telemetry.
+- **2-Click Visual Session Wiring Studio & Bidirectional Bridge**: Left Antigravity master sessions + animated Metal Bezier conduits + right official Codex `thread/list` worker sessions + smart same-project recommendations + direct bidirectional bridge composer, eliminating hardcoded `thread_id` in `GEMINI.md`.
+- **Ultra-Fast Native CLI Subcommands (`<8ms`)**: Same single binary serves `--wait <job_id>`, `--hook-sync`, `--hook-no-poll`, `--doctor`, and `--mcp-stdio`.
+
 ## [3.0.0] - 2026-12-03
 
 ### Added

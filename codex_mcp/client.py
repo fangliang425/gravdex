@@ -10,6 +10,7 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import platform
 from queue import Empty, Queue
 import re
 import shlex
@@ -24,6 +25,7 @@ from typing import Any
 import uuid
 
 from codex_mcp.__version__ import __version__
+from codex_mcp.bindings import SessionBindingStore
 from codex_mcp.discovery import find_codex_exe, read_codex_defaults
 from codex_mcp.git_audit import compute_git_delta, get_git_status_map
 from codex_mcp.job_store import JobStore, MAX_STEP_HISTORY, TERMINAL_STATUSES
@@ -170,6 +172,93 @@ def _resolve_timeout(explicit: float | None, fallback: float) -> float:
     return fallback
 
 
+_PROC_METRICS_LOCK = threading.Lock()
+_PROC_METRICS_CACHE: dict[int, tuple[float, dict[str, Any]]] = {}
+
+
+def _probe_process_metrics(pid: int | None) -> dict[str, Any]:
+    """Return lightweight cached {rss_mb, cpu_percent, ppid, comm} for a PID on POSIX."""
+    if not pid or pid <= 0:
+        return {"rss_mb": None, "cpu_percent": None, "ppid": None, "comm": None}
+    now = time.monotonic()
+    with _PROC_METRICS_LOCK:
+        cached = _PROC_METRICS_CACHE.get(pid)
+        if cached is not None and (now - cached[0]) < 2.0:
+            return dict(cached[1])
+    result: dict[str, Any] = {"rss_mb": None, "cpu_percent": None, "ppid": None, "comm": None}
+    if os.name == "posix":
+        try:
+            proc = subprocess.run(
+                ["ps", "-o", "rss=,%cpu=,ppid=,comm=", "-p", str(pid)],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            line = (proc.stdout or "").strip()
+            if proc.returncode == 0 and line:
+                parts = line.split(None, 3)
+                if len(parts) >= 3:
+                    result["rss_mb"] = round(int(parts[0]) / 1024.0, 1)
+                    result["cpu_percent"] = round(float(parts[1]), 1)
+                    result["ppid"] = int(parts[2])
+                if len(parts) >= 4:
+                    result["comm"] = parts[3].strip()
+        except Exception:
+            pass
+    with _PROC_METRICS_LOCK:
+        _PROC_METRICS_CACHE[pid] = (now, dict(result))
+    return result
+
+
+def _detect_host_name(server_mode: str) -> str:
+    explicit = os.environ.get("GRAVDEX_HOST_NAME", "").strip()
+    if explicit:
+        return explicit
+    if server_mode == "standalone_live":
+        return "Gravdex"
+    if os.name != "posix":
+        return "MCP Host"
+    cur = os.getppid()
+    seen: set[int] = set()
+    first_name: str | None = None
+    for _ in range(6):
+        if cur <= 1 or cur in seen:
+            break
+        seen.add(cur)
+        info = _probe_process_metrics(cur)
+        comm = str(info.get("comm") or "").strip()
+        low = comm.lower()
+        if comm and first_name is None:
+            first_name = Path(comm).name
+        if "antigravity" in low or "language_server" in low:
+            return "Antigravity"
+        if "cursor" in low:
+            return "Cursor"
+        if "claude" in low:
+            return "Claude Code"
+        if "code" in low and "codex" not in low:
+            return "VS Code"
+        nxt = info.get("ppid")
+        if not isinstance(nxt, int):
+            break
+        cur = nxt
+    return first_name or "MCP Host"
+
+
+def _looks_like_needs_input(text: str) -> bool:
+    s = (text or "").strip()
+    if not s:
+        return False
+    tail = s[-280:]
+    if "?" in tail or "？" in tail:
+        return any(
+            k in tail.lower()
+            for k in ("请确认", "是否", "需要你", "哪个", "confirm", "which ", "would you", "should i", "clarif")
+        )
+    return False
+
+
 class _PendingRequest:
     def __init__(self) -> None:
         self.event = threading.Event()
@@ -194,7 +283,15 @@ class CodexAppServerClient:
         self._thread_lock_users: dict[str, int] = {}
         self._active_writers: dict[str, dict[str, Any]] = {}
         self._stderr_tail: deque[str] = deque(maxlen=60)
+        self._diag_logs: deque[dict[str, Any]] = deque(maxlen=160)
         self._stderr_thread: threading.Thread | None = None
+        self._started_at_ts: float = time.time()
+        self._started_at_iso: str = datetime.now().astimezone().isoformat(timespec="seconds")
+        self._proc_started_at_ts: float | None = None
+        self._proc_last_exit_code: int | None = None
+        self._server_mode: str = "mcp_stdio"
+        self._host_name_cache: str | None = None
+        self._codex_threads_cache: tuple[float, list[dict[str, Any]]] | None = None
         self._jobs: dict[str, dict[str, Any]] = {}
         self._job_events: dict[str, threading.Event] = {}
         self._user_agent: str | None = None
@@ -204,10 +301,12 @@ class CodexAppServerClient:
         self._quota_refreshing = False
         self.telemetry = TelemetryStore()
         self.job_store = JobStore(jobs_dir)
+        self.bindings = SessionBindingStore()
         self.live_url: str | None = None
         self._live_server: Any = None
         self._quota_cache_path = self.telemetry.path.parent / "codex-mcp-quota-cache.json"
         self._load_quota_disk_cache()
+        self._record_diag("mcp", "info", f"Gravdex MCP server v{__version__} initialized (pid={os.getpid()})")
         atexit.register(self.shutdown)
 
     @property
@@ -253,12 +352,38 @@ class CodexAppServerClient:
             message += f"\nCodex app-server stderr:\n{tail}"
         return RuntimeError(message)
 
+    def _record_diag(self, source: str, level: str, message: str) -> None:
+        clean = _redact_sensitive(str(message or "").strip())
+        if not clean:
+            return
+        entry = {
+            "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "ts_ms": int(time.time() * 1000),
+            "source": source,
+            "level": level,
+            "message": clean[:400],
+        }
+        with self._state_lock:
+            self._diag_logs.append(entry)
+
+    def clear_diag_logs(self) -> dict[str, Any]:
+        with self._state_lock:
+            count = len(self._diag_logs)
+            self._diag_logs.clear()
+        self._record_diag("mcp", "info", "Diagnostic logs cleared by user.")
+        return {"cleared": count}
+
     def _read_stderr(self, proc: subprocess.Popen[str], tail: deque[str]) -> None:
         assert proc.stderr is not None
         with proc.stderr:
             for line in proc.stderr:
+                cleaned = line.rstrip()
                 with self._state_lock:
-                    tail.append(line.rstrip())
+                    tail.append(cleaned)
+                if cleaned.strip():
+                    low = cleaned.lower()
+                    lvl = "error" if ("error" in low or "panic" in low or "fatal" in low) else "warn" if "warn" in low else "stderr"
+                    self._record_diag("codex_stderr", lvl, cleaned)
 
     def _reader_loop(self, proc: subprocess.Popen[str], stderr_thread: threading.Thread) -> None:
         try:
@@ -370,6 +495,9 @@ class CodexAppServerClient:
         except OSError as exc:
             raise self._app_server_error(f"Could not start Codex app-server: {exc}") from exc
         self._proc = proc
+        self._proc_started_at_ts = time.time()
+        self._proc_last_exit_code = None
+        self._record_diag("codex", "info", f"Spawned codex app-server (pid={proc.pid})")
         stderr_thread = threading.Thread(target=self._read_stderr, args=(proc, self._stderr_tail), daemon=True)
         self._stderr_thread = stderr_thread
         stderr_thread.start()
@@ -400,8 +528,10 @@ class CodexAppServerClient:
         with self._state_lock:
             proc = self._proc
             self._proc = None
+            self._proc_started_at_ts = None
         if proc is None:
             return
+        old_pid = getattr(proc, "pid", None)
         try:
             if proc.poll() is None:
                 proc.terminate()
@@ -413,6 +543,9 @@ class CodexAppServerClient:
             except (OSError, subprocess.SubprocessError):
                 pass
         finally:
+            rc = proc.poll()
+            self._proc_last_exit_code = rc
+            self._record_diag("codex", "info", f"Stopped codex app-server (pid={old_pid}, exit={rc})")
             if self._stderr_thread is not None:
                 self._stderr_thread.join(timeout=0.5)
                 self._stderr_thread = None
@@ -884,6 +1017,70 @@ class CodexAppServerClient:
                     if cur is not None and cur.get("owner_id") == owner_id:
                         self._active_writers.pop(canon, None)
 
+    def _apply_binding_and_policy(
+        self,
+        *,
+        cwd: str | None,
+        model: str | None,
+        reasoning_effort: str | None,
+        sandbox: str,
+        thread_id: str | None,
+        agy_conversation_id: str | None = None,
+    ) -> tuple[str | None, str | None, str | None, dict[str, Any], dict[str, Any] | None]:
+        binding = self.bindings.resolve_binding(agy_conversation_id=agy_conversation_id, cwd=cwd)
+        eff_thread = thread_id
+        eff_model = model
+        eff_effort = reasoning_effort
+        if binding is not None:
+            if not eff_thread or not str(eff_thread).strip():
+                eff_thread = str(binding.get("codex_thread_id") or "").strip() or None
+            if not eff_model and binding.get("model"):
+                eff_model = str(binding["model"]).strip() or None
+            if not eff_effort and binding.get("reasoning_effort"):
+                eff_effort = str(binding["reasoning_effort"]).strip() or None
+
+        eff_model, eff_effort, eff_thread, policy = apply_policy(
+            cwd=cwd,
+            model=eff_model,
+            reasoning_effort=eff_effort,
+            sandbox=sandbox,
+            thread_id=eff_thread,
+        )
+        return eff_model, eff_effort, eff_thread, policy, binding
+
+    def _record_bridge_event(
+        self,
+        binding: dict[str, Any] | None,
+        *,
+        direction: str,
+        content: str,
+        status: str = "completed",
+        job_id: str | None = None,
+        thread_id: str | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+        duration_ms: int | None = None,
+        changed_files_count: int = 0,
+    ) -> None:
+        if binding is None:
+            return
+        try:
+            self.bindings.append_message(
+                binding_id=binding.get("id"),
+                agy_conversation_id=binding.get("agy_conversation_id"),
+                codex_thread_id=thread_id or binding.get("codex_thread_id"),
+                direction=direction,
+                content=_redact_sensitive(content),
+                status=status,
+                job_id=job_id,
+                model=model,
+                reasoning_effort=reasoning_effort,
+                duration_ms=duration_ms,
+                changed_files_count=changed_files_count,
+            )
+        except Exception:
+            pass
+
     def ask(
         self,
         *,
@@ -896,7 +1093,7 @@ class CodexAppServerClient:
     ) -> dict[str, Any]:
         effective_timeout = _resolve_timeout(timeout_sec, 600.0)
         target_cwd = cwd or self._get_ask_cwd()
-        model, reasoning_effort, thread_id, _policy = apply_policy(
+        model, reasoning_effort, thread_id, _policy, binding = self._apply_binding_and_policy(
             cwd=cwd,
             model=model,
             reasoning_effort=reasoning_effort,
@@ -943,6 +1140,26 @@ class CodexAppServerClient:
                 token_usage=res.get("token_usage"),
                 summary_preview=res.get("text", ""),
             )
+            self._record_bridge_event(
+                binding,
+                direction="agy_to_codex",
+                content=prompt,
+                status="sent",
+                thread_id=res.get("thread_id"),
+                model=res.get("model"),
+                reasoning_effort=res.get("reasoning_effort"),
+            )
+            reply_text = str(res.get("text") or "")
+            self._record_bridge_event(
+                binding,
+                direction="codex_to_agy",
+                content=reply_text,
+                status="needs_input" if _looks_like_needs_input(reply_text) else "completed",
+                thread_id=res.get("thread_id"),
+                model=res.get("model"),
+                reasoning_effort=res.get("reasoning_effort"),
+                duration_ms=res.get("duration_ms", 0),
+            )
             return res
         except Exception as exc:
             self.telemetry.finish_call(
@@ -971,7 +1188,7 @@ class CodexAppServerClient:
         if sandbox not in {"read-only", "workspace-write"}:
             raise ValueError("sandbox must be 'read-only' or 'workspace-write'.")
         effective_timeout = _resolve_timeout(timeout_sec, 900.0)
-        model, reasoning_effort, thread_id, policy = apply_policy(
+        model, reasoning_effort, thread_id, policy, binding = self._apply_binding_and_policy(
             cwd=cwd,
             model=model,
             reasoning_effort=reasoning_effort,
@@ -980,6 +1197,16 @@ class CodexAppServerClient:
         )
         prevent_concurrent = bool(policy.get("prevent_concurrent_writers", True))
         writer_owner = _job_id or f"run-{uuid.uuid4().hex[:8]}"
+        if _job_id is None:
+            self._record_bridge_event(
+                binding,
+                direction="agy_to_codex",
+                content=prompt,
+                status="sent",
+                thread_id=thread_id,
+                model=model,
+                reasoning_effort=reasoning_effort,
+            )
 
         defaults = read_codex_defaults()
         call_id = self.telemetry.start_call(
@@ -1040,6 +1267,19 @@ class CodexAppServerClient:
                 changed_files=result.get("changed_files"),
                 diff_stat=result.get("diff_stat", ""),
             )
+            if _job_id is None:
+                reply_text = str(result.get("text") or "")
+                self._record_bridge_event(
+                    binding,
+                    direction="codex_to_agy",
+                    content=reply_text,
+                    status="needs_input" if _looks_like_needs_input(reply_text) else "completed",
+                    thread_id=result.get("thread_id"),
+                    model=result.get("model"),
+                    reasoning_effort=result.get("reasoning_effort"),
+                    duration_ms=result.get("duration_ms", 0),
+                    changed_files_count=len(result.get("changed_files") or []),
+                )
             return result
         except Exception as exc:
             self.telemetry.finish_call(
@@ -1060,18 +1300,21 @@ class CodexAppServerClient:
         sandbox: str = "workspace-write",
         thread_id: str | None = None,
         timeout_sec: float | None = None,
+        _agy_conversation_id: str | None = None,
+        _bridge_direction: str = "agy_to_codex",
     ) -> dict[str, Any]:
         if not os.path.isdir(cwd):
             raise ValueError(f"Working directory does not exist: {cwd}")
         if sandbox not in {"read-only", "workspace-write"}:
             raise ValueError("sandbox must be 'read-only' or 'workspace-write'.")
         effective_timeout = _resolve_timeout(timeout_sec, 1800.0)
-        model, reasoning_effort, thread_id, policy = apply_policy(
+        model, reasoning_effort, thread_id, policy, binding = self._apply_binding_and_policy(
             cwd=cwd,
             model=model,
             reasoning_effort=reasoning_effort,
             sandbox=sandbox,
             thread_id=thread_id,
+            agy_conversation_id=_agy_conversation_id,
         )
         prevent_concurrent = bool(policy.get("prevent_concurrent_writers", True))
 
@@ -1124,6 +1367,17 @@ class CodexAppServerClient:
         self.job_store.write_job(initial_snap)
         self.job_store.append_event(job_id, {"kind": "lifecycle", "label": "Task started", "status": "running"})
         self.job_store.prune_old()
+        self._record_diag("job", "info", f"Started job {job_id} ({sandbox}, {Path(cwd).name})")
+        self._record_bridge_event(
+            binding,
+            direction=_bridge_direction,
+            content=prompt,
+            status="sent",
+            job_id=job_id,
+            thread_id=thread_id,
+            model=expected_model,
+            reasoning_effort=expected_effort,
+        )
 
         def _on_progress(tid: str, turn_id: str | None, m: str | None, e: str | None, st: str, note: str | None) -> None:
             snap: dict[str, Any] | None = None
@@ -1198,6 +1452,20 @@ class CodexAppServerClient:
                         j["result"] = res
                         final_snap = self._serialize_job_locked(j)
                         final_event = {"kind": "lifecycle", "label": "Task completed", "status": "completed"}
+                reply_text = str(res.get("text") or "")
+                self._record_diag("job", "info", f"Completed job {job_id} ({res.get('duration_ms', 0)}ms)")
+                self._record_bridge_event(
+                    binding,
+                    direction="codex_to_agy",
+                    content=reply_text,
+                    status="needs_input" if _looks_like_needs_input(reply_text) else "completed",
+                    job_id=job_id,
+                    thread_id=res.get("thread_id"),
+                    model=res.get("model"),
+                    reasoning_effort=res.get("reasoning_effort"),
+                    duration_ms=res.get("duration_ms", 0),
+                    changed_files_count=len(res.get("changed_files") or []),
+                )
             except Exception as exc:
                 with self._state_lock:
                     j = self._jobs.get(job_id)
@@ -1207,6 +1475,17 @@ class CodexAppServerClient:
                         j["progress_note"] = str(exc)[:200]
                         final_snap = self._serialize_job_locked(j)
                         final_event = {"kind": "lifecycle", "label": f"Task failed: {str(exc)[:160]}", "status": "failed"}
+                self._record_diag("job", "error", f"Failed job {job_id}: {str(exc)[:160]}")
+                self._record_bridge_event(
+                    binding,
+                    direction="codex_to_agy",
+                    content=f"执行失败：{exc}",
+                    status="failed",
+                    job_id=job_id,
+                    thread_id=thread_id,
+                    model=expected_model,
+                    reasoning_effort=expected_effort,
+                )
             finally:
                 with self._state_lock:
                     cur = self._active_writers.get(canon_cwd)
@@ -1468,3 +1747,239 @@ class CodexAppServerClient:
             return dict(cached[1])
 
         return self._fetch_rate_limits_live()
+
+    def get_runtime_snapshot(self, *, sse_clients: int = 0, include_logs: bool = True) -> dict[str, Any]:
+        """Return live MCP Server + codex app-server process heartbeat, locks, and diagnostic logs."""
+        defaults = read_codex_defaults()
+        mcp_pid = os.getpid()
+        mcp_metrics = _probe_process_metrics(mcp_pid)
+        if self._host_name_cache is None:
+            self._host_name_cache = _detect_host_name(self._server_mode)
+
+        with self._state_lock:
+            proc = self._proc
+            proc_started = self._proc_started_at_ts
+            proc_last_exit = self._proc_last_exit_code
+            writers = [
+                {
+                    "cwd": w_cwd,
+                    "owner_id": str(info.get("owner_id") or ""),
+                    "elapsed_sec": max(0, int(time.monotonic() - float(info.get("started_at") or time.monotonic()))),
+                }
+                for w_cwd, info in self._active_writers.items()
+            ]
+            running_jobs = sum(1 for j in self._jobs.values() if j.get("status") == "running")
+            thread_count = len(self._threads)
+            logs = list(self._diag_logs) if include_logs else []
+
+        codex_alive = proc is not None and proc.poll() is None
+        codex_pid = proc.pid if codex_alive and proc is not None else None
+        codex_metrics = _probe_process_metrics(codex_pid) if codex_pid else {"rss_mb": None, "cpu_percent": None}
+        if codex_alive:
+            codex_state = "running"
+        elif proc_last_exit is not None and proc_last_exit != 0:
+            codex_state = "exited"
+        else:
+            codex_state = "standby"
+
+        exe_path: str | None = None
+        try:
+            exe_path = self.codex_exe
+        except FileNotFoundError:
+            exe_path = None
+
+        now = time.time()
+        return {
+            "server_time_ms": int(now * 1000),
+            "mcp_server": {
+                "version": __version__,
+                "mode": self._server_mode,
+                "host_name": self._host_name_cache,
+                "pid": mcp_pid,
+                "ppid": os.getppid(),
+                "python_version": platform.python_version(),
+                "started_at_ts": self._started_at_ts,
+                "started_at_iso": self._started_at_iso,
+                "uptime_sec": max(0, int(now - self._started_at_ts)),
+                "rss_mb": mcp_metrics.get("rss_mb"),
+                "cpu_percent": mcp_metrics.get("cpu_percent"),
+                "live_url": self.live_url,
+                "sse_clients": sse_clients,
+                "running_jobs": running_jobs,
+            },
+            "codex_engine": {
+                "state": codex_state,
+                "alive": codex_alive,
+                "pid": codex_pid,
+                "started_at_ts": proc_started,
+                "uptime_sec": max(0, int(now - proc_started)) if (codex_alive and proc_started) else 0,
+                "rss_mb": codex_metrics.get("rss_mb"),
+                "cpu_percent": codex_metrics.get("cpu_percent"),
+                "last_exit_code": proc_last_exit,
+                "codex_exe": exe_path,
+                "auth_mode": "api_key_opt_in" if self._allow_api_key() else "chatgpt_official",
+                "plan_type": self._account.get("planType"),
+                "default_model": defaults.get("default_model"),
+                "default_reasoning_effort": defaults.get("default_reasoning_effort"),
+                "service_tier": defaults.get("service_tier"),
+                "thread_count": thread_count,
+            },
+            "active_writers": writers,
+            "logs": logs,
+        }
+
+    def list_codex_threads(
+        self,
+        *,
+        limit: int = 40,
+        force: bool = False,
+        allow_start: bool = True,
+    ) -> list[dict[str, Any]]:
+        """List local Codex threads via official `thread/list` RPC with 12s cache."""
+        now = time.monotonic()
+        with self._state_lock:
+            cached = self._codex_threads_cache
+            mem_threads = {tid: dict(meta) for tid, meta in self._threads.items()}
+            proc_alive = self._proc is not None and self._proc.poll() is None
+
+        if not force and cached is not None and (now - cached[0]) < 12.0:
+            return [dict(item) for item in cached[1][:limit]]
+
+        items: list[dict[str, Any]] = []
+        if proc_alive or allow_start:
+            try:
+                self.ensure_started()
+                raw = self._request("thread/list", {"limit": max(1, min(limit, 80))}, timeout_sec=12.0)
+                for row in raw.get("data") or []:
+                    if not isinstance(row, dict):
+                        continue
+                    tid = str(row.get("id") or "").strip()
+                    if not tid or row.get("ephemeral"):
+                        continue
+                    git_info = row.get("gitInfo") if isinstance(row.get("gitInfo"), dict) else {}
+                    cwd_val = str(row.get("cwd") or "").strip()
+                    preview = str(row.get("preview") or "").strip()
+                    name = str(row.get("name") or "").strip()
+                    if not name:
+                        first_line = preview.splitlines()[0].strip() if preview else ""
+                        name = first_line[:42] + ("…" if len(first_line) > 42 else "") if first_line else tid[:8]
+                    items.append(
+                        {
+                            "id": tid,
+                            "name": name,
+                            "preview": preview[:180],
+                            "cwd": cwd_val,
+                            "project_name": Path(cwd_val).name if cwd_val else "",
+                            "model": row.get("model") or "",
+                            "reasoning_effort": row.get("reasoningEffort") or "",
+                            "branch": git_info.get("branch") or "",
+                            "updated_at": row.get("updatedAt") or row.get("createdAt") or 0,
+                            "active_in_memory": tid in mem_threads,
+                        }
+                    )
+            except Exception as exc:
+                self._record_diag("codex", "warn", f"thread/list fallback: {exc}")
+
+        if not items and mem_threads:
+            for tid, meta in mem_threads.items():
+                cwd_val = str(meta.get("cwd") or "")
+                items.append(
+                    {
+                        "id": tid,
+                        "name": Path(cwd_val).name if cwd_val else tid[:8],
+                        "preview": "",
+                        "cwd": cwd_val,
+                        "project_name": Path(cwd_val).name if cwd_val else "",
+                        "model": meta.get("model") or "",
+                        "reasoning_effort": meta.get("reasoning_effort") or "",
+                        "branch": "",
+                        "updated_at": int(time.time()),
+                        "active_in_memory": True,
+                    }
+                )
+
+        if items:
+            with self._state_lock:
+                self._codex_threads_cache = (now, [dict(x) for x in items])
+        return items[:limit]
+
+    def create_codex_thread(
+        self,
+        *,
+        cwd: str,
+        name: str | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+    ) -> dict[str, Any]:
+        """Spawn a new persistent Codex thread via official `thread/start` RPC."""
+        target_cwd = cwd.strip() if cwd else str(Path.home())
+        if not os.path.isdir(target_cwd):
+            raise ValueError(f"Directory does not exist: {target_cwd}")
+        self.ensure_started()
+        defaults = read_codex_defaults()
+        eff_model = model or defaults.get("default_model")
+        eff_effort = reasoning_effort or defaults.get("default_reasoning_effort")
+        params: dict[str, Any] = {
+            "cwd": target_cwd,
+            "approvalPolicy": "never",
+            "sandbox": "workspace-write",
+        }
+        if eff_model:
+            params["model"] = eff_model
+        res = self._request("thread/start", params, timeout_sec=20.0)
+        thread_obj = res.get("thread") or {}
+        tid = str(thread_obj.get("id") or "").strip()
+        if not tid:
+            raise RuntimeError("Codex thread/start did not return a thread id.")
+        clean_name = (name or "").strip() or Path(target_cwd).name
+        try:
+            self._request("thread/name/set", {"threadId": tid, "name": clean_name}, timeout_sec=10.0)
+        except Exception:
+            pass
+        with self._state_lock:
+            self._threads[tid] = {
+                "thread_id": tid,
+                "model": eff_model,
+                "reasoning_effort": eff_effort,
+                "cwd": target_cwd,
+                "turn_count": 0,
+            }
+            self._codex_threads_cache = None
+        self._record_diag("codex", "info", f"Created Codex thread '{clean_name}' ({tid[:8]})")
+        return {
+            "id": tid,
+            "name": clean_name,
+            "cwd": target_cwd,
+            "project_name": Path(target_cwd).name,
+            "model": eff_model or "",
+            "reasoning_effort": eff_effort or "",
+            "updated_at": int(time.time()),
+            "active_in_memory": True,
+        }
+
+    def send_binding_message(
+        self,
+        *,
+        binding_id: str,
+        prompt: str,
+        sandbox: str = "read-only",
+    ) -> dict[str, Any]:
+        """Send a direct message from Gravdex UI into a wired Codex session asynchronously."""
+        binding = self.bindings.get_binding(binding_id)
+        if binding is None:
+            raise ValueError(f"Unknown binding id: {binding_id}")
+        if not binding.get("enabled", True):
+            raise PermissionError("This session wire is currently paused.")
+        cwd = str(binding.get("cwd") or "").strip()
+        if not cwd or not os.path.isdir(cwd):
+            cwd = str(Path.home())
+        return self.start_task(
+            prompt=prompt,
+            cwd=cwd,
+            model=binding.get("model"),
+            reasoning_effort=binding.get("reasoning_effort"),
+            sandbox=sandbox if sandbox in {"read-only", "workspace-write"} else "read-only",
+            thread_id=binding.get("codex_thread_id"),
+            _agy_conversation_id=binding.get("agy_conversation_id"),
+            _bridge_direction="user_to_codex",
+        )
