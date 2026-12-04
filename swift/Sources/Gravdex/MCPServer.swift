@@ -330,7 +330,7 @@ final class LocalMCPHTTPServer {
     let port: UInt16
     private var serverFD: Int32 = -1
     private var running = false
-    private let sessionId = "gravdex-\(getpid())-\(Int(Date().timeIntervalSince1970))"
+    private let defaultSessionId = "gravdex-local-session"
 
     init(engine: CodexEngine, port: Int = GravdexMeta.defaultPort) {
         self.engine = engine
@@ -427,6 +427,7 @@ final class LocalMCPHTTPServer {
         let path = req.path.split(separator: "?").first.map(String.init) ?? req.path
 
         if path == "/mcp" {
+            let activeSessionId = (req.headers["mcp-session-id"]?.isEmpty == false) ? req.headers["mcp-session-id"]! : defaultSessionId
             if req.method == "POST" {
                 guard let parsed = try? JSONSerialization.jsonObject(with: req.body) else {
                     sendHTTP(fd: fd, status: 400, reason: "Bad Request", body: Data("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}".utf8))
@@ -439,18 +440,18 @@ final class LocalMCPHTTPServer {
                         if let resp = r { responses.append(resp) }
                     }
                     if responses.isEmpty {
-                        sendHTTP(fd: fd, status: 202, reason: "Accepted", body: Data(), extraHeaders: ["Mcp-Session-Id": sessionId])
+                        sendHTTP(fd: fd, status: 202, reason: "Accepted", body: Data(), extraHeaders: ["Mcp-Session-Id": activeSessionId])
                     } else if let data = try? JSONSerialization.data(withJSONObject: responses) {
-                        sendHTTP(fd: fd, status: 200, reason: "OK", body: data, extraHeaders: ["Mcp-Session-Id": sessionId])
+                        sendHTTP(fd: fd, status: 200, reason: "OK", body: data, extraHeaders: ["Mcp-Session-Id": activeSessionId])
                     }
                     return
                 }
                 if let single = parsed as? [String: Any] {
                     let (code, resp) = MCPDispatcher.handleMessage(engine: engine, message: single)
                     if code == 202 || resp == nil {
-                        sendHTTP(fd: fd, status: 202, reason: "Accepted", body: Data(), extraHeaders: ["Mcp-Session-Id": sessionId])
+                        sendHTTP(fd: fd, status: 202, reason: "Accepted", body: Data(), extraHeaders: ["Mcp-Session-Id": activeSessionId])
                     } else if let r = resp, let data = try? JSONSerialization.data(withJSONObject: r) {
-                        sendHTTP(fd: fd, status: 200, reason: "OK", body: data, extraHeaders: ["Mcp-Session-Id": sessionId])
+                        sendHTTP(fd: fd, status: 200, reason: "OK", body: data, extraHeaders: ["Mcp-Session-Id": activeSessionId])
                     }
                     return
                 }

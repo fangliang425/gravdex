@@ -206,21 +206,25 @@ final class CodexEngine: @unchecked Sendable {
 
         recordDiag(source: "codex", level: "info", message: "已拉起官方 codex app-server (pid=\(p.processIdentifier))")
 
-        // Background stderr reader
+        // Background stderr reader (O(N) scan)
         let errFH = errPipe.fileHandleForReading
         DispatchQueue.global(qos: .utility).async { [weak self] in
             var buf = Data()
             while true {
                 let chunk = errFH.availableData
                 if chunk.isEmpty { break }
-                buf.append(chunk)
-                while let nl = buf.firstIndex(of: 0x0A) {
-                    let lineData = buf[..<nl]
-                    buf.removeSubrange(...nl)
-                    if let s = String(data: lineData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                var pos = chunk.startIndex
+                while let nl = chunk[pos...].firstIndex(of: 0x0A) {
+                    buf.append(chunk[pos..<nl])
+                    if let s = String(data: buf, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
                        !s.isEmpty {
                         self?.handleStderrLine(s)
                     }
+                    buf.removeAll(keepingCapacity: true)
+                    pos = chunk.index(after: nl)
+                }
+                if pos < chunk.endIndex {
+                    buf.append(chunk[pos...])
                 }
             }
         }
@@ -274,39 +278,20 @@ final class CodexEngine: @unchecked Sendable {
         while true {
             let chunk = handle.availableData
             if chunk.isEmpty { break }
-            buf.append(chunk)
-            while let nl = buf.firstIndex(of: 0x0A) {
-                let lineData = buf[..<nl]
-                buf.removeSubrange(...nl)
+            var pos = chunk.startIndex
+            while let nl = chunk[pos...].firstIndex(of: 0x0A) {
+                buf.append(chunk[pos..<nl])
+                let lineData = buf
+                buf = Data()
+                pos = chunk.index(after: nl)
                 guard !lineData.isEmpty,
                       let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
                     continue
                 }
-                if obj["method"] != nil, let reqId = obj["id"] {
-                    // Reject server-initiated requests cleanly
-                    try? sendJSON([
-                        "id": reqId,
-                        "error": ["code": -32601, "message": "Server requests are disabled."],
-                    ])
-                    continue
-                }
-                if let reqId = obj["id"] as? Int, obj["method"] == nil {
-                    stateLock.lock()
-                    let waiter = pending[reqId]
-                    stateLock.unlock()
-                    if let w = waiter {
-                        w.response = obj
-                        w.sem.signal()
-                    }
-                    continue
-                }
-                if let params = obj["params"] as? [String: Any],
-                   let tid = params["threadId"] as? String {
-                    stateLock.lock()
-                    let ch = threadChannels[tid]
-                    stateLock.unlock()
-                    ch?.push(obj)
-                }
+                handleRPCLine(obj)
+            }
+            if pos < chunk.endIndex {
+                buf.append(chunk[pos...])
             }
         }
         p.waitUntilExit()
@@ -321,6 +306,34 @@ final class CodexEngine: @unchecked Sendable {
         }
         stateLock.unlock()
         recordDiag(source: "codex", level: "info", message: "codex app-server 已退出 (exit=\(p.terminationStatus))")
+    }
+
+    private func handleRPCLine(_ obj: [String: Any]) {
+        if obj["method"] != nil, let reqId = obj["id"] {
+            // Reject server-initiated requests cleanly
+            try? sendJSON([
+                "id": reqId,
+                "error": ["code": -32601, "message": "Server requests are disabled."],
+            ])
+            return
+        }
+        if let reqId = obj["id"] as? Int, obj["method"] == nil {
+            stateLock.lock()
+            let waiter = pending[reqId]
+            stateLock.unlock()
+            if let w = waiter {
+                w.response = obj
+                w.sem.signal()
+            }
+            return
+        }
+        if let params = obj["params"] as? [String: Any],
+           let tid = params["threadId"] as? String {
+            stateLock.lock()
+            let ch = threadChannels[tid]
+            stateLock.unlock()
+            ch?.push(obj)
+        }
     }
 
     private func terminateProcLocked() {
@@ -822,7 +835,7 @@ final class CodexEngine: @unchecked Sendable {
             let known = persistentThreads[reqTid] != nil
             stateLock.unlock()
             if !known {
-                let res = try sendRequest(method: "thread/resume", params: ["threadId": reqTid, "cwd": cwd], timeout: 25.0)
+                let res = try sendRequest(method: "thread/resume", params: ["threadId": reqTid], timeout: 60.0)
                 activeTid = ((res["thread"] as? [String: Any])?["id"] as? String) ?? reqTid
             } else {
                 activeTid = reqTid

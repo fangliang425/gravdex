@@ -768,8 +768,9 @@ final class BindingStore {
             if let pr = obj["projectResources"] as? [String: Any],
                let resList = pr["resources"] as? [[String: Any]] {
                 for r in resList {
-                    let gf = (r["gitFolder"] as? [String: Any]) ?? (r["folder"] as? [String: Any]) ?? [:]
-                    let uri = (gf["folderUri"] as? String) ?? (gf["path"] as? String) ?? ""
+                    let gf = (r["gitFolder"] as? [String: Any]) ?? (r["folder"] as? [String: Any]) ?? r
+                    let rawUri = (gf["folderUri"] as? String) ?? (gf["path"] as? String) ?? ""
+                    let uri = rawUri.removingPercentEncoding ?? rawUri
                     if uri.hasPrefix("file://") {
                         ws = String(uri.dropFirst("file://".count))
                         break
