@@ -401,9 +401,9 @@ struct TopologyStudioView: View {
             let curves: [WireDrawing] = wires.compactMap { wire in
                 guard let a = anchors["agy:" + wire.agy_conversation_id], let b = anchors["codex:" + wire.codex_thread_id] else { return nil }
                 let start = endpoint(geo[a], inside: leftRect), end = endpoint(geo[b], inside: rightRect)
-                let overshoot = abs(start.y - geo[a].midY) + abs(end.y - geo[b].midY)
+                let overshoot = Double(abs(start.y - geo[a].midY) + abs(end.y - geo[b].midY))
                 return WireDrawing(id: wire.id, curve: WireCurve(start: start, end: end),
-                                   busy: running.contains(wire.codex_thread_id), opacity: max(0.28, 1 - overshoot / 90))
+                                   busy: running.contains(wire.codex_thread_id), opacity: max(0.28, 1.0 - overshoot / 90.0))
             }
             let busy = curves.filter(\.busy)
             let moving = vm.isMainWindowVisible && !reduceMotion && !lowPower && !busy.isEmpty
