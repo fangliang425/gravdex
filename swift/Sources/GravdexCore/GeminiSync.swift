@@ -43,13 +43,51 @@ enum GeminiSync {
         return a.lowerBound..<b.upperBound
     }
 
+    private static func hasAppendedMarker(_ slice: Substring) -> Bool {
+        slice.hasPrefix(start + "\n" + separatorNote + "\n")
+            || slice.hasPrefix(start + "\r\n" + separatorNote + "\r\n")
+    }
+
+    private static func stripAppendedSeparator(_ prefix: inout String) {
+        let utf8 = prefix.utf8
+        if utf8.count >= 2 {
+            let i2 = utf8.index(utf8.endIndex, offsetBy: -2)
+            let i1 = utf8.index(utf8.endIndex, offsetBy: -1)
+            if utf8[i2] == 10 && utf8[i1] == 10 {
+                prefix = String(decoding: utf8[..<i2], as: UTF8.self)
+                return
+            }
+        }
+        if utf8.count >= 4 {
+            let i4 = utf8.index(utf8.endIndex, offsetBy: -4)
+            let i3 = utf8.index(utf8.endIndex, offsetBy: -3)
+            let i2 = utf8.index(utf8.endIndex, offsetBy: -2)
+            let i1 = utf8.index(utf8.endIndex, offsetBy: -1)
+            if utf8[i4] == 13 && utf8[i3] == 10 && utf8[i2] == 13 && utf8[i1] == 10 {
+                prefix = String(decoding: utf8[..<i4], as: UTF8.self)
+            }
+        }
+    }
+
+    private static func stripLeadingNewline(_ suffix: inout String) {
+        let utf8 = suffix.utf8
+        guard let first = utf8.first else { return }
+        if first == 10 {
+            suffix = String(decoding: utf8.dropFirst(1), as: UTF8.self)
+        } else if first == 13 && utf8.count >= 2 && utf8[utf8.index(after: utf8.startIndex)] == 10 {
+            suffix = String(decoding: utf8.dropFirst(2), as: UTF8.self)
+        } else if suffix.first?.isNewline == true {
+            suffix.removeFirst()
+        }
+    }
+
     static func isCurrent(file: URL, active: [SessionBinding]) -> Bool {
         var st = stat()
         guard !active.isEmpty, lstat(file.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, let text = try? String(contentsOf: file, encoding: .utf8),
               let range = markerRange(in: text) else { return false }
         let compact = hasWrittenRules(String(text[..<range.lowerBound]) + text[range.upperBound...])
         let existing = text[range]
-        return existing == block(active, compact: compact, appended: existing.hasPrefix(start + "\n" + separatorNote + "\n"))
+        return existing == block(active, compact: compact, appended: hasAppendedMarker(existing))
     }
 
     static func syncProject(cwd: String, bindings: [SessionBinding], disabledConversations: Set<String>) -> GeminiSyncOutcome {
@@ -61,7 +99,8 @@ enum GeminiSync {
             var st = stat()
             let exists = lstat(url.path, &st) == 0
             guard exists ? (st.st_mode & S_IFMT) == S_IFREG : errno == ENOENT else { return .skipped }
-            let stamp = FileStamp(url)
+            let stamp: FileStamp? = exists ? FileStamp(stat: st) : nil
+            let fileMode: mode_t = exists ? (st.st_mode & 0o777) : 0o644
             let original = exists ? try String(contentsOf: url, encoding: .utf8) : ""
             var prefix = original, suffix = ""
             let hasBlock = original.contains(start)
@@ -70,19 +109,20 @@ enum GeminiSync {
                 guard let range = markerRange(in: original) else { return .skipped }
                 prefix = String(original[..<range.lowerBound])
                 suffix = String(original[range.upperBound...])
-                appended = original[range].hasPrefix(start + "\n" + separatorNote + "\n")
+                appended = hasAppendedMarker(original[range])
             }
             if wires.isEmpty {
                 guard hasBlock else { return .unchanged }
-                if appended, prefix.hasSuffix("\n\n") { prefix.removeLast(2) }
-                if suffix.first?.isNewline == true { suffix.removeFirst() }
+                if appended { stripAppendedSeparator(&prefix) }
+                stripLeadingNewline(&suffix)
                 let body = prefix + suffix
-                guard FileStamp(url) == stamp else { return .skipped }
+                // Use lstat-based stamp so a swapped symlink is never followed or overwritten.
+                guard FileStamp(linkPath: url.path) == stamp else { return .skipped }
                 if body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     try FileManager.default.removeItem(at: url)
                     return .removedFile
                 }
-                try Data(body.utf8).write(to: url, options: .atomic)
+                try GravdexPaths.atomicWrite(Data(body.utf8), to: url, mode: fileMode)
                 return .removedBlock
             }
             let body = prefix + suffix
@@ -94,11 +134,11 @@ enum GeminiSync {
             }
             let output = prefix + block(wires, compact: compact, appended: appended) + suffix
             try excludeIfUntracked(project: project, file: url)
-            // Git discovery can overlap an edit in another application.
-            guard FileStamp(url) == stamp else { return .skipped }
+            // Git discovery can overlap an edit or symlink swap in another application.
+            guard FileStamp(linkPath: url.path) == stamp else { return .skipped }
             if original == output { return .unchanged }
             if exists {
-                try Data(output.utf8).write(to: url, options: .atomic)
+                try GravdexPaths.atomicWrite(Data(output.utf8), to: url, mode: fileMode)
             } else {
                 let stage = url.deletingLastPathComponent().appendingPathComponent(".gravdex-" + UUID().uuidString)
                 defer { try? FileManager.default.removeItem(at: stage) }
@@ -112,27 +152,49 @@ enum GeminiSync {
         }
     }
 
+    private static func stripTrailingNewlines(_ s: String) -> String {
+        var out = s
+        while out.last == "\n" || out.last == "\r" { out.removeLast() }
+        return out
+    }
+
     private static func excludeIfUntracked(project: String, file: URL) throws {
-        let (rc, output) = GitAudit.runGit(["rev-parse", "--show-toplevel"], cwd: project)
+        // Combine --show-toplevel and --git-path info/exclude into a single git invocation.
+        let (rc, combined) = GitAudit.runGit(["rev-parse", "--show-toplevel", "--git-path", "info/exclude"], cwd: project)
         guard rc == 0 else { return }
-        let top = GravdexFmt.normPath(String(output.dropLast()))
+        let parts = stripTrailingNewlines(combined).split(separator: "\n", omittingEmptySubsequences: false)
+        let topRaw: String
+        let excludeRaw: String
+        if parts.count == 2 {
+            topRaw = stripTrailingNewlines(String(parts[0]))
+            excludeRaw = stripTrailingNewlines(String(parts[1]))
+        } else {
+            let (rcTop, outTop) = GitAudit.runGit(["rev-parse", "--show-toplevel"], cwd: project)
+            guard rcTop == 0 else { return }
+            topRaw = stripTrailingNewlines(outTop)
+            let (rcEx, outEx) = GitAudit.runGit(["rev-parse", "--git-path", "info/exclude"], cwd: project)
+            guard rcEx == 0 else { throw POSIXError(.EIO) }
+            excludeRaw = stripTrailingNewlines(outEx)
+        }
+        let top = GravdexFmt.normPath(topRaw)
         let path = GravdexFmt.normPath(file.path)
-        guard path.hasPrefix(top + "/") else { throw POSIXError(.EINVAL) }
+        guard !top.isEmpty, path.hasPrefix(top + "/") else { throw POSIXError(.EINVAL) }
         let relative = String(path.dropFirst(top.count + 1))
         let tracked = GitAudit.runGit(["--literal-pathspecs", "ls-files", "--error-unmatch", "--", relative], cwd: top).0
         if tracked == 0 { return }
         guard tracked == 1 else { throw POSIXError(.EIO) }
-        let (status, raw) = GitAudit.runGit(["rev-parse", "--git-path", "info/exclude"], cwd: project)
-        guard status == 0 else { throw POSIXError(.EIO) }
-        let exclude = URL(fileURLWithPath: String(raw.dropLast()), relativeTo: URL(fileURLWithPath: project, isDirectory: true)).standardizedFileURL
+        let exclude = URL(fileURLWithPath: excludeRaw, relativeTo: URL(fileURLWithPath: project, isDirectory: true)).standardizedFileURL
         guard !relative.contains(where: \.isNewline) else { throw POSIXError(.EINVAL) }
         let pattern = "/" + relative.map { "\\*?[]".contains($0) ? "\\" + String($0) : String($0) }.joined()
         try GravdexPaths.withFileLock(url: exclude) {
-            let contents = FileManager.default.fileExists(atPath: exclude.path) ? try String(contentsOf: exclude, encoding: .utf8) : ""
+            var exStat = stat()
+            let exExists = lstat(exclude.path, &exStat) == 0
+            let exMode: mode_t = exExists && (exStat.st_mode & S_IFMT) == S_IFREG ? (exStat.st_mode & 0o777) : 0o644
+            let contents = exExists ? try String(contentsOf: exclude, encoding: .utf8) : ""
             let lines = contents.split(whereSeparator: \.isNewline)
             guard !lines.contains(Substring(pattern)), !lines.contains(Substring(pattern.dropFirst())) else { return }
             let separator = contents.isEmpty || contents.hasSuffix("\n") ? "" : "\n"
-            try Data((contents + separator + pattern + "\n").utf8).write(to: exclude, options: .atomic)
+            try GravdexPaths.atomicWrite(Data((contents + separator + pattern + "\n").utf8), to: exclude, mode: exMode)
         }
     }
 }

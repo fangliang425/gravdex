@@ -1,5 +1,6 @@
 // Gravdex — Read-only Codex Local Catalog (state_*.sqlite & .codex-global-state.sqlite/.json)
 
+import Darwin
 import Foundation
 import SQLite3
 
@@ -42,19 +43,35 @@ final class CodexCatalog {
         let legacyToAppServerId: [String: String]
         let globalAssignments: [String: String]
         let projectlessThreadIds: Set<String>
+        let primaryRootOwner: [String: String]
         let primaryRootProjectName: [String: String]
         let secondaryRootProjectName: [String: String]
     }
 
     let codexHome: URL
     let projectlessScratchRoot: String
+    private let codexHomePath: String
+    private let globalSQLiteURL: URL
+    private let globalSQLitePath: String
+    private let globalSQLiteWalPath: String
+    private let globalJSONURL: URL
+    private let globalJSONPath: String
     private let lock = NSLock()
     private var revision: UInt64 = 0
+    private var stateDirCache: (dirStamp: FileStamp?, url: URL, path: String, walPath: String)?
     private var stateCache: (url: URL, db: FileStamp?, wal: FileStamp?, projects: [String: Project], threads: [String: StateThread])?
     private var globalCache: (
         sqlite: FileStamp?, sqliteWal: FileStamp?, json: FileStamp?,
         localProjects: [String: Project], legacyMap: [String: String],
         assignments: [String: String], projectless: Set<String>
+    )?
+    private var rootMapsCache: (
+        stateProjects: [String: Project],
+        localProjects: [String: Project],
+        legacyMap: [String: String],
+        primaryOwner: [String: String],
+        primaryNames: [String: String],
+        secondaryNames: [String: String]
     )?
     private var assembled: Snapshot?
 
@@ -64,23 +81,40 @@ final class CodexCatalog {
             .appendingPathComponent("Documents/Codex", isDirectory: true)
     ) {
         self.codexHome = codexHome
+        self.codexHomePath = codexHome.path
+        self.globalSQLiteURL = codexHome.appendingPathComponent(".codex-global-state.sqlite")
+        self.globalSQLitePath = globalSQLiteURL.path
+        self.globalSQLiteWalPath = globalSQLitePath + "-wal"
+        self.globalJSONURL = codexHome.appendingPathComponent(".codex-global-state.json")
+        self.globalJSONPath = globalJSONURL.path
         self.projectlessScratchRoot = GravdexFmt.normPath(projectlessScratchDir.path)
+    }
+
+    private func cachedStateDatabaseTarget() -> (url: URL, path: String, walPath: String) {
+        let dirStamp = FileStamp(path: codexHomePath)
+        if let hit = stateDirCache, hit.dirStamp == dirStamp {
+            return (hit.url, hit.path, hit.walPath)
+        }
+        let url = Self.resolveStateDatabaseURL(in: codexHome, dirPath: codexHomePath)
+        let path = url.path
+        let walPath = path + "-wal"
+        stateDirCache = (dirStamp, url, path, walPath)
+        return (url, path, walPath)
     }
 
     func snapshot() -> Snapshot {
         lock.withLock {
-            let stateURL = Self.resolveStateDatabaseURL(in: codexHome)
-            let stateStamp = FileStamp(stateURL)
-            let stateWalStamp = FileStamp(path: stateURL.path + "-wal")
+            let stateTarget = cachedStateDatabaseTarget()
+            let stateURL = stateTarget.url
+            let stateStamp = FileStamp(path: stateTarget.path)
+            let stateWalStamp = FileStamp(path: stateTarget.walPath)
             let sameState = stateCache?.url == stateURL
                 && stateCache?.db == stateStamp
                 && stateCache?.wal == stateWalStamp
 
-            let globalSQLiteURL = codexHome.appendingPathComponent(".codex-global-state.sqlite")
-            let globalJSONURL = codexHome.appendingPathComponent(".codex-global-state.json")
-            let globalSQLiteStamp = FileStamp(globalSQLiteURL)
-            let globalSQLiteWalStamp = FileStamp(path: globalSQLiteURL.path + "-wal")
-            let globalJSONStamp = FileStamp(globalJSONURL)
+            let globalSQLiteStamp = FileStamp(path: globalSQLitePath)
+            let globalSQLiteWalStamp = FileStamp(path: globalSQLiteWalPath)
+            let globalJSONStamp = FileStamp(path: globalJSONPath)
             let sameGlobal = globalCache?.sqlite == globalSQLiteStamp
                 && globalCache?.sqliteWal == globalSQLiteWalStamp
                 && globalCache?.json == globalJSONStamp
@@ -89,31 +123,43 @@ final class CodexCatalog {
                 return assembled
             }
 
+            var stateUpdated = false
             if !sameState {
                 if stateStamp != nil {
-                    if let parsed = Self.readStateDatabase(at: stateURL) {
+                    let hint = stateCache?.threads.count ?? 64
+                    if let parsed = Self.readStateDatabase(atPath: stateTarget.path, threadCapacityHint: hint) {
                         stateCache = (stateURL, stateStamp, stateWalStamp, parsed.projects, parsed.threads)
+                        stateUpdated = true
                     }
                 } else {
                     stateCache = (stateURL, nil, nil, [:], [:])
+                    stateUpdated = true
                 }
             }
 
+            var globalUpdated = false
             if !sameGlobal {
                 if globalSQLiteStamp == nil && globalJSONStamp == nil {
                     globalCache = (nil, nil, nil, [:], [:], [:], [])
+                    globalUpdated = true
                 } else if let parsed = Self.readGlobalState(
-                    codexHome: codexHome,
-                    sqliteURL: globalSQLiteURL,
+                    codexHomePath: codexHomePath,
+                    sqlitePath: globalSQLitePath,
                     sqliteExists: globalSQLiteStamp != nil,
-                    jsonURL: globalJSONURL,
+                    jsonPath: globalJSONPath,
                     jsonExists: globalJSONStamp != nil
                 ) {
                     globalCache = (
                         globalSQLiteStamp, globalSQLiteWalStamp, globalJSONStamp,
                         parsed.localProjects, parsed.legacyMap, parsed.assignments, parsed.projectless
                     )
+                    globalUpdated = true
                 }
+            }
+
+            // Do not bump revision or rebuild assembled snapshot if all reads failed transiently.
+            if let assembled, !stateUpdated && !globalUpdated {
+                return assembled
             }
 
             let stateProjects = stateCache?.projects ?? [:]
@@ -123,28 +169,45 @@ final class CodexCatalog {
             let assignments = globalCache?.assignments ?? [:]
             let projectless = globalCache?.projectless ?? []
 
-            var primaryRoots: [String: String] = [:]
-            var secondaryRoots: [String: String] = [:]
-            var orderedProjects = stateProjects.values.sorted {
-                $0.position != $1.position ? $0.position < $1.position : $0.id < $1.id
-            }
-            let mappedStateIds = Set(stateProjects.keys)
-            for legacyId in localProjects.keys.sorted() {
-                if let mapped = legacyMap[legacyId], mappedStateIds.contains(mapped) { continue }
-                if let lp = localProjects[legacyId] { orderedProjects.append(lp) }
-            }
-            for project in orderedProjects {
-                let trimmedName = project.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmedName.isEmpty else { continue }
-                for (index, root) in project.roots.enumerated() {
-                    let norm = GravdexFmt.normPath(root)
-                    guard !norm.isEmpty else { continue }
-                    if index == 0 {
-                        if primaryRoots[norm] == nil { primaryRoots[norm] = trimmedName }
-                    } else if secondaryRoots[norm] == nil {
-                        secondaryRoots[norm] = trimmedName
+            let primaryOwner: [String: String]
+            let primaryRoots: [String: String]
+            let secondaryRoots: [String: String]
+            if let cachedMaps = rootMapsCache,
+               cachedMaps.stateProjects == stateProjects,
+               cachedMaps.localProjects == localProjects,
+               cachedMaps.legacyMap == legacyMap {
+                primaryOwner = cachedMaps.primaryOwner
+                primaryRoots = cachedMaps.primaryNames
+                secondaryRoots = cachedMaps.secondaryNames
+            } else {
+                var ownerMap: [String: String] = [:]
+                var primMap: [String: String] = [:]
+                var secMap: [String: String] = [:]
+                var orderedProjects = stateProjects.values.sorted {
+                    $0.position != $1.position ? $0.position < $1.position : $0.id < $1.id
+                }
+                let mappedStateIds = Set(stateProjects.keys)
+                for legacyId in localProjects.keys.sorted() {
+                    if let mapped = legacyMap[legacyId], mappedStateIds.contains(mapped) { continue }
+                    if let lp = localProjects[legacyId] { orderedProjects.append(lp) }
+                }
+                for project in orderedProjects {
+                    let trimmedName = project.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    for (index, root) in project.roots.enumerated() {
+                        let norm = GravdexFmt.normPath(root)
+                        guard !norm.isEmpty else { continue }
+                        if index == 0 {
+                            if ownerMap[norm] == nil { ownerMap[norm] = project.id }
+                            if !trimmedName.isEmpty && primMap[norm] == nil { primMap[norm] = trimmedName }
+                        } else if !trimmedName.isEmpty && secMap[norm] == nil {
+                            secMap[norm] = trimmedName
+                        }
                     }
                 }
+                rootMapsCache = (stateProjects, localProjects, legacyMap, ownerMap, primMap, secMap)
+                primaryOwner = ownerMap
+                primaryRoots = primMap
+                secondaryRoots = secMap
             }
 
             revision &+= 1
@@ -156,6 +219,7 @@ final class CodexCatalog {
                 legacyToAppServerId: legacyMap,
                 globalAssignments: assignments,
                 projectlessThreadIds: projectless,
+                primaryRootOwner: primaryOwner,
                 primaryRootProjectName: primaryRoots,
                 secondaryRootProjectName: secondaryRoots
             )
@@ -197,7 +261,10 @@ final class CodexCatalog {
         )
 
         let candidateCwd = stateThread?.cwd.nonempty ?? rpcCwd
-        let normRpcCwd = GravdexFmt.normPath(rpcCwd)
+        @inline(__always) func cwdChanged(chosenCwd: String, chosenNorm: String) -> Bool {
+            if chosenCwd == rpcCwd { return false }
+            return chosenNorm != GravdexFmt.normPath(rpcCwd)
+        }
 
         if let project = assignedProject {
             let allowed = allowedRoots(for: project, snapshot: snap)
@@ -216,7 +283,7 @@ final class CodexCatalog {
                     normCwd: norm,
                     projectName: name,
                     updatedAt: effectiveUpdatedAt,
-                    cwdChangedFromRPC: norm != normRpcCwd
+                    cwdChangedFromRPC: cwdChanged(chosenCwd: candidateCwd, chosenNorm: norm)
                 )
             }
 
@@ -240,7 +307,7 @@ final class CodexCatalog {
                 normCwd: chosenNorm,
                 projectName: name,
                 updatedAt: effectiveUpdatedAt,
-                cwdChangedFromRPC: chosenNorm != normRpcCwd
+                cwdChangedFromRPC: cwdChanged(chosenCwd: chosenCwd, chosenNorm: chosenNorm)
             )
         }
 
@@ -262,7 +329,7 @@ final class CodexCatalog {
             normCwd: norm,
             projectName: name,
             updatedAt: effectiveUpdatedAt,
-            cwdChangedFromRPC: norm != normRpcCwd
+            cwdChangedFromRPC: cwdChanged(chosenCwd: candidateCwd, chosenNorm: norm)
         )
     }
 
@@ -293,7 +360,8 @@ final class CodexCatalog {
         var seen = Set<String>()
         for (index, root) in project.roots.enumerated() {
             guard let norm = GravdexFmt.normalizedProjectDirectory(root), seen.insert(norm).inserted else { continue }
-            if index == 0 || snap.primaryRootProjectName[norm] == nil {
+            let owner = snap.primaryRootOwner[norm]
+            if index == 0 || owner == nil || owner == project.id {
                 // Allow a secondary root only when no other project claims it as its primary root.
                 valid.append((root, norm))
             }
@@ -325,27 +393,49 @@ final class CodexCatalog {
 
     // MARK: - SQLite & Legacy JSON Readers
 
-    private static func resolveStateDatabaseURL(in codexHome: URL) -> URL {
+    private static func resolveStateDatabaseURL(in codexHome: URL, dirPath: String) -> URL {
         let fallback = codexHome.appendingPathComponent("state_5.sqlite")
-        guard let entries = try? FileManager.default.contentsOfDirectory(at: codexHome, includingPropertiesForKeys: nil) else {
-            return fallback
-        }
-        var best: (version: Int, url: URL)?
-        for entry in entries {
-            let name = entry.lastPathComponent
-            guard name.hasPrefix("state_"), name.hasSuffix(".sqlite") else { continue }
-            let middle = name.dropFirst("state_".count).dropLast(".sqlite".count)
-            guard let ver = Int(middle) else { continue }
+        guard let dir = opendir(dirPath) else { return fallback }
+        defer { closedir(dir) }
+        var best: (version: Int, name: String)?
+        while let entry = readdir(dir) {
+            let nameLen = Int(entry.pointee.d_namlen)
+            // Shortest valid name: "state_0.sqlite" (14 bytes).
+            guard nameLen >= 14 else { continue }
+            let parsed: (Int, String)? = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
+                let raw = UnsafeRawPointer(ptr).assumingMemoryBound(to: UInt8.self)
+                // Prefix "state_" (6 bytes)
+                guard raw[0] == 115 && raw[1] == 116 && raw[2] == 97 && raw[3] == 116 && raw[4] == 101 && raw[5] == 95 else { return nil }
+                // Suffix ".sqlite" (7 bytes)
+                let s = nameLen - 7
+                guard raw[s] == 46 && raw[s + 1] == 115 && raw[s + 2] == 113 && raw[s + 3] == 108
+                    && raw[s + 4] == 105 && raw[s + 5] == 116 && raw[s + 6] == 101 else { return nil }
+                var ver = 0
+                for i in 6..<s {
+                    let b = raw[i]
+                    guard b >= 48 && b <= 57 else { return nil }
+                    let (mul, ov1) = ver.multipliedReportingOverflow(by: 10)
+                    let (add, ov2) = mul.addingReportingOverflow(Int(b - 48))
+                    guard !ov1 && !ov2 else { return nil }
+                    ver = add
+                }
+                let name = String(decoding: UnsafeBufferPointer(start: raw, count: nameLen), as: UTF8.self)
+                return (ver, name)
+            }
+            guard let (ver, name) = parsed else { continue }
             if best == nil || ver > best!.version {
-                best = (ver, entry)
+                let fullPath = dirPath == "/" ? "/\(name)" : "\(dirPath)/\(name)"
+                var st = stat()
+                guard stat(fullPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
+                best = (ver, name)
             }
         }
-        return best?.url ?? fallback
+        return best.map { codexHome.appendingPathComponent($0.name) } ?? fallback
     }
 
-    private static func openReadOnly(_ url: URL) -> OpaquePointer? {
+    private static func openReadOnly(path: String) -> OpaquePointer? {
         var handle: OpaquePointer?
-        let rc = sqlite3_open_v2(url.path, &handle, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil)
+        let rc = sqlite3_open_v2(path, &handle, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil)
         guard rc == SQLITE_OK, let handle else {
             if let handle { sqlite3_close(handle) }
             return nil
@@ -366,8 +456,58 @@ final class CodexCatalog {
         return rc == SQLITE_DONE
     }
 
+    @inline(__always)
+    private static func isASCIIWhitespace(_ b: UInt8) -> Bool {
+        b == 32 || (b >= 9 && b <= 13)
+    }
+
+    /// Reads a SQLite text column and trims whitespace in-place on raw UTF-8 bytes
+    /// before constructing a Swift String (falling back to Unicode trim only for non-ASCII edges).
+    @inline(__always)
+    private static func trimmedColumnText(_ stmt: OpaquePointer, _ index: Int32) -> String {
+        if sqlite3_column_type(stmt, index) == SQLITE_NULL { return "" }
+        guard let ptr = sqlite3_column_text(stmt, index) else { return "" }
+        var len = Int(sqlite3_column_bytes(stmt, index))
+        if len <= 0 { return "" }
+        var start = 0
+        while start < len && isASCIIWhitespace(ptr[start]) { start += 1 }
+        while len > start && isASCIIWhitespace(ptr[len - 1]) { len -= 1 }
+        let count = len - start
+        if count <= 0 { return "" }
+        let s = String(decoding: UnsafeBufferPointer(start: ptr.advanced(by: start), count: count), as: UTF8.self)
+        if ptr[start] >= 0x80 || ptr[len - 1] >= 0x80 {
+            return s.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return s
+    }
+
+    @inline(__always)
     private static func columnText(_ stmt: OpaquePointer, _ index: Int32) -> String {
-        sqlite3_column_text(stmt, index).map { String(cString: $0) } ?? ""
+        if sqlite3_column_type(stmt, index) == SQLITE_NULL { return "" }
+        guard let ptr = sqlite3_column_text(stmt, index) else { return "" }
+        let len = Int(sqlite3_column_bytes(stmt, index))
+        if len <= 0 { return "" }
+        return String(decoding: UnsafeBufferPointer(start: ptr, count: len), as: UTF8.self)
+    }
+
+    /// Checks whether a SQLite text column contains any non-whitespace character without allocating a String.
+    @inline(__always)
+    private static func columnHasNonWhitespace(_ stmt: OpaquePointer, _ index: Int32) -> Bool {
+        if sqlite3_column_type(stmt, index) == SQLITE_NULL { return false }
+        guard let ptr = sqlite3_column_text(stmt, index) else { return false }
+        let len = Int(sqlite3_column_bytes(stmt, index))
+        if len <= 0 { return false }
+        var i = 0
+        while i < len {
+            let b = ptr[i]
+            if b >= 0x80 {
+                return !String(decoding: UnsafeBufferPointer(start: ptr, count: len), as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            if !isASCIIWhitespace(b) { return true }
+            i += 1
+        }
+        return false
     }
 
     private static func existingTables(in db: OpaquePointer) -> Set<String>? {
@@ -380,39 +520,48 @@ final class CodexCatalog {
         return tables
     }
 
-    private static func readStateDatabase(at url: URL) -> (projects: [String: Project], threads: [String: StateThread])? {
-        guard let db = openReadOnly(url) else { return nil }
+    private static func readStateDatabase(atPath path: String, threadCapacityHint: Int) -> (projects: [String: Project], threads: [String: StateThread])? {
+        guard let db = openReadOnly(path: path) else { return nil }
         defer { sqlite3_close(db) }
+        // Hold one read transaction across all table scans for MVCC WAL snapshot consistency.
+        let inTx = sqlite3_exec(db, "BEGIN", nil, nil, nil) == SQLITE_OK
+        defer { if inTx { _ = sqlite3_exec(db, "END", nil, nil, nil) } }
+
         guard let tables = existingTables(in: db) else { return nil }
 
         var projectMeta: [String: (name: String, position: Int)] = [:]
         if tables.contains("projects") {
             var projectColumns = Set<String>()
             guard scan(db, "PRAGMA table_info('projects')", { projectColumns.insert(columnText($0, 1)) }) else { return nil }
-            let posExpr = projectColumns.contains("position") ? "position" : "0"
-            guard scan(db, "SELECT id, name, \(posExpr) FROM projects", { stmt in
-                let id = columnText(stmt, 0).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !id.isEmpty else { return }
-                let name = columnText(stmt, 1).trimmingCharacters(in: .whitespacesAndNewlines)
-                let pos = Int(sqlite3_column_int(stmt, 2))
-                projectMeta[id] = (name, pos)
-            }) else { return nil }
+            if projectColumns.contains("id") && projectColumns.contains("name") {
+                let posExpr = projectColumns.contains("position") ? "position" : "0"
+                guard scan(db, "SELECT id, name, \(posExpr) FROM projects", { stmt in
+                    let id = trimmedColumnText(stmt, 0)
+                    guard !id.isEmpty else { return }
+                    let name = trimmedColumnText(stmt, 1)
+                    let pos = Int(sqlite3_column_int(stmt, 2))
+                    projectMeta[id] = (name, pos)
+                }) else { return nil }
+            }
         }
 
         var rootsByProject: [String: [String]] = [:]
         if tables.contains("project_roots") {
             var rootColumns = Set<String>()
             guard scan(db, "PRAGMA table_info('project_roots')", { rootColumns.insert(columnText($0, 1)) }) else { return nil }
-            let orderClause = rootColumns.contains("position") ? "ORDER BY project_id, position ASC" : "ORDER BY project_id"
-            guard scan(db, "SELECT project_id, path FROM project_roots \(orderClause)", { stmt in
-                let pid = columnText(stmt, 0).trimmingCharacters(in: .whitespacesAndNewlines)
-                let path = columnText(stmt, 1).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !pid.isEmpty, !path.isEmpty else { return }
-                rootsByProject[pid, default: []].append(path)
-            }) else { return nil }
+            if rootColumns.contains("project_id") && rootColumns.contains("path") {
+                let orderClause = rootColumns.contains("position") ? "ORDER BY project_id, position ASC" : "ORDER BY project_id"
+                guard scan(db, "SELECT project_id, path FROM project_roots \(orderClause)", { stmt in
+                    let pid = trimmedColumnText(stmt, 0)
+                    let rootPath = trimmedColumnText(stmt, 1)
+                    guard !pid.isEmpty, !rootPath.isEmpty else { return }
+                    rootsByProject[pid, default: []].append(rootPath)
+                }) else { return nil }
+            }
         }
 
         var projects: [String: Project] = [:]
+        projects.reserveCapacity(projectMeta.count + rootsByProject.count)
         for (id, meta) in projectMeta {
             projects[id] = Project(id: id, name: meta.name, position: meta.position, roots: rootsByProject[id] ?? [])
         }
@@ -426,25 +575,26 @@ final class CodexCatalog {
             var columns = Set<String>()
             guard scan(db, "PRAGMA table_info('threads')", { columns.insert(columnText($0, 1)) }) else { return nil }
             if columns.contains("id") && columns.contains("cwd") {
+                threads.reserveCapacity(max(64, threadCapacityHint))
                 let pidExpr = columns.contains("project_id") ? "project_id" : "NULL"
                 let archivedExpr = columns.contains("archived") ? "archived" : "0"
                 let parentExpr = columns.contains("attached_thread_parent_id") ? "attached_thread_parent_id" : "NULL"
                 let updatedExpr = columns.contains("updated_at") ? "updated_at" : "0"
                 let query = "SELECT id, cwd, \(pidExpr), \(archivedExpr), \(parentExpr), \(updatedExpr) FROM threads"
                 guard scan(db, query, { stmt in
-                    let id = columnText(stmt, 0).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let id = trimmedColumnText(stmt, 0)
                     guard !id.isEmpty else { return }
-                    let cwd = columnText(stmt, 1).trimmingCharacters(in: .whitespacesAndNewlines)
-                    let pid = columnText(stmt, 2).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cwd = trimmedColumnText(stmt, 1)
+                    let pid = trimmedColumnText(stmt, 2)
                     let archived = sqlite3_column_int(stmt, 3) != 0
-                    let parent = columnText(stmt, 4).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let attached = columnHasNonWhitespace(stmt, 4)
                     let updated = sqlite3_column_double(stmt, 5)
                     threads[id] = StateThread(
                         id: id,
                         cwd: cwd,
                         projectId: pid.isEmpty ? nil : pid,
                         archived: archived,
-                        attachedToParent: !parent.isEmpty,
+                        attachedToParent: attached,
                         updatedAt: updated
                     )
                 }) else { return nil }
@@ -455,18 +605,20 @@ final class CodexCatalog {
     }
 
     private static func readGlobalState(
-        codexHome: URL,
-        sqliteURL: URL,
+        codexHomePath: String,
+        sqlitePath: String,
         sqliteExists: Bool,
-        jsonURL: URL,
+        jsonPath: String,
         jsonExists: Bool
     ) -> (localProjects: [String: Project], legacyMap: [String: String], assignments: [String: String], projectless: Set<String>)? {
         var rawValues: [String: Any] = [:]
         var sqliteHasSettings = false
 
         if sqliteExists {
-            guard let db = openReadOnly(sqliteURL) else { return nil }
+            guard let db = openReadOnly(path: sqlitePath) else { return nil }
             defer { sqlite3_close(db) }
+            let inTx = sqlite3_exec(db, "BEGIN", nil, nil, nil) == SQLITE_OK
+            defer { if inTx { _ = sqlite3_exec(db, "END", nil, nil, nil) } }
             guard let tables = existingTables(in: db) else { return nil }
             if tables.contains("settings") {
                 let query = """
@@ -476,8 +628,11 @@ final class CodexCatalog {
                 """
                 guard scan(db, query, { stmt in
                     let key = columnText(stmt, 0)
-                    let val = columnText(stmt, 1)
-                    if let obj = try? JSONSerialization.jsonObject(with: Data(val.utf8)) {
+                    guard let ptr = sqlite3_column_text(stmt, 1) else { return }
+                    let len = Int(sqlite3_column_bytes(stmt, 1))
+                    guard len > 0 else { return }
+                    let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: ptr), count: len, deallocator: .none)
+                    if let obj = try? JSONSerialization.jsonObject(with: data) {
                         rawValues[key] = obj
                     }
                 }) else {
@@ -488,9 +643,12 @@ final class CodexCatalog {
         }
 
         // Fall back to legacy JSON only when SQLite global state does not exist or lacks a settings table.
-        if !sqliteHasSettings && jsonExists,
-           let data = try? Data(contentsOf: jsonURL),
-           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        if !sqliteHasSettings && jsonExists {
+            guard let loaded = try? GravdexPaths.readFileWithStamp(path: jsonPath),
+                  let root = try? JSONSerialization.jsonObject(with: loaded.data) as? [String: Any] else {
+                // Return nil on transient read or partial-write JSON failure so we do not cache empty state.
+                return nil
+            }
             for key in ["local-projects", "thread-project-assignments", "projectless-thread-ids", "app-server-project-id-by-legacy-project-id-by-host"] {
                 if rawValues[key] == nil, let v = root[key] { rawValues[key] = v }
             }
@@ -502,8 +660,8 @@ final class CodexCatalog {
                 guard let obj = value as? [String: Any] else { continue }
                 let id = ((obj["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? key
                 let name = (obj["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let roots = ((obj["rootPaths"] as? [String]) ?? [])
-                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                let roots = ((obj["rootPaths"] as? [Any]) ?? [])
+                    .compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
                     .filter { !$0.isEmpty }
                 localProjects[id] = Project(id: id, name: name, position: Int.max, roots: roots)
             }
@@ -512,14 +670,15 @@ final class CodexCatalog {
         var legacyMap: [String: String] = [:]
         if let byHost = rawValues["app-server-project-id-by-legacy-project-id-by-host"] as? [String: Any] {
             let exactHostKeys = Set([
-                "local:" + codexHome.path,
-                "local:" + GravdexFmt.normPath(codexHome.path),
+                "local:" + codexHomePath,
+                "local:" + GravdexFmt.normPath(codexHomePath),
             ])
             let matchingHosts = byHost.keys.filter { exactHostKeys.contains($0) }.sorted()
             let fallbackLocalHosts = byHost.keys.filter { $0.hasPrefix("local:") && !exactHostKeys.contains($0) }.sorted()
             for hostKey in matchingHosts + fallbackLocalHosts {
-                guard let hostMap = byHost[hostKey] as? [String: String] else { continue }
-                for (legacyId, appId) in hostMap where !legacyId.isEmpty && !appId.isEmpty {
+                guard let hostMap = byHost[hostKey] as? [String: Any] else { continue }
+                for (legacyId, rawAppId) in hostMap {
+                    guard let appId = rawAppId as? String, !legacyId.isEmpty, !appId.isEmpty else { continue }
                     if legacyMap[legacyId] == nil { legacyMap[legacyId] = appId }
                 }
             }
@@ -542,10 +701,12 @@ final class CodexCatalog {
         }
 
         var projectless = Set<String>()
-        if let list = rawValues["projectless-thread-ids"] as? [String] {
-            for tid in list {
-                let clean = tid.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !clean.isEmpty { projectless.insert(clean) }
+        if let list = rawValues["projectless-thread-ids"] as? [Any] {
+            for item in list {
+                if let tid = item as? String {
+                    let clean = tid.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty { projectless.insert(clean) }
+                }
             }
         }
 
