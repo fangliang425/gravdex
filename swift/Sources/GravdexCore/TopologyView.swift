@@ -31,7 +31,7 @@ enum MarkdownInlineCache {
     private static func hasMarkdownSyntax(_ text: String) -> Bool {
         for byte in text.utf8 {
             switch byte {
-            case 42, 95, 96, 91, 126, 92, 60: // * _ ` [ ~ \ <
+            case 38, 42, 60, 91, 92, 95, 96, 126: // & * < [ \ _ ` ~
                 return true
             default:
                 continue

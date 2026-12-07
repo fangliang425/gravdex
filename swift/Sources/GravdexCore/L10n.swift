@@ -20,6 +20,7 @@ public enum AppLanguage: String, CaseIterable, Equatable, Sendable {
 
 public enum GravdexL10n {
     private static let state = OSAllocatedUnfairLock<AppLanguage?>(initialState: nil)
+    private static let persistLock = NSLock()
 
     /// Current active UI language, cached in memory after first resolution for lock-fast background reads.
     public static var current: AppLanguage {
@@ -40,8 +41,8 @@ public enum GravdexL10n {
     }
 
     public static func setCurrent(_ lang: AppLanguage, persist: Bool = true, defaults: UserDefaults = .standard) {
-        state.withLockUnchecked { cached in
-            cached = lang
+        persistLock.withLock {
+            state.withLock { $0 = lang }
             if persist {
                 defaults.set(lang.rawValue, forKey: GravdexMeta.languagePrefKey)
             }

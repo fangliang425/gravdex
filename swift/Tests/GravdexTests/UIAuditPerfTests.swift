@@ -61,12 +61,25 @@ struct UIAuditPerfTests {
         group.wait()
 
         // Final serialized write must match both in-memory cache and persisted defaults.
+        // Also verify reading GravdexL10n.current inside a synchronous UserDefaults.didChangeNotification observer never traps.
+        var observedDuringNotify: AppLanguage?
+        let token = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: isolated,
+            queue: nil
+        ) { _ in
+            observedDuringNotify = GravdexL10n.current
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+
         GravdexL10n.setCurrent(.en, persist: true, defaults: isolated)
         #expect(GravdexL10n.current == .en)
         #expect(GravdexL10n.storedOrSystem(defaults: isolated) == .en)
+        #expect(observedDuringNotify == .en)
         GravdexL10n.setCurrent(.zh, persist: true, defaults: isolated)
         #expect(GravdexL10n.current == .zh)
         #expect(GravdexL10n.storedOrSystem(defaults: isolated) == .zh)
+        #expect(observedDuringNotify == .zh)
     }
 
     // MARK: - CLI Subcommand Regression Tests
@@ -396,6 +409,8 @@ struct UIAuditPerfTests {
         let md = MarkdownInlineCache.attributed(for: "Hello **world** `code`")
         #expect(String(md.characters) == "Hello world code")
         #expect(MarkdownInlineCache.attributed(for: "Hello **world** `code`") == md)
+        let entities = MarkdownInlineCache.attributed(for: "A &amp; B &#39;ok&#39;")
+        #expect(String(entities.characters) == "A & B 'ok'")
 
         PlainPreviewCache.reset()
         #expect(PlainPreviewCache.preview(for: "**Done** `ok`") == "Done ok")
