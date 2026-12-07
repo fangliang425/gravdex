@@ -11,17 +11,19 @@ jobs:
   swift-tests:
     name: Swift Tests (macOS)
     runs-on: macos-15
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
       - name: Show Swift version
         run: swift --version
       - name: Run SwiftPM test suite
         working-directory: swift
-        run: swift test
+        run: script -q /dev/null swift test
 
   build-app-bundle:
     name: Build & Verify Gravdex.app (macOS)
     runs-on: macos-15
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
       - name: Build Gravdex.app bundle
