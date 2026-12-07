@@ -1,6 +1,31 @@
 // Gravdex — Pure Swift Data Models, Helpers & Secret Redaction
 
 import Foundation
+import os
+
+// Lightweight non-movable os_unfair_lock wrapper for hot-path synchronization.
+final class UnfairLock: @unchecked Sendable {
+    private let raw: UnsafeMutablePointer<os_unfair_lock>
+
+    init() {
+        raw = .allocate(capacity: 1)
+        raw.initialize(to: os_unfair_lock())
+    }
+
+    deinit {
+        raw.deinitialize(count: 1)
+        raw.deallocate()
+    }
+
+    @inline(__always) func lock() { os_unfair_lock_lock(raw) }
+    @inline(__always) func unlock() { os_unfair_lock_unlock(raw) }
+
+    @inline(__always) func withLock<T>(_ body: () throws -> T) rethrows -> T {
+        os_unfair_lock_lock(raw)
+        defer { os_unfair_lock_unlock(raw) }
+        return try body()
+    }
+}
 
 public enum GravdexMeta {
     static var supportsUserNotifications: Bool { Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil }
@@ -62,17 +87,21 @@ enum GravdexFmt {
     }
 
     private static let tableDivider = try! NSRegularExpression(pattern: #"\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+\|?"#)
+    private static let standalonePipe = try! NSRegularExpression(pattern: #"(?<!\S)\|(?!\S)"#)
 
     static func plainPreview(_ input: String) -> String {
+        guard !input.isEmpty else { return "" }
         var text = input
-        if text.contains("|") {
+        if text.utf8.contains(124) {
             let ns = text as NSString
             if let divider = tableDivider.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) {
-                let before = ns.substring(to: divider.range.location).trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawBefore = ns.substring(to: divider.range.location)
+                let before = rawBefore.trimmingCharacters(in: .whitespacesAndNewlines)
+                let hadTrailingNewline = rawBefore.reversed().prefix(while: \.isWhitespace).contains(where: \.isNewline)
                 let prefix: String?
                 if let newline = before.lastIndex(where: \.isNewline) {
                     prefix = String(before[..<newline]).nonempty
-                } else if !ns.substring(to: divider.range.location).hasSuffix("\n"),
+                } else if !hadTrailingNewline,
                           let pipe = before.firstIndex(of: "|") {
                     // The engine can send a preview with the whole table on one line.
                     prefix = String(before[..<pipe]).nonempty
@@ -85,113 +114,349 @@ enum GravdexFmt {
                         .replacingOccurrences(of: "|", with: " ")
                 }
             }
-            text = text.replacingOccurrences(of: #"(?<!\S)\|(?!\S)"#, with: " ", options: .regularExpression)
+            if text.utf8.contains(124) {
+                let nsText = text as NSString
+                text = standalonePipe.stringByReplacingMatches(in: text, options: [], range: NSRange(location: 0, length: nsText.length), withTemplate: " ")
+            }
         }
+        let hasMarkdownMarker: Bool = text.utf8.withContiguousStorageIfAvailable { buf in
+            guard let base = buf.baseAddress else { return false }
+            var i = 0
+            let n = buf.count
+            while i < n {
+                let b = base[i]
+                if b == 91 || b == 42 || b == 95 || b == 96 { return true }
+                i &+= 1
+            }
+            return false
+        } ?? text.utf8.contains(where: { $0 == 91 || $0 == 42 || $0 == 95 || $0 == 96 })
         let plain: String
-        if text.contains(where: { "[*_`".contains($0) }),
+        if hasMarkdownMarker,
            let parsed = try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
             plain = String(parsed.characters)
         } else {
             plain = text
         }
-        return plain.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return collapseWhitespace(plain)
+    }
+
+    private static func collapseWhitespace(_ s: String) -> String {
+        if case let .some(.some(fast)) = s.utf8.withContiguousStorageIfAvailable({ buf -> String? in
+            guard let base = buf.baseAddress else { return "" }
+            let n = buf.count
+            if n == 0 { return "" }
+            // Fast scan: check if string is pure ASCII and already collapsed.
+            var needsRewrite = false
+            var inSpace = true
+            var i = 0
+            while i < n {
+                let b = base[i]
+                if b >= 128 { return nil }
+                if b == 32 {
+                    if inSpace { needsRewrite = true }
+                    inSpace = true
+                } else if b >= 9 && b <= 13 {
+                    needsRewrite = true
+                    inSpace = true
+                } else {
+                    inSpace = false
+                }
+                i &+= 1
+            }
+            if inSpace { needsRewrite = true }
+            if !needsRewrite { return s }
+            var out: [UInt8] = []
+            out.reserveCapacity(n)
+            var pendingSpace = false
+            var started = false
+            i = 0
+            while i < n {
+                let b = base[i]
+                if b == 32 || (b >= 9 && b <= 13) {
+                    if started { pendingSpace = true }
+                } else {
+                    if pendingSpace {
+                        out.append(32)
+                        pendingSpace = false
+                    }
+                    out.append(b)
+                    started = true
+                }
+                i &+= 1
+            }
+            return String(decoding: out, as: UTF8.self)
+        }) {
+            return fast
+        }
+        return s.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
     static func stableID(_ data: Data) -> String {
-        String(data.reduce(UInt64(14695981039346656037)) { ($0 ^ UInt64($1)) &* 1099511628211 }, radix: 16)
+        let hash: UInt64 = data.withUnsafeBytes { raw in
+            var h: UInt64 = 14695981039346656037
+            if let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) {
+                let count = raw.count
+                var i = 0
+                let limit4 = count &- 3
+                while i < limit4 {
+                    h = (h ^ UInt64(base[i])) &* 1099511628211
+                    h = (h ^ UInt64(base[i &+ 1])) &* 1099511628211
+                    h = (h ^ UInt64(base[i &+ 2])) &* 1099511628211
+                    h = (h ^ UInt64(base[i &+ 3])) &* 1099511628211
+                    i &+= 4
+                }
+                while i < count {
+                    h = (h ^ UInt64(base[i])) &* 1099511628211
+                    i &+= 1
+                }
+            }
+            return h
+        }
+        return String(hash, radix: 16)
     }
 
-    private static func formatted(_ date: Date, _ format: String) -> String {
-        var seconds = time_t(floor(date.timeIntervalSince1970))
-        var local = tm()
-        localtime_r(&seconds, &local)
-        return withUnsafeTemporaryAllocation(of: CChar.self, capacity: 40) { buffer in
-            _ = strftime(buffer.baseAddress!, buffer.count, format, &local)
-            return String(cString: buffer.baseAddress!)
-        }
+    @inline(__always)
+    private static func digit(_ value: Int) -> UInt8 {
+        UInt8(truncatingIfNeeded: 48 &+ value)
+    }
+
+    private static func formatHMS(hour: Int, minute: Int, second: Int) -> String {
+        var bytes: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            digit(hour / 10), digit(hour % 10), 58,
+            digit(minute / 10), digit(minute % 10), 58,
+            digit(second / 10), digit(second % 10)
+        )
+        return withUnsafeBytes(of: &bytes) { String(decoding: $0, as: UTF8.self) }
+    }
+
+    private static func formatYMD(year: Int, month: Int, day: Int) -> String {
+        let y = max(0, min(9999, year))
+        var bytes: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            digit(y / 1000), digit((y / 100) % 10), digit((y / 10) % 10), digit(y % 10), 45,
+            digit(month / 10), digit(month % 10), 45,
+            digit(day / 10), digit(day % 10)
+        )
+        return withUnsafeBytes(of: &bytes) { String(decoding: $0, as: UTF8.self) }
     }
 
     static func nowISO() -> String {
-        let raw = formatted(Date(), "%Y-%m-%dT%H:%M:%S%z")
-        return String(raw.dropLast(2)) + ":" + raw.suffix(2)
+        var seconds = time_t(floor(Date().timeIntervalSince1970))
+        var local = tm()
+        localtime_r(&seconds, &local)
+        let y = max(0, min(9999, Int(local.tm_year) + 1900))
+        let mon = Int(local.tm_mon) + 1
+        let day = Int(local.tm_mday)
+        let hr = Int(local.tm_hour)
+        let min = Int(local.tm_min)
+        let sec = Int(local.tm_sec)
+        let gmtoff = Int(local.tm_gmtoff)
+        let sign: UInt8 = gmtoff < 0 ? 45 : 43
+        let absOff = abs(gmtoff)
+        let offH = absOff / 3600
+        let offM = (absOff % 3600) / 60
+        var bytes: (
+            UInt8, UInt8, UInt8, UInt8, UInt8,
+            UInt8, UInt8, UInt8,
+            UInt8, UInt8, UInt8,
+            UInt8, UInt8, UInt8,
+            UInt8, UInt8, UInt8,
+            UInt8, UInt8, UInt8,
+            UInt8, UInt8, UInt8,
+            UInt8, UInt8
+        ) = (
+            digit(y / 1000), digit((y / 100) % 10), digit((y / 10) % 10), digit(y % 10), 45,
+            digit(mon / 10), digit(mon % 10), 45,
+            digit(day / 10), digit(day % 10), 84,
+            digit(hr / 10), digit(hr % 10), 58,
+            digit(min / 10), digit(min % 10), 58,
+            digit(sec / 10), digit(sec % 10), sign,
+            digit(offH / 10), digit(offH % 10), 58,
+            digit(offM / 10), digit(offM % 10)
+        )
+        return withUnsafeBytes(of: &bytes) { String(decoding: $0, as: UTF8.self) }
     }
 
-    static func todayString(_ date: Date = Date()) -> String { formatted(date, "%Y-%m-%d") }
+    static func todayString(_ date: Date = Date()) -> String {
+        var seconds = time_t(floor(date.timeIntervalSince1970))
+        var local = tm()
+        localtime_r(&seconds, &local)
+        return formatYMD(year: Int(local.tm_year) + 1900, month: Int(local.tm_mon) + 1, day: Int(local.tm_mday))
+    }
 
-    private static let clockLock = NSLock()
+    private static let clockRawLock: UnsafeMutablePointer<os_unfair_lock> = {
+        let ptr = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
+        ptr.initialize(to: os_unfair_lock())
+        return ptr
+    }()
+    private static var lastClockKey = ""
+    private static var lastClockVal: String?
     private static var clocks: [String: String] = [:]
-    private static let dateLock = NSLock()
-    private static var dates: [String: Date] = [:]
 
     static func clockTime(_ iso: String) -> String {
-        if let hit = clockLock.withLock({ clocks[iso] }) { return hit }
-        guard let date = parseISO(iso) else { return iso.count >= 19 ? String(iso.dropFirst(11).prefix(8)) : iso }
-        let value = formatted(date, "%H:%M:%S")
-        clockLock.withLock {
-            if clocks.count >= 1024 { clocks.removeAll(keepingCapacity: true) }
-            clocks[iso] = value
+        os_unfair_lock_lock(clockRawLock)
+        if let hit = lastClockVal, iso == lastClockKey {
+            os_unfair_lock_unlock(clockRawLock)
+            return hit
         }
+        if let hit = clocks[iso] {
+            lastClockKey = iso
+            lastClockVal = hit
+            os_unfair_lock_unlock(clockRawLock)
+            return hit
+        }
+        os_unfair_lock_unlock(clockRawLock)
+
+        guard let date = parseISO(iso) else { return iso.count >= 19 ? String(iso.dropFirst(11).prefix(8)) : iso }
+        var seconds = time_t(floor(date.timeIntervalSince1970))
+        var local = tm()
+        localtime_r(&seconds, &local)
+        let value = formatHMS(hour: Int(local.tm_hour), minute: Int(local.tm_min), second: Int(local.tm_sec))
+
+        os_unfair_lock_lock(clockRawLock)
+        if clocks.count >= 1024 { clocks.removeAll(keepingCapacity: true) }
+        clocks[iso] = value
+        lastClockKey = iso
+        lastClockVal = value
+        os_unfair_lock_unlock(clockRawLock)
         return value
     }
 
-    static func parseISO(_ raw: String) -> Date? {
-        if let hit = dateLock.withLock({ dates[raw] }) { return hit }
-        var it = raw.utf8.makeIterator()
-        func number(_ count: Int) -> Int? {
-            var value = 0
-            for _ in 0..<count {
-                guard let byte = it.next(), (48...57).contains(byte) else { return nil }
-                value = value * 10 + Int(byte - 48)
-            }
-            return value
+    private static func parseISOBytes(_ base: UnsafePointer<UInt8>, count n: Int) -> Date? {
+        guard n >= 20 else { return nil }
+        guard base[4] == 45 && base[7] == 45 && (base[10] == 84 || base[10] == 116)
+                && base[13] == 58 && base[16] == 58 else { return nil }
+        let d0 = Int(base[0]) &- 48, d1 = Int(base[1]) &- 48, d2 = Int(base[2]) &- 48, d3 = Int(base[3]) &- 48
+        let m0 = Int(base[5]) &- 48, m1 = Int(base[6]) &- 48
+        let day0 = Int(base[8]) &- 48, day1 = Int(base[9]) &- 48
+        let h0 = Int(base[11]) &- 48, h1 = Int(base[12]) &- 48
+        let min0 = Int(base[14]) &- 48, min1 = Int(base[15]) &- 48
+        let s0 = Int(base[17]) &- 48, s1 = Int(base[18]) &- 48
+        guard (d0 | d1 | d2 | d3 | m0 | m1 | day0 | day1 | h0 | h1 | min0 | min1 | s0 | s1) >= 0,
+              d0 <= 9 && d1 <= 9 && d2 <= 9 && d3 <= 9 && m0 <= 9 && m1 <= 9
+                && day0 <= 9 && day1 <= 9 && h0 <= 9 && h1 <= 9
+                && min0 <= 9 && min1 <= 9 && s0 <= 9 && s1 <= 9 else { return nil }
+        let year = ((d0 &* 10 &+ d1) &* 10 &+ d2) &* 10 &+ d3
+        let month = m0 &* 10 &+ m1
+        guard month >= 1 && month <= 12 else { return nil }
+        let day = day0 &* 10 &+ day1
+        let maxDay: Int
+        if month == 2 {
+            maxDay = ((year & 3) == 0 && (year % 100 != 0 || year % 400 == 0)) ? 29 : 28
+        } else if month == 4 || month == 6 || month == 9 || month == 11 {
+            maxDay = 30
+        } else {
+            maxDay = 31
         }
-        guard let year = number(4), it.next() == 45, let month = number(2), (1...12).contains(month),
-              it.next() == 45, let day = number(2), (1...31).contains(day), it.next() == 84,
-              let hour = number(2), hour < 24, it.next() == 58, let minute = number(2), minute < 60,
-              it.next() == 58, let second = number(2), second < 60 else { return nil }
-        var zone = it.next()
+        guard day >= 1 && day <= maxDay else { return nil }
+        let hour = h0 &* 10 &+ h1
+        let minute = min0 &* 10 &+ min1
+        let second = s0 &* 10 &+ s1
+        guard hour < 24 && minute < 60 && second < 60 else { return nil }
+
+        var i = 19
         var fraction = 0.0
-        if zone == 46 {
-            var scale = 0.1
-            zone = it.next()
-            guard let byte = zone, (48...57).contains(byte) else { return nil }
-            while let b = zone, (48...57).contains(b) {
-                fraction += Double(b - 48) * scale
-                scale *= 0.1
-                zone = it.next()
+        if base[i] == 46 {
+            i &+= 1
+            guard i < n else { return nil }
+            let first = Int(base[i]) &- 48
+            guard first >= 0 && first <= 9 else { return nil }
+            var fracNum = first
+            var fracDiv = 10
+            i &+= 1
+            while i < n {
+                let d = Int(base[i]) &- 48
+                if d < 0 || d > 9 { break }
+                if fracDiv < 1_000_000_000 {
+                    fracNum = fracNum &* 10 &+ d
+                    fracDiv = fracDiv &* 10
+                }
+                i &+= 1
+            }
+            fraction = Double(fracNum) / Double(fracDiv)
+        }
+        guard i < n else { return nil }
+        var offset = 0
+        let zone = base[i]
+        if zone == 90 || zone == 122 {
+            i &+= 1
+        } else if zone == 43 || zone == 45 {
+            i &+= 1
+            guard i &+ 2 <= n else { return nil }
+            let th0 = Int(base[i]) &- 48, th1 = Int(base[i &+ 1]) &- 48
+            guard (th0 | th1) >= 0 && th0 <= 9 && th1 <= 9 else { return nil }
+            let tzH = th0 &* 10 &+ th1
+            guard tzH <= 23 else { return nil }
+            i &+= 2
+            if i < n && base[i] == 58 { i &+= 1 }
+            guard i &+ 2 <= n else { return nil }
+            let tm0 = Int(base[i]) &- 48, tm1 = Int(base[i &+ 1]) &- 48
+            guard (tm0 | tm1) >= 0 && tm0 <= 9 && tm1 <= 9 else { return nil }
+            let tzM = tm0 &* 10 &+ tm1
+            guard tzM < 60 else { return nil }
+            i &+= 2
+            offset = (tzH &* 3600 &+ tzM &* 60) &* (zone == 45 ? -1 : 1)
+        } else {
+            return nil
+        }
+        guard i == n else { return nil }
+
+        // Howard Hinnant proleptic Gregorian days-from-civil algorithm (zero libc/mutex overhead).
+        let y = month <= 2 ? year &- 1 : year
+        let era = (y >= 0 ? y : y &- 399) / 400
+        let yoe = y &- era &* 400
+        let doy = (153 &* (month &+ (month > 2 ? -3 : 9)) &+ 2) / 5 &+ day &- 1
+        let doe = yoe &* 365 &+ yoe / 4 &- yoe / 100 &+ doy
+        let days = era &* 146097 &+ doe &- 719468
+        let epoch = days &* 86400 &+ hour &* 3600 &+ minute &* 60 &+ second &- offset
+        return Date(timeIntervalSince1970: Double(epoch) + fraction)
+    }
+
+    private static let dateRawLock: UnsafeMutablePointer<os_unfair_lock> = {
+        let ptr = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
+        ptr.initialize(to: os_unfair_lock())
+        return ptr
+    }()
+    private static var lastISOKey = ""
+    private static var lastISODate: Date?
+
+    static func parseISO(_ raw: String) -> Date? {
+        os_unfair_lock_lock(dateRawLock)
+        if let hit = lastISODate, raw == lastISOKey {
+            os_unfair_lock_unlock(dateRawLock)
+            return hit
+        }
+        os_unfair_lock_unlock(dateRawLock)
+
+        let parsed: Date?
+        if let result = raw.utf8.withContiguousStorageIfAvailable({ buf -> Date? in
+            guard let base = buf.baseAddress else { return nil }
+            return parseISOBytes(base, count: buf.count)
+        }) {
+            parsed = result
+        } else {
+            let bytes = Array(raw.utf8)
+            parsed = bytes.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return nil }
+                return parseISOBytes(base, count: buf.count)
             }
         }
-        var offset = 0
-        if zone != 90 {
-            guard zone == 43 || zone == 45, let h = number(2), h <= 23 else { return nil }
-            var peek = it
-            if peek.next() == 58 { it = peek }
-            guard let m = number(2), m < 60 else { return nil }
-            offset = (h * 3600 + m * 60) * (zone == 45 ? -1 : 1)
+        if let parsed {
+            os_unfair_lock_lock(dateRawLock)
+            lastISOKey = raw
+            lastISODate = parsed
+            os_unfair_lock_unlock(dateRawLock)
         }
-        guard it.next() == nil else { return nil }
-        var utc = tm()
-        utc.tm_year = Int32(year - 1900)
-        utc.tm_mon = Int32(month - 1)
-        utc.tm_mday = Int32(day)
-        utc.tm_hour = Int32(hour)
-        utc.tm_min = Int32(minute)
-        utc.tm_sec = Int32(second)
-        let epoch = timegm(&utc)
-        guard utc.tm_mday == day else { return nil }
-        let date = Date(timeIntervalSince1970: Double(epoch - offset) + fraction)
-        dateLock.withLock {
-            if dates.count >= 1024 { dates.removeAll(keepingCapacity: true) }
-            dates[raw] = date
-        }
-        return date
+        return parsed
     }
 
     static func duration(_ ms: Int) -> String {
         let clamped = max(0, ms)
         if clamped < 1000 { return "\(clamped)ms" }
         let sec = Double(clamped) / 1000.0
-        if sec < 60 { return String(format: "%.1fs", sec) }
+        if sec < 60 {
+            let tenths = Int((sec * 10.0).rounded(.toNearestOrEven))
+            return "\(tenths / 10).\(tenths % 10)s"
+        }
         let totalSec = Int(sec)
         let m = totalSec / 60
         let s = totalSec % 60
@@ -222,7 +487,7 @@ enum GravdexFmt {
 
     static func relativeTime(iso: String?, epoch: Double? = nil, lang: AppLanguage = GravdexL10n.current) -> String {
         var ts: TimeInterval? = nil
-        if let e = epoch, e > 0 {
+        if let e = epoch, e.isFinite, e > 0 {
             ts = e > 1e12 ? e / 1000.0 : e
         } else if let s = iso, let d = parseISO(s) {
             ts = d.timeIntervalSince1970
@@ -236,7 +501,7 @@ enum GravdexFmt {
     }
 
     static func resetCountdown(_ resetsAt: Double?, lang: AppLanguage = GravdexL10n.current) -> String {
-        guard let r = resetsAt, r > 0 else { return "—" }
+        guard let r = resetsAt, r.isFinite, r > 0 else { return "—" }
         let target = r > 1e12 ? r / 1000.0 : r
         let diff = nonnegativeInt(target - Date().timeIntervalSince1970)
         if diff <= 0 { return GravdexL10n.text("即将重置", "Resetting soon", lang: lang) }
@@ -257,12 +522,20 @@ enum GravdexFmt {
     }
 
     static func projectName(_ path: String, lang: AppLanguage = GravdexL10n.current) -> String {
-        let path = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        if path.isEmpty { return GravdexL10n.text("通用", "General", lang: lang) }
-        return URL(fileURLWithPath: path).lastPathComponent
+        guard let clean = path.nonempty else { return GravdexL10n.text("通用", "General", lang: lang) }
+        var end = clean.endIndex
+        while end > clean.startIndex && clean[clean.index(before: end)] == "/" {
+            end = clean.index(before: end)
+        }
+        if end == clean.startIndex { return "/" }
+        let trimmed = clean[..<end]
+        if let slash = trimmed.lastIndex(of: "/") {
+            return String(trimmed[trimmed.index(after: slash)...])
+        }
+        return String(trimmed)
     }
 
-    private static let pathLock = NSLock()
+    private static let pathLock = UnfairLock()
     private static var paths: [String: (dev_t, ino_t, String)] = [:]
 
     private static let excludedProjects: Set<String> = {
@@ -272,25 +545,55 @@ enum GravdexFmt {
     }()
     private static var projectPaths: [String: (device: dev_t, inode: ino_t, canonical: String, allowed: Bool)] = [:]
 
+    private static let orcaProbeBytes: [UInt8] = Array("orca-agent-check".utf8)
+
+    private static func containsOrcaProbe(_ s: String) -> Bool {
+        if let hit = s.utf8.withContiguousStorageIfAvailable({ buf -> Bool in
+            guard buf.count >= 16, let base = buf.baseAddress else { return false }
+            return orcaProbeBytes.withUnsafeBytes { needle in
+                Darwin.memmem(base, buf.count, needle.baseAddress, needle.count) != nil
+            }
+        }) {
+            return hit
+        }
+        return s.contains("orca-agent-check")
+    }
+
     static func isProjectDirectory(_ path: String) -> Bool { normalizedProjectDirectory(path) != nil }
 
     static func normalizedProjectDirectory(_ path: String) -> String? {
-        let raw = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard raw.hasPrefix("/") || raw.hasPrefix("~/"), !raw.contains("orca-agent-check") else { return nil }
-        let expanded = raw.hasPrefix("~") ? (raw as NSString).expandingTildeInPath : raw
+        guard let raw = path.nonempty else { return nil }
+        let firstByte = raw.utf8.first
+        guard firstByte == 47 || (firstByte == 126 && raw.hasPrefix("~/")),
+              !containsOrcaProbe(raw) else { return nil }
+        let expanded = firstByte == 126 ? (raw as NSString).expandingTildeInPath : raw
         var info = stat()
-        guard stat(expanded, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else {
+        guard lstat(expanded, &info) == 0 else {
             _ = pathLock.withLock { projectPaths.removeValue(forKey: expanded) }
             return nil
         }
+        let isSymlink = (info.st_mode & S_IFMT) == S_IFLNK
+        if isSymlink {
+            guard stat(expanded, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else {
+                _ = pathLock.withLock { projectPaths.removeValue(forKey: expanded) }
+                return nil
+            }
+        } else if (info.st_mode & S_IFMT) != S_IFDIR {
+            _ = pathLock.withLock { projectPaths.removeValue(forKey: expanded) }
+            return nil
+        }
+
         if let hit = pathLock.withLock({ projectPaths[expanded] }), hit.device == info.st_dev && hit.inode == info.st_ino {
+            if !isSymlink && hit.canonical == expanded {
+                return hit.allowed ? hit.canonical : nil
+            }
             var target = stat()
-            if hit.canonical == expanded || (lstat(hit.canonical, &target) == 0 && target.st_dev == hit.device && target.st_ino == hit.inode) {
+            if lstat(hit.canonical, &target) == 0 && target.st_dev == hit.device && target.st_ino == hit.inode {
                 return hit.allowed ? hit.canonical : nil
             }
         }
         let canonical = normPath(expanded)
-        let allowed = !excludedProjects.contains(canonical) && !canonical.contains("orca-agent-check")
+        let allowed = !excludedProjects.contains(canonical) && !containsOrcaProbe(canonical)
         pathLock.withLock {
             if projectPaths.count >= 2048 { projectPaths.removeAll(keepingCapacity: true) }
             projectPaths[expanded] = (info.st_dev, info.st_ino, canonical, allowed)
@@ -299,30 +602,45 @@ enum GravdexFmt {
     }
 
     static func normPath(_ path: String) -> String {
-        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return "" }
-        let expanded = (trimmed as NSString).expandingTildeInPath
+        guard let trimmed = path.nonempty else { return "" }
+        let expanded = trimmed.utf8.first == 126 ? (trimmed as NSString).expandingTildeInPath : trimmed
         var info = stat()
-        let exists = stat(expanded, &info) == 0
-        if exists, let hit = pathLock.withLock({ paths[expanded] }), hit.0 == info.st_dev && hit.1 == info.st_ino {
-            var canonical = stat()
-            if lstat(hit.2, &canonical) == 0 && canonical.st_dev == hit.0 && canonical.st_ino == hit.1 { return hit.2 }
+        var exists = false
+        if lstat(expanded, &info) == 0 {
+            let isSymlink = (info.st_mode & S_IFMT) == S_IFLNK
+            if isSymlink {
+                exists = stat(expanded, &info) == 0
+            } else {
+                exists = true
+            }
+            if exists, let hit = pathLock.withLock({ paths[expanded] }), hit.0 == info.st_dev && hit.1 == info.st_ino {
+                if !isSymlink && hit.2 == expanded { return hit.2 }
+                var canonical = stat()
+                if lstat(hit.2, &canonical) == 0 && canonical.st_dev == hit.0 && canonical.st_ino == hit.1 { return hit.2 }
+            }
         }
         guard let resolved = realpath(expanded, nil) else {
-            // realpath(3) requires an existing leaf. Resolve the parent of a future file as well.
-            var ancestor = URL(fileURLWithPath: expanded)
+            // realpath(3) requires an existing leaf. Walk path components upward
+            // strictly by length (avoiding URL.deleteLastPathComponent which loops on "..").
+            let absolute = expanded.utf8.first == 47
+                ? expanded
+                : FileManager.default.currentDirectoryPath + "/" + expanded
+            var components = absolute.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
             var suffix: [String] = []
-            while !ancestor.path.isEmpty && ancestor.path != "/" {
-                suffix.append(ancestor.lastPathComponent)
-                ancestor.deleteLastPathComponent()
-                if let prefix = realpath(ancestor.path, nil) {
+            while !components.isEmpty {
+                suffix.append(components.removeLast())
+                let candidate = components.isEmpty ? "/" : "/" + components.joined(separator: "/")
+                if let prefix = realpath(candidate, nil) {
                     defer { free(prefix) }
-                    var parts = String(cString: prefix).split(separator: "/").map(String.init)
+                    var parts = String(cString: prefix).split(separator: "/", omittingEmptySubsequences: true).map(String.init)
                     for component in suffix.reversed() {
-                        if component == ".." { if !parts.isEmpty { parts.removeLast() } }
-                        else if component != "." { parts.append(component) }
+                        if component == ".." {
+                            if !parts.isEmpty { parts.removeLast() }
+                        } else if component != "." {
+                            parts.append(component)
+                        }
                     }
-                    return "/" + parts.joined(separator: "/")
+                    return parts.isEmpty ? "/" : "/" + parts.joined(separator: "/")
                 }
             }
             return expanded
@@ -338,29 +656,119 @@ enum GravdexFmt {
         return value
     }
 
-    private static let secretPatterns: [NSRegularExpression] = {
-        let pats = [
-            "(?i)(bearer\\s+)[^\\s\"'&;,]+",
-            #"(?i)((?:csrf_token|token|api[_-]?key|secret|password|passwd|authorization|signature)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s&;,]+)"#,
-            #"eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#,
-            #"AKIA[A-Z0-9]{16}"#,
-            #"(?i)(?<=://)[^/@\s]+:[^/@\s]+(?=@)"#,
-            "(?i)sk-[a-z0-9_-]{12,}",
-            "(?i)gh[pousr]_[a-z0-9_]{16,}",
+    private static let secretPatterns: [(regex: NSRegularExpression, template: String)] = {
+        let specs: [(String, String)] = [
+            ("(?i)(bearer\\s+)[^\\s\"'&;,]+", "$1***"),
+            (#"(?i)((?:csrf_token|token|api[_-]?key|secret|password|passwd|authorization|signature)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s&;,]+)"#, "$1***"),
+            (#"eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#, "***"),
+            (#"AKIA[A-Z0-9]{16}"#, "***"),
+            (#"(?i)(?<=://)[^/@\s]+:[^/@\s]+(?=@)"#, "***"),
+            ("(?i)sk-[a-z0-9_-]{12,}", "***"),
+            ("(?i)gh[pousr]_[a-z0-9_]{16,}", "***"),
         ]
-        return pats.compactMap { try? NSRegularExpression(pattern: $0) }
+        return specs.compactMap { pattern, template in
+            (try? NSRegularExpression(pattern: pattern)).map { ($0, template) }
+        }
     }()
+
+    // 256-entry lookup table marking bytes that can trigger any secret pattern:
+    // 1 = punctuation/token trigger (:, =, @, ., -, _, A, e, b/B, t/T, a, s/S, p/P) or non-ASCII (>=128).
+    private static let secretTriggerTable: [UInt8] = {
+        var t = [UInt8](repeating: 0, count: 256)
+        for b in [58, 61, 64, 46, 45, 95, 65, 97, 66, 98, 101, 80, 112, 83, 115, 84, 116] {
+            t[b] = 1
+        }
+        for b in 128..<256 { t[b] = 1 }
+        return t
+    }()
+
+    // Sound UTF-8 trigger pre-filter: returns a bitmask of patterns that could possibly match.
+    private static func secretCandidateMask(_ bytes: UnsafePointer<UInt8>, count n: Int) -> UInt8 {
+        var hasColonOrEq = false
+        var hasAt = false
+        var hasSchemeSep = false
+        var hasNonASCII = false
+        var hasPat1Keyword = false
+        var hasEyJ = false
+        var dotCount = 0
+        var mask: UInt8 = 0
+        secretTriggerTable.withUnsafeBufferPointer { tblBuf in
+            guard let tbl = tblBuf.baseAddress else { return }
+            var i = 0
+            while i < n {
+                let b = bytes[i]
+                if tbl[Int(b)] != 0 {
+                    if b >= 128 {
+                        hasNonASCII = true
+                    } else if b == 58 { // ':'
+                        hasColonOrEq = true
+                        if i &+ 2 < n && bytes[i &+ 1] == 47 && bytes[i &+ 2] == 47 { hasSchemeSep = true }
+                    } else if b == 61 { // '='
+                        hasColonOrEq = true
+                    } else if b == 64 { // '@'
+                        hasAt = true
+                    } else if b == 46 { // '.'
+                        if dotCount < 2 { dotCount &+= 1 }
+                    } else if b == 45 { // '-' -> sk-
+                        if i >= 2 && i &+ 12 < n && (hasNonASCII || ((bytes[i &- 2] | 0x20) == 115 && (bytes[i &- 1] | 0x20) == 107)) {
+                            mask |= 1 << 5
+                        }
+                    } else if b == 95 { // '_' -> gh[pousr]_
+                        if i >= 3 && i &+ 16 < n && (bytes[i &- 3] | 0x20) == 103 && (bytes[i &- 2] | 0x20) == 104 {
+                            mask |= 1 << 6
+                        }
+                    } else if b == 101 { // 'e' -> eyJ
+                        if i &+ 3 < n && bytes[i &+ 1] == 121 && bytes[i &+ 2] == 74 { hasEyJ = true }
+                    } else {
+                        if b == 65 && i &+ 20 <= n && bytes[i &+ 1] == 75 && bytes[i &+ 2] == 73 && bytes[i &+ 3] == 65 {
+                            mask |= 1 << 3
+                        }
+                        let low = b | 0x20
+                        if low == 98 && (mask & 1) == 0 && i &+ 6 < n
+                            && (bytes[i &+ 1] | 0x20) == 101 && (bytes[i &+ 2] | 0x20) == 97
+                            && (bytes[i &+ 3] | 0x20) == 114 && (bytes[i &+ 4] | 0x20) == 101
+                            && (bytes[i &+ 5] | 0x20) == 114 {
+                            mask |= 1 << 0
+                        } else if !hasPat1Keyword && i &+ 3 <= n {
+                            let c1 = bytes[i &+ 1] | 0x20
+                            let c2 = bytes[i &+ 2] | 0x20
+                            if (low == 116 && c1 == 111 && c2 == 107)
+                                || (low == 97 && ((c1 == 112 && c2 == 105) || (c1 == 117 && c2 == 116)))
+                                || (low == 115 && ((c1 == 101 && c2 == 99) || (c1 == 105 && c2 == 103)))
+                                || (low == 112 && c1 == 97 && c2 == 115) {
+                                hasPat1Keyword = true
+                            }
+                        }
+                    }
+                }
+                i &+= 1
+            }
+        }
+        if hasColonOrEq && (hasPat1Keyword || hasNonASCII) { mask |= 1 << 1 }
+        if hasEyJ && dotCount >= 2 { mask |= 1 << 2 }
+        if hasSchemeSep && hasAt { mask |= 1 << 4 }
+        if hasNonASCII && (mask & (1 << 5)) == 0 {
+            var j = 0
+            while j &+ 12 < n {
+                if bytes[j] == 45 { mask |= 1 << 5; break }
+                j &+= 1
+            }
+        }
+        return mask
+    }
 
     static func redactSensitive(_ input: String) -> String {
         guard !input.isEmpty else { return "" }
+        let mask: UInt8 = input.utf8.withContiguousStorageIfAvailable { buf in
+            guard let base = buf.baseAddress else { return 0 }
+            return secretCandidateMask(base, count: buf.count)
+        } ?? 0x7F
+        guard mask != 0 else { return input }
         var out = input
-        for (idx, re) in secretPatterns.enumerated() {
-            let range = NSRange(out.startIndex..., in: out)
-            if idx == 0 || idx == 1 {
-                out = re.stringByReplacingMatches(in: out, options: [], range: range, withTemplate: "$1***")
-            } else {
-                out = re.stringByReplacingMatches(in: out, options: [], range: range, withTemplate: "***")
-            }
+        for (idx, entry) in secretPatterns.enumerated() {
+            guard (mask & (1 << idx)) != 0 else { continue }
+            let ns = out as NSString
+            out = entry.regex.stringByReplacingMatches(in: out, options: [], range: NSRange(location: 0, length: ns.length), withTemplate: entry.template)
         }
         return out
     }
@@ -395,6 +803,7 @@ struct TokenUsage: Codable, Equatable {
         func count(_ camel: String, _ snake: String) -> Int? {
             let value = d[camel] ?? d[snake]
             if let i = value as? Int { return max(0, i) }
+            if let f = value as? Double, f.isFinite { return GravdexFmt.nonnegativeInt(f) }
             if let str = value as? String, let i = Int(str) { return max(0, i) }
             return nil
         }
@@ -786,7 +1195,7 @@ extension JobRecord {
         prompt_preview = try fields.decodeIfPresent(String.self, forKey: .prompt_preview) ?? ""
         progress_note = try fields.decodeIfPresent(String.self, forKey: .progress_note) ?? ""
         struct Legacy: Decodable { struct Result: Decodable { let text: String? }; let result: Result? }
-        summary_text = try fields.decodeIfPresent(String.self, forKey: .summary_text) ?? Legacy(from: decoder).result?.text ?? ""
+        summary_text = try fields.decodeIfPresent(String.self, forKey: .summary_text) ?? (try? Legacy(from: decoder))?.result?.text ?? ""
         started_at_ts = try fields.decodeIfPresent(Double.self, forKey: .started_at_ts) ?? 0
         started_at_iso = try fields.decodeIfPresent(String.self, forKey: .started_at_iso) ?? ""
         updated_at_ts = try fields.decodeIfPresent(Double.self, forKey: .updated_at_ts) ?? 0
@@ -838,6 +1247,7 @@ extension AgySession {
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         pinned = try fields.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+        normCwd = try fields.decodeIfPresent(String.self, forKey: .normCwd)
         id = try fields.decodeIfPresent(String.self, forKey: .id) ?? ""
         title = try fields.decodeIfPresent(String.self, forKey: .title) ?? ""
         summary = try fields.decodeIfPresent(String.self, forKey: .summary) ?? ""
