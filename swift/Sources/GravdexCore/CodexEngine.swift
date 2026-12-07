@@ -2,6 +2,7 @@
 
 import Darwin
 import Foundation
+import os
 
 private final class PendingRPC {
     let sem = DispatchSemaphore(value: 0)
@@ -9,33 +10,51 @@ private final class PendingRPC {
 }
 
 final class ThreadEventChannel {
-    private let lock = NSLock()
+    private let rawLock: UnsafeMutablePointer<os_unfair_lock>
     private let sem = DispatchSemaphore(value: 0)
     private var queue: [[String: Any]?] = []
-
     private var head = 0
 
+    init() {
+        rawLock = .allocate(capacity: 1)
+        rawLock.initialize(to: os_unfair_lock())
+    }
+
+    deinit {
+        rawLock.deinitialize(count: 1)
+        rawLock.deallocate()
+    }
+
     func push(_ event: [String: Any]?) {
-        lock.lock()
+        os_unfair_lock_lock(rawLock)
         queue.append(event)
-        lock.unlock()
+        os_unfair_lock_unlock(rawLock)
         sem.signal()
     }
 
     func pop(timeout: TimeInterval) -> (timedOut: Bool, event: [String: Any]?) {
-        let res = sem.wait(timeout: .now() + timeout)
+        let res = sem.wait(timeout: timeout <= 0 ? .now() : .now() + timeout)
         if res == .timedOut {
             return (true, nil)
         }
-        lock.lock()
+        os_unfair_lock_lock(rawLock)
+        guard head < queue.count else {
+            os_unfair_lock_unlock(rawLock)
+            return (false, nil)
+        }
         let item = queue[head]
         queue[head] = nil
-        head += 1
-        if head == queue.count || (head >= 1024 && head >= queue.count / 2) {
+        head &+= 1
+        if head == queue.count {
+            if head >= 64 {
+                queue.removeAll(keepingCapacity: queue.capacity <= 4096)
+                head = 0
+            }
+        } else if head >= 1024 && head >= queue.count / 2 {
             queue.removeFirst(head)
             head = 0
         }
-        lock.unlock()
+        os_unfair_lock_unlock(rawLock)
         return (false, item)
     }
 }
@@ -56,10 +75,12 @@ final class CodexEngine: @unchecked Sendable {
 
     private let lifecycleLock = NSLock()
     private let writeLock = NSLock()
+    private let jobWriteLock = NSLock()
     private let stateLock = NSLock()
 
     private var shuttingDown = false
     private var proc: Process?
+    private var procReady = false
     private var stdinHandle: FileHandle?
     private var nextId: Int = 1
     private var pending: [Int: PendingRPC] = [:]
@@ -69,11 +90,14 @@ final class CodexEngine: @unchecked Sendable {
     private var persistentThreads: [String: PersistentThreadMeta] = [:]
     private var activeWriters: [String: (ownerId: String, startedAt: TimeInterval)] = [:]
     private var jobs: [String: JobRecord] = [:]
+    private var jobVersions: [String: UInt64] = [:]
     private var jobDoneSems: [String: [DispatchSemaphore]] = [:]
     private var diagLogs: [DiagLogEntry] = []
+    private var diagSeq: UInt64 = 0
     private var stderrTail: [String] = []
 
     private let appStartedAt: TimeInterval = Date().timeIntervalSince1970
+    private let instanceTag = String(UUID().uuidString.prefix(8)).lowercased()
     private var procStartedAt: TimeInterval?
     private var procLastExitCode: Int32?
     private var userAgent: String?
@@ -83,10 +107,12 @@ final class CodexEngine: @unchecked Sendable {
     private var quotaRefreshing: DispatchGroup?
     private let diskModelLock = NSLock()
     private let diskModelURL: URL
-    private let diskModelPath: String
-    private var diskModelCache: (FileStamp, [CodexModelOption])?
+    private let diskModelCPath: [CChar]
+    private var diskModelCache: (dev: dev_t, ino: UInt64, sec: Int, nsec: Int, size: Int64, options: [CodexModelOption])?
     private var modelCache: (time: TimeInterval, options: [CodexModelOption])?
     private var threadsCatalogCache: (fetchedMono: TimeInterval, catalogRevision: UInt64, items: [CodexThreadInfo])?
+    private var threadsRefreshing: DispatchGroup?
+    private var threadListSupportsStateDbOnly = true
     private var mcpListening: Bool = false
     private var mcpRequestsCount: Int = 0
     private var askCwdURL: URL?
@@ -100,7 +126,7 @@ final class CodexEngine: @unchecked Sendable {
         let codexHome = configURL.deletingLastPathComponent()
         self.codexCatalog = codexCatalog ?? CodexCatalog(codexHome: codexHome)
         diskModelURL = codexHome.appendingPathComponent("models_cache.json")
-        diskModelPath = diskModelURL.path
+        diskModelCPath = Array(diskModelURL.path.utf8CString)
         self.binaryLookup = binaryLookup
         self.jobStore = jobStore
         self.telemetryStore = telemetryStore
@@ -126,16 +152,20 @@ final class CodexEngine: @unchecked Sendable {
     }
 
     func recordDiag(source: String, level: String, message: String) {
-        let clean = GravdexFmt.redactSensitive(message.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard let trimmed = message.nonempty else { return }
+        let clean = GravdexFmt.redactSensitive(trimmed)
         guard !clean.isEmpty else { return }
+        let ts = GravdexFmt.nowISO()
+        let clipped = clean.count > 400 ? String(clean.prefix(400)) : clean
+        stateLock.lock()
+        diagSeq &+= 1
         let entry = DiagLogEntry(
-            id: UUID().uuidString.prefix(10).lowercased(),
-            ts: GravdexFmt.nowISO(),
+            id: "d-\(diagSeq)",
+            ts: ts,
             source: source,
             level: level,
-            message: String(clean.prefix(400))
+            message: clipped
         )
-        stateLock.lock()
         diagLogs.append(entry)
         if diagLogs.count > 180 { diagLogs.removeFirst(diagLogs.count - 180) }
         stateLock.unlock()
@@ -149,21 +179,37 @@ final class CodexEngine: @unchecked Sendable {
         recordDiag(source: "mcp", level: "info", message: "Diagnostic logs cleared")
     }
 
-    private let notificationLock = NSLock()
+    private let notificationLock = UnfairLock()
+    private var notifyGen: UInt64 = 0
     private var pendingNotification: DispatchWorkItem?
 
     private func notifyUI(immediate: Bool = false) {
-        notificationLock.withLock {
+        notificationLock.lock()
+        if immediate {
             pendingNotification?.cancel()
             pendingNotification = nil
-            if immediate {
-                DispatchQueue.main.async { [weak self] in self?.onStateChanged?() }
-                return
-            }
-            let item = DispatchWorkItem { [weak self] in self?.onStateChanged?() }
-            pendingNotification = item
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: item)
+            notifyGen &+= 1
+            notificationLock.unlock()
+            DispatchQueue.main.async { [weak self] in self?.onStateChanged?() }
+            return
         }
+        // Coalesce burst notifications without starving delivery.
+        if pendingNotification != nil {
+            notificationLock.unlock()
+            return
+        }
+        notifyGen &+= 1
+        let gen = notifyGen
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.notificationLock.lock()
+            if self.notifyGen == gen { self.pendingNotification = nil }
+            self.notificationLock.unlock()
+            self.onStateChanged?()
+        }
+        pendingNotification = item
+        notificationLock.unlock()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: item)
     }
 
     func waitCommandForJob(_ jobId: String) -> String {
@@ -172,7 +218,8 @@ final class CodexEngine: @unchecked Sendable {
     }
 
     private func allowApiKey() -> Bool {
-        let raw = ProcessInfo.processInfo.environment["CODEX_ALLOW_API_KEY"]?.lowercased() ?? ""
+        guard let ptr = Darwin.getenv("CODEX_ALLOW_API_KEY") else { return false }
+        let raw = String(cString: ptr).lowercased()
         return raw == "1" || raw == "true" || raw == "yes"
     }
 
@@ -182,10 +229,20 @@ final class CodexEngine: @unchecked Sendable {
         if let existing = askCwdURL, FileManager.default.fileExists(atPath: existing.path) {
             return existing.path
         }
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gravdex-ask-\(getpid())", isDirectory: true)
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gravdex-ask-\(getpid())-\(instanceTag)", isDirectory: true)
         try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
         askCwdURL = tmp
         return tmp.path
+    }
+
+    // Serialize job file persistence outside stateLock while preventing stale writes from overwriting newer state.
+    private func persistJob(_ job: JobRecord, version: UInt64) {
+        jobWriteLock.lock()
+        defer { jobWriteLock.unlock() }
+        let current = stateLock.withLock { jobVersions[job.job_id] }
+        if current == nil || version >= current! {
+            jobStore.writeJob(job)
+        }
     }
 
     // MARK: - Subprocess Lifecycle (official `codex app-server --stdio`)
@@ -194,7 +251,7 @@ final class CodexEngine: @unchecked Sendable {
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }
         if stateLock.withLock({ shuttingDown }) { throw CancellationError() }
-        if stateLock.withLock({ proc?.isRunning == true }) {
+        if stateLock.withLock({ proc?.isRunning == true && procReady }) {
             return
         }
         try startLocked()
@@ -205,7 +262,10 @@ final class CodexEngine: @unchecked Sendable {
         stateLock.lock()
         persistentThreads.removeAll()
         threadChannels.removeAll()
+        turnIDs.removeAll()
         stderrTail.removeAll()
+        threadListSupportsStateDbOnly = true
+        procReady = false
         stateLock.unlock()
 
         guard let exe = binaryLookup() else {
@@ -249,6 +309,7 @@ final class CodexEngine: @unchecked Sendable {
 
         stateLock.lock()
         self.proc = p
+        self.procReady = false
         self.stdinHandle = inPipe.fileHandleForWriting
         self.procStartedAt = Date().timeIntervalSince1970
         self.procLastExitCode = nil
@@ -259,6 +320,7 @@ final class CodexEngine: @unchecked Sendable {
         // Background stderr reader (O(N) scan)
         let errFH = errPipe.fileHandleForReading
         let stderrReader = Thread { [weak self] in
+            defer { try? errFH.close() }
             Self.readLines(from: errFH, limit: 16384) { data in
                 self?.handleStderrLine(String(decoding: data, as: UTF8.self))
             }
@@ -267,7 +329,10 @@ final class CodexEngine: @unchecked Sendable {
         stderrReader.start()
 
         let outFH = outPipe.fileHandleForReading
-        let reader = Thread { [weak self] in self?.readerLoop(proc: p, handle: outFH) }
+        let reader = Thread { [weak self] in
+            defer { try? outFH.close() }
+            self?.readerLoop(proc: p, handle: outFH)
+        }
         reader.name = "Gravdex.rpc"
         reader.start()
 
@@ -275,11 +340,19 @@ final class CodexEngine: @unchecked Sendable {
             let initRes = try sendRequest(
                 method: "initialize",
                 params: ["clientInfo": ["name": "gravdex", "version": GravdexMeta.version]],
-                timeout: 20.0
+                timeout: 20.0,
+                expected: p,
+                allowDuringInit: true
             )
             let ua = initRes["userAgent"] as? String
-            try sendJSON(["method": "initialized"])
-            let acctRes = try sendRequest(method: "account/read", params: ["refreshToken": false], timeout: 15.0)
+            try sendJSON(["method": "initialized"], expected: p, allowDuringInit: true)
+            let acctRes = try sendRequest(
+                method: "account/read",
+                params: ["refreshToken": false],
+                timeout: 15.0,
+                expected: p,
+                allowDuringInit: true
+            )
             let acct = (acctRes["account"] as? [String: Any]) ?? [:]
             let aType = (acct["type"] as? String) ?? ""
             if !allowApiKey() && aType != "chatgpt" {
@@ -291,9 +364,12 @@ final class CodexEngine: @unchecked Sendable {
                 ])
             }
             stateLock.lock()
-            self.userAgent = ua
-            self.accountType = aType.isEmpty ? "chatgpt" : aType
-            self.planType = acct["planType"] as? String
+            if self.proc === p {
+                self.procReady = true
+                self.userAgent = ua
+                self.accountType = aType.isEmpty ? "chatgpt" : aType
+                self.planType = acct["planType"] as? String
+            }
             stateLock.unlock()
             notifyUI()
         } catch {
@@ -312,21 +388,47 @@ final class CodexEngine: @unchecked Sendable {
         recordDiag(source: "codex_stderr", level: lvl, message: line)
     }
 
-    private static func readLines(from handle: FileHandle, limit: Int, consume: (Data) -> Void) {
+    static func readLines(from handle: FileHandle, limit: Int, consume: (Data) -> Void) {
         var line = Data()
         var bytes = [UInt8](repeating: 0, count: 8192)
+        let fd = handle.fileDescriptor
         while true {
-            let n = Darwin.read(handle.fileDescriptor, &bytes, bytes.count)
+            let n = Darwin.read(fd, &bytes, bytes.count)
             if n < 0 && errno == EINTR { continue }
             guard n > 0 else { break }
-            var start = 0
-            for i in 0..<n where bytes[i] == 10 {
-                line.append(contentsOf: bytes[start..<i].prefix(limit - line.count))
-                if !line.isEmpty { consume(line) }
-                line.removeAll(keepingCapacity: true)
-                start = i + 1
+            bytes.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var start = 0
+                while start < n {
+                    let rem = n &- start
+                    let ptr = Darwin.memchr(base.advanced(by: start), 10, rem)
+                    let end = ptr.map { $0 - base } ?? n
+                    let span = end &- start
+                    if ptr != nil {
+                        if line.isEmpty {
+                            let take = min(span, limit)
+                            if take > 0 {
+                                let view = Data(bytesNoCopy: base.advanced(by: start), count: take, deallocator: .none)
+                                consume(view)
+                            }
+                        } else {
+                            let room = limit &- line.count
+                            if room > 0 && span > 0 {
+                                line.append(base.advanced(by: start).assumingMemoryBound(to: UInt8.self), count: min(span, room))
+                            }
+                            if !line.isEmpty { consume(line) }
+                            line.removeAll(keepingCapacity: line.count <= 65536)
+                        }
+                        start = end &+ 1
+                    } else {
+                        let room = limit &- line.count
+                        if room > 0 && span > 0 {
+                            line.append(base.advanced(by: start).assumingMemoryBound(to: UInt8.self), count: min(span, room))
+                        }
+                        start = n
+                    }
+                }
             }
-            line.append(contentsOf: bytes[start..<n].prefix(limit - line.count))
         }
         if !line.isEmpty { consume(line) }
     }
@@ -339,16 +441,28 @@ final class CodexEngine: @unchecked Sendable {
                stateLock.withLock({ proc === p }) { handleRPCLine(obj, process: p) }
         }
         p.waitUntilExit()
+        var oldStdin: FileHandle?
+        var waiters: [PendingRPC] = []
+        var channels: [ThreadEventChannel] = []
         stateLock.lock()
         if self.proc === p {
             self.proc = nil
+            self.procReady = false
+            oldStdin = self.stdinHandle
             self.stdinHandle = nil
             self.procStartedAt = nil
             self.procLastExitCode = p.terminationStatus
-            for w in pending.values { w.sem.signal() }
-            for ch in threadChannels.values { ch.push(nil) }
+            waiters = Array(pending.values)
+            pending.removeAll()
+            channels = Array(threadChannels.values)
+            threadChannels.removeAll()
+            turnIDs.removeAll()
+            persistentThreads.removeAll()
         }
         stateLock.unlock()
+        if let fh = oldStdin { writeLock.withLock { try? fh.close() } }
+        for w in waiters { w.sem.signal() }
+        for ch in channels { ch.push(nil) }
         recordDiag(source: "codex", level: "info", message: "codex app-server exited (exit=\(p.terminationStatus))")
     }
 
@@ -358,12 +472,12 @@ final class CodexEngine: @unchecked Sendable {
             replyQueue.async { try? self.sendJSON([
                 "id": reqId,
                 "error": ["code": -32601, "message": "Server requests are disabled."],
-            ], expected: process) }
+            ], expected: process, allowDuringInit: true) }
             return
         }
         if let reqId = obj["id"] as? Int, obj["method"] == nil {
             stateLock.lock()
-            let waiter = proc === process ? pending[reqId] : nil
+            let waiter = proc === process ? pending.removeValue(forKey: reqId) : nil
             waiter?.response = obj
             stateLock.unlock()
             if let w = waiter {
@@ -384,50 +498,61 @@ final class CodexEngine: @unchecked Sendable {
         stateLock.lock()
         let p = self.proc
         self.proc = nil
+        self.procReady = false
         let fh = self.stdinHandle
         self.stdinHandle = nil
         self.procStartedAt = nil
+        let waiters = Array(pending.values)
+        pending.removeAll()
+        let channels = Array(threadChannels.values)
+        threadChannels.removeAll()
+        turnIDs.removeAll()
+        persistentThreads.removeAll()
         stateLock.unlock()
 
-        defer { writeLock.withLock { try? fh?.close() } }
+        // Close stdin and wake blocked waiters immediately before waiting on process exit.
+        if let fh { writeLock.withLock { try? fh.close() } }
+        for w in waiters { w.sem.signal() }
+        for ch in channels { ch.push(nil) }
+
         guard let proc = p else { return }
         if proc.isRunning {
             proc.terminate()
-            let deadline = Date().addingTimeInterval(2.5)
-            while proc.isRunning && Date() < deadline {
-                Thread.sleep(forTimeInterval: 0.05)
+            let deadline = ProcessInfo.processInfo.systemUptime + 2.5
+            while proc.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
+                Thread.sleep(forTimeInterval: 0.02)
             }
             if proc.isRunning {
                 kill(proc.processIdentifier, SIGKILL)
                 proc.waitUntilExit()
             }
         }
-        stateLock.lock()
-        for w in pending.values { w.sem.signal() }
-        for ch in threadChannels.values { ch.push(nil) }
-        stateLock.unlock()
         notifyUI()
     }
 
     func shutdown() {
         // Mark any in-flight jobs as interrupted so --wait clients wake cleanly
+        let now = Date().timeIntervalSince1970
         stateLock.lock()
         shuttingDown = true
-        var interrupted: [JobRecord] = []
+        var interrupted: [(JobRecord, UInt64)] = []
         for (jid, var job) in jobs where job.status == "running" {
             job.status = "interrupted"
             job.phase = "failed"
             job.error = GravdexL10n.text("Gravdex 已退出，运行中的任务已中断。", "Gravdex exited; running task was interrupted.")
             job.progress_note = GravdexL10n.text("Gravdex 已关闭", "Gravdex stopped")
-            job.updated_at_ts = Date().timeIntervalSince1970
+            job.elapsed_ms = GravdexFmt.nonnegativeInt((now - job.started_at_ts) * 1000)
+            job.updated_at_ts = now
             jobs[jid] = job
-            interrupted.append(job)
+            let ver = (jobVersions[jid] ?? 0) &+ 1
+            jobVersions[jid] = ver
+            interrupted.append((job, ver))
         }
         let allSems = jobDoneSems.values.flatMap { $0 }
         jobDoneSems.removeAll()
         stateLock.unlock()
 
-        for j in interrupted { jobStore.writeJob(j) }
+        for (j, ver) in interrupted { persistJob(j, version: ver) }
         if !interrupted.isEmpty { notifyUI(immediate: true) }
         for s in allSems { s.signal() }
 
@@ -436,22 +561,24 @@ final class CodexEngine: @unchecked Sendable {
         lifecycleLock.unlock()
 
         stateLock.lock()
-        defer { stateLock.unlock() }
-        if let tmp = askCwdURL {
+        let tmp = askCwdURL
+        askCwdURL = nil
+        stateLock.unlock()
+        if let tmp {
             try? FileManager.default.removeItem(at: tmp)
-            askCwdURL = nil
         }
     }
 
-    private func sendJSON(_ obj: [String: Any], expected: Process? = nil) throws {
-        let data = try JSONSerialization.data(withJSONObject: obj)
-        var payload = data
+    private func sendJSON(_ obj: [String: Any], expected: Process? = nil, allowDuringInit: Bool = false) throws {
+        var payload = try JSONSerialization.data(withJSONObject: obj)
         payload.append(0x0A)
         writeLock.lock()
         defer { writeLock.unlock() }
         stateLock.lock()
         let fh = self.stdinHandle
-        let alive = self.proc?.isRunning == true && (expected == nil || proc === expected)
+        let alive = self.proc?.isRunning == true
+            && (allowDuringInit || self.procReady)
+            && (expected == nil || proc === expected)
         stateLock.unlock()
         guard alive, let handle = fh else {
             throw NSError(domain: "GravdexCodex", code: 503, userInfo: [
@@ -461,7 +588,8 @@ final class CodexEngine: @unchecked Sendable {
         try handle.write(contentsOf: payload)
     }
 
-    private func sendRequest(method: String, params: [String: Any], timeout: TimeInterval = 30.0) throws -> [String: Any] {
+    private func sendRequest(method: String, params: [String: Any], timeout: TimeInterval = 30.0,
+                             expected: Process? = nil, allowDuringInit: Bool = false) throws -> [String: Any] {
         let waiter = PendingRPC()
         stateLock.lock()
         let rid = nextId
@@ -471,11 +599,13 @@ final class CodexEngine: @unchecked Sendable {
 
         defer {
             stateLock.lock()
-            pending.removeValue(forKey: rid)
+            if pending[rid] === waiter {
+                pending.removeValue(forKey: rid)
+            }
             stateLock.unlock()
         }
 
-        try sendJSON(["id": rid, "method": method, "params": params])
+        try sendJSON(["id": rid, "method": method, "params": params], expected: expected, allowDuringInit: allowDuringInit)
         if waiter.sem.wait(timeout: .now() + timeout) == .timedOut {
             throw NSError(domain: "GravdexCodex", code: 504, userInfo: [
                 NSLocalizedDescriptionKey: GravdexL10n.text("Codex \(method) 响应超时（\(Int(timeout))s）。", "Codex \(method) timed out (\(Int(timeout))s)."),
@@ -503,11 +633,14 @@ final class CodexEngine: @unchecked Sendable {
         let raw = try sendRequest(method: "model/list", params: ["limit": 50], timeout: 20.0)
         let rows = raw["data"] as? [[String: Any]] ?? []
         var options: [CodexModelOption] = []
+        var seen = Set<String>()
         var models: [[String: Any]] = []
+        options.reserveCapacity(rows.count)
+        models.reserveCapacity(rows.count)
         for row in rows {
-            guard let option = CodexModelOption.parse(row), !options.contains(where: { $0.id == option.id }) else { continue }
+            guard let option = CodexModelOption.parse(row), seen.insert(option.id).inserted else { continue }
             options.append(option)
-            var item = try JSONSerialization.jsonObject(with: JSONEncoder().encode(option)) as? [String: Any] ?? [:]
+            var item = option.toDict()
             item["is_cli_default"] = row["isDefault"] as? Bool ?? false
             item["is_configured_default"] = option.id == defs.model
             models.append(item)
@@ -526,27 +659,50 @@ final class CodexEngine: @unchecked Sendable {
         ]
     }
 
-    func listModelOptions(force: Bool = false, preferLive: Bool = false) -> [CodexModelOption] {
-        let (cached, ready) = stateLock.withLock { (modelCache, proc?.isRunning == true) }
-        if !force, let cached, ProcessInfo.processInfo.systemUptime - cached.time < 60 { return cached.options }
-        func disk() -> [CodexModelOption] {
-            diskModelLock.withLock {
-                guard let stamp = FileStamp(path: diskModelPath) else { diskModelCache = nil; return [] }
-                if let hit = diskModelCache, hit.0 == stamp { return hit.1 }
-                guard let data = try? Data(contentsOf: diskModelURL),
-                      let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let rows = object["models"] as? [[String: Any]] else { return [] }
-                let options = rows.compactMap(CodexModelOption.parse)
-                diskModelCache = (stamp, options)
-                return options
+    private func readDiskModelOptions() -> [CodexModelOption] {
+        diskModelLock.lock()
+        defer { diskModelLock.unlock() }
+        var st = stat()
+        guard stat(diskModelCPath, &st) == 0 else {
+            diskModelCache = nil
+            return []
+        }
+        if let hit = diskModelCache,
+           hit.dev == st.st_dev && hit.ino == st.st_ino
+            && hit.sec == st.st_mtimespec.tv_sec && hit.nsec == st.st_mtimespec.tv_nsec
+            && hit.size == st.st_size {
+            return hit.options
+        }
+        guard let data = try? Data(contentsOf: diskModelURL),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = object["models"] as? [[String: Any]] else {
+            diskModelCache = nil
+            return []
+        }
+        var seen = Set<String>()
+        var options: [CodexModelOption] = []
+        options.reserveCapacity(rows.count)
+        for row in rows {
+            if let opt = CodexModelOption.parse(row), seen.insert(opt.id).inserted {
+                options.append(opt)
             }
         }
+        diskModelCache = (st.st_dev, st.st_ino, st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec, st.st_size, options)
+        return options
+    }
+
+    func listModelOptions(force: Bool = false, preferLive: Bool = false) -> [CodexModelOption] {
+        stateLock.lock()
+        let cached = modelCache
+        let ready = proc?.isRunning == true && procReady
+        stateLock.unlock()
+        if !force, let cached, ProcessInfo.processInfo.systemUptime - cached.time < 60 { return cached.options }
         if !force && (!ready || (!preferLive && cached == nil)) {
-            let options = disk()
+            let options = readDiskModelOptions()
             if !options.isEmpty || !ready { return options }
         }
         if (try? listModels()) != nil { return stateLock.withLock { modelCache?.options ?? [] } }
-        return cached?.options ?? disk()
+        return cached?.options ?? readDiskModelOptions()
     }
 
     private func loadQuotaDiskCache() {
@@ -576,7 +732,13 @@ final class CodexEngine: @unchecked Sendable {
             stateLock.unlock()
             if !force, let cached { return cached.payload }
             group.wait()
-            return stateLock.withLock { quotaCache!.payload }
+            return stateLock.withLock {
+                quotaCache?.payload ?? QuotaPayload(
+                    available: false, mode: "unavailable", plan_type: planType,
+                    primary: nil, secondary: nil, reset_credits_available: 0,
+                    fetched_at: nil, reason: "Quota unavailable"
+                )
+            }
         }
         let group = DispatchGroup()
         group.enter()
@@ -598,7 +760,6 @@ final class CodexEngine: @unchecked Sendable {
     }
 
     private func fetchQuotaLive() -> QuotaPayload {
-        let nowMono = ProcessInfo.processInfo.systemUptime
         var payload: QuotaPayload
         do {
             try ensureStarted()
@@ -639,8 +800,10 @@ final class CodexEngine: @unchecked Sendable {
                 reason: error.localizedDescription
             )
         }
+        // Record completion uptime so failure backoff and success TTL cover the full interval.
+        let doneMono = ProcessInfo.processInfo.systemUptime
         stateLock.lock()
-        quotaCache = (nowMono, payload)
+        quotaCache = (doneMono, payload)
         stateLock.unlock()
         if payload.available {
             try? GravdexPaths.atomicWriteJSON(payload, to: quotaURL)
@@ -655,40 +818,65 @@ final class CodexEngine: @unchecked Sendable {
         stateLock.lock()
         let cached = threadsCatalogCache
         let memSet = Set(persistentThreads.keys)
-        stateLock.unlock()
-
         if !force, let c = cached,
            c.catalogRevision == catalogSnapshot.revision,
            (nowMono - c.fetchedMono) < 12.0 {
+            stateLock.unlock()
             return Array(c.items.lazy.filter { GravdexFmt.isProjectDirectory($0.cwd) }.prefix(max(0, limit)).map { item in
                 var updated = item
                 updated.active_in_memory = memSet.contains(item.id)
                 return updated
             })
         }
+        if let group = threadsRefreshing {
+            stateLock.unlock()
+            group.wait()
+            let (fresh, liveMem) = stateLock.withLock { (threadsCatalogCache, Set(persistentThreads.keys)) }
+            return Array((fresh?.items ?? []).lazy.filter { GravdexFmt.isProjectDirectory($0.cwd) }.prefix(max(0, limit)).map { item in
+                var updated = item
+                updated.active_in_memory = liveMem.contains(item.id)
+                return updated
+            })
+        }
+        let group = DispatchGroup()
+        group.enter()
+        threadsRefreshing = group
+        let useStateDb = threadListSupportsStateDbOnly
+        stateLock.unlock()
+
+        defer {
+            stateLock.withLock { threadsRefreshing = nil }
+            group.leave()
+        }
 
         var items: [CodexThreadInfo] = []
         do {
             try ensureStarted()
             let raw: [String: Any]
-            do {
-                raw = try sendRequest(
-                    method: "thread/list",
-                    params: ["limit": 100, "useStateDbOnly": true, "sortKey": "updated_at"],
-                    timeout: 12.0
-                )
-            } catch let err as NSError where err.domain == "GravdexCodex" && err.code == 500 {
-                // Fall back for older Codex CLI builds that reject useStateDbOnly / sortKey.
+            if useStateDb {
+                do {
+                    raw = try sendRequest(
+                        method: "thread/list",
+                        params: ["limit": 100, "useStateDbOnly": true, "sortKey": "updated_at"],
+                        timeout: 12.0
+                    )
+                } catch let err as NSError where err.domain == "GravdexCodex" && err.code == 500 {
+                    // Cache legacy CLI capability for this process lifetime to avoid duplicate RPCs.
+                    stateLock.withLock { threadListSupportsStateDbOnly = false }
+                    raw = try sendRequest(method: "thread/list", params: ["limit": 100], timeout: 12.0)
+                }
+            } else {
                 raw = try sendRequest(method: "thread/list", params: ["limit": 100], timeout: 12.0)
             }
+            let currentMemSet = stateLock.withLock { Set(persistentThreads.keys) }
             var projects: [String: String] = [:]
             for project in bindingStore.loadProjects().values where !project.path.isEmpty {
                 projects[GravdexFmt.normPath(project.path)] = project.name
             }
             var deduped: [String: (order: Int, rpcUpdatedAt: Double, info: CodexThreadInfo)] = [:]
             for (index, row) in ((raw["data"] as? [[String: Any]]) ?? []).enumerated() {
-                let tid = ((row["id"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
-                if tid.isEmpty || ((row["ephemeral"] as? Bool) == true) { continue }
+                guard let tid = (row["id"] as? String)?.nonempty else { continue }
+                if (row["ephemeral"] as? Bool) == true { continue }
                 if let attached = (row["attachedToThreadId"] as? String)?.nonempty, !attached.isEmpty { continue }
                 if let parent = (row["parentThreadId"] as? String)?.nonempty, !parent.isEmpty { continue }
 
@@ -710,8 +898,8 @@ final class CodexEngine: @unchecked Sendable {
                 let preview = ((row["preview"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 var name = ((row["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if name.isEmpty {
-                    let first = preview.split(separator: "\n").first.map(String.init) ?? ""
-                    name = first.isEmpty ? String(tid.prefix(8)) : String(first.prefix(40))
+                    let firstLine = preview.firstIndex(of: "\n").map { preview[..<$0] } ?? preview[...]
+                    name = firstLine.isEmpty ? String(tid.prefix(8)) : String(firstLine.prefix(40))
                 }
                 let git = (row["gitInfo"] as? [String: Any]) ?? [:]
                 let branch = resolved.cwdChangedFromRPC ? "" : ((git["branch"] as? String) ?? "")
@@ -725,7 +913,7 @@ final class CodexEngine: @unchecked Sendable {
                     reasoning_effort: (row["reasoningEffort"] as? String) ?? "",
                     branch: branch,
                     updated_at: resolved.updatedAt,
-                    active_in_memory: memSet.contains(tid)
+                    active_in_memory: currentMemSet.contains(tid)
                 )
                 if let existing = deduped[tid] {
                     if rpcUpdatedAt > existing.rpcUpdatedAt
@@ -741,25 +929,29 @@ final class CodexEngine: @unchecked Sendable {
             }.map(\.info)
         } catch {
             recordDiag(source: "codex", level: "warn", message: "Failed to list Codex threads: \(error.localizedDescription)")
-            return Array((cached?.items ?? []).lazy.filter { GravdexFmt.isProjectDirectory($0.cwd) }.prefix(max(0, limit)))
+            let currentMemSet = stateLock.withLock { Set(persistentThreads.keys) }
+            return Array((cached?.items ?? []).lazy.filter { GravdexFmt.isProjectDirectory($0.cwd) }.prefix(max(0, limit)).map { item in
+                var updated = item
+                updated.active_in_memory = currentMemSet.contains(item.id)
+                return updated
+            })
         }
-        do {
-            stateLock.lock()
-            threadsCatalogCache = (nowMono, catalogSnapshot.revision, items)
-            stateLock.unlock()
-        }
+        let doneMono = ProcessInfo.processInfo.systemUptime
+        stateLock.lock()
+        threadsCatalogCache = (doneMono, catalogSnapshot.revision, items)
+        stateLock.unlock()
         return Array(items.prefix(max(0, limit)))
     }
 
     func createCodexThread(cwd: String, name: String, model: String? = nil, effort: String? = nil) throws -> CodexThreadInfo {
-        let targetCwd = cwd.trimmingCharacters(in: .whitespaces).isEmpty ? FileManager.default.homeDirectoryForCurrentUser.path : cwd
+        let targetCwd = cwd.nonempty ?? FileManager.default.homeDirectoryForCurrentUser.path
         guard GravdexFmt.isProjectDirectory(targetCwd) else {
             throw NSError(domain: "GravdexCodex", code: 400, userInfo: [NSLocalizedDescriptionKey: GravdexL10n.text("目录不存在: \(targetCwd)", "Directory does not exist: \(targetCwd)")])
         }
         try ensureStarted()
         let defs = CodexDiscovery.readCodexDefaults(url: configURL)
-        let effModel = (model?.isEmpty == false ? model! : defs.model)
-        let effEffort = (effort?.isEmpty == false ? effort! : defs.reasoningEffort)
+        let effModel = model?.nonempty ?? defs.model
+        let effEffort = effort?.nonempty ?? defs.reasoningEffort
         let res = try sendRequest(
             method: "thread/start",
             params: [
@@ -774,7 +966,7 @@ final class CodexEngine: @unchecked Sendable {
         guard !tid.isEmpty else {
             throw NSError(domain: "GravdexCodex", code: 500, userInfo: [NSLocalizedDescriptionKey: GravdexL10n.text("Codex thread/start 未返回 thread_id", "Codex thread/start did not return a thread_id")])
         }
-        let cleanName = name.trimmingCharacters(in: .whitespaces).isEmpty ? GravdexFmt.projectName(targetCwd) : name.trimmingCharacters(in: .whitespaces)
+        let cleanName = name.nonempty ?? GravdexFmt.projectName(targetCwd)
         _ = try? sendRequest(method: "thread/name/set", params: ["threadId": tid, "name": cleanName], timeout: 10.0)
         stateLock.lock()
         persistentThreads[tid] = PersistentThreadMeta(threadId: tid, model: effModel, reasoningEffort: effEffort, cwd: targetCwd, turnCount: 0)
@@ -823,11 +1015,9 @@ final class CodexEngine: @unchecked Sendable {
             return ["action": "close", "thread_id": tid, "closed": existed]
         case "reset":
             lifecycleLock.lock()
+            let count = stateLock.withLock { persistentThreads.count }
             terminateProcLocked()
             stateLock.lock()
-            let count = persistentThreads.count
-            persistentThreads.removeAll()
-            threadChannels.removeAll()
             threadsCatalogCache = nil
             stateLock.unlock()
             lifecycleLock.unlock()
@@ -849,7 +1039,7 @@ final class CodexEngine: @unchecked Sendable {
             } else if let s = (item["command"] as? String) ?? (item["cmd"] as? String) ?? (item["parsedCmd"] as? String) {
                 cmd = s
             }
-            cmd = cmd.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression).trimmingCharacters(in: .whitespaces)
+            cmd = cmd.split(whereSeparator: \.isWhitespace).joined(separator: " ")
             for prefix in ["/bin/zsh -lc ", "zsh -lc ", "/bin/bash -lc ", "bash -lc ", "sh -c "] {
                 if cmd.hasPrefix(prefix) {
                     var inner = String(cmd.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
@@ -1020,7 +1210,7 @@ final class CodexEngine: @unchecked Sendable {
         let prevMeta = persistentThreads[activeTid]
         persistentThreads[activeTid] = PersistentThreadMeta(
             threadId: activeTid, model: model, reasoningEffort: effort, cwd: cwd,
-            turnCount: (prevMeta?.turnCount ?? 0) + 1
+            turnCount: prevMeta?.turnCount ?? 0
         )
         stateLock.unlock()
 
@@ -1061,6 +1251,11 @@ final class CodexEngine: @unchecked Sendable {
         let closed = stateLock.withLock {
             guard threadChannels[activeTid] === channel else { return true }
             turnIDs[activeTid] = turnId
+            let cur = persistentThreads[activeTid]
+            persistentThreads[activeTid] = PersistentThreadMeta(
+                threadId: activeTid, model: model, reasoningEffort: effort, cwd: cwd,
+                turnCount: (cur?.turnCount ?? 0) + 1
+            )
             return false
         }
         if closed {
@@ -1098,12 +1293,12 @@ final class CodexEngine: @unchecked Sendable {
                     NSLocalizedDescriptionKey: GravdexL10n.text("执行期间 codex app-server 连接中断。", "codex app-server disconnected during execution."),
                 ])
             }
-            lastActivity = ProcessInfo.processInfo.systemUptime
             let method = (evt["method"] as? String) ?? ""
             let params = (evt["params"] as? [String: Any]) ?? [:]
 
             let eventTurn = params["turnId"] as? String ?? (params["turn"] as? [String: Any])?["id"] as? String
             if let eventTurn, let turnId, eventTurn != turnId { continue }
+            lastActivity = ProcessInfo.processInfo.systemUptime
             if method == "item/agentMessage/delta" {
                 if let delta = params["delta"] as? String {
                     streamedText += delta
@@ -1137,8 +1332,13 @@ final class CodexEngine: @unchecked Sendable {
                 break
             } else if method == "error" {
                 let errObj = (params["error"] as? [String: Any]) ?? [:]
+                let willRetry = (params["willRetry"] as? Bool) ?? (errObj["willRetry"] as? Bool) ?? false
                 if let msg = errObj["message"] as? String, !msg.isEmpty {
-                    turnFailedErr = msg
+                    if willRetry {
+                        recordDiag(source: "codex", level: "warn", message: "Retryable turn warning: \(msg)")
+                    } else {
+                        turnFailedErr = msg
+                    }
                 }
             }
         }
@@ -1231,6 +1431,10 @@ final class CodexEngine: @unchecked Sendable {
         onMilestone: ((String, String) -> Void)? = nil
     ) throws -> TaskResult {
         let resolved = try resolveEffectiveParams(cwd: cwd, model: model, effort: effort, serviceTier: serviceTier, sandbox: sandbox, threadId: threadId, agyId: agyId)
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: cwd, isDirectory: &isDir), isDir.boolValue else {
+            throw NSError(domain: "GravdexCodex", code: 400, userInfo: [NSLocalizedDescriptionKey: GravdexL10n.text("目录不存在: \(cwd)", "Directory does not exist: \(cwd)")])
+        }
         return try performTask(prompt: prompt, cwd: cwd, sandbox: sandbox, timeoutSec: timeoutSec, jobId: jobId,
                                bridgeDirection: bridgeDirection, resolved: resolved, onProgress: onProgress, onMilestone: onMilestone)
     }
@@ -1281,6 +1485,10 @@ final class CodexEngine: @unchecked Sendable {
         let tLock = threadLock(for: lockKey)
         defer { releaseThreadLock(lockKey) }
         tLock.lock()
+        do { try checkJob(jobId) } catch {
+            tLock.unlock()
+            throw error
+        }
         let started = ProcessInfo.processInfo.systemUptime
         var steps: [JobStep] = []
         let beforeMap = GitAudit.snapshotStatus(cwd: cwd)
@@ -1297,12 +1505,20 @@ final class CodexEngine: @unchecked Sendable {
         } catch {
             tLock.unlock()
             try checkJob(jobId)
+            let failedMs = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
             telemetryStore.appendRecord(
                 tool: jobId == nil ? "codex_run_task" : "codex_start_task", status: "failed",
                 model: resolved.model, effort: resolved.effort, serviceTier: resolved.tier, sandbox: sandbox, cwd: cwd,
-                threadId: resolved.threadId, jobId: jobId, durationMs: Int((ProcessInfo.processInfo.systemUptime - started) * 1000), tokenUsage: nil,
+                threadId: resolved.threadId, jobId: jobId, durationMs: failedMs, tokenUsage: nil,
                 promptPreview: prompt, summaryPreview: "", steps: steps, changedFiles: [], diffStat: "", error: error.localizedDescription
             )
+            if jobId == nil, let b = resolved.binding {
+                _ = bindingStore.appendMessage(
+                    bindingId: b.id, agyId: b.agy_conversation_id, codexId: resolved.threadId ?? b.codex_thread_id,
+                    direction: "codex_to_agy", content: error.localizedDescription, status: "failed",
+                    model: resolved.model, effort: resolved.effort, durationMs: failedMs
+                )
+            }
             notifyUI()
             throw error
         }
@@ -1331,7 +1547,7 @@ final class CodexEngine: @unchecked Sendable {
             "status": "completed", "thread_id": turnResult.threadId, "turn_id": turnResult.turnId ?? "",
             "model": turnResult.model, "reasoning_effort": turnResult.effort, "service_tier": turnResult.tier ?? "",
             "effective_sandbox": sandbox == "read-only" ? "read-only" : "danger-full-access", "sandbox": sandbox, "cwd": cwd, "duration_ms": turnResult.durationMs,
-            "token_usage": turnResult.tokens?.toDict() as Any, "text": turnResult.text,
+            "token_usage": turnResult.tokens?.toDict() ?? NSNull(), "text": turnResult.text,
             "steps": steps.map { $0.toDict() }, "changed_files": files.map { $0.toDict() }, "diff_stat": diffStat,
         ]
         return (outDict, files, diffStat, turnResult.tokens, turnResult.durationMs, turnResult.text, turnResult.threadId, turnResult.turnId, turnResult.model, turnResult.effort, turnResult.tier)
@@ -1382,8 +1598,11 @@ final class CodexEngine: @unchecked Sendable {
             live_url: GravdexMeta.baseURLString, from_telemetry: false
         )
         jobs[jid] = job
-        jobStore.writeJob(job)
+        let initVersion: UInt64 = 1
+        jobVersions[jid] = initVersion
         stateLock.unlock()
+
+        persistJob(job, version: initVersion)
         jobStore.pruneOld()
         recordDiag(source: "job", level: "info", message: "Started job \(jid) (effective_sandbox=\(sandbox == "read-only" ? "read-only" : "danger-full-access"), \(GravdexFmt.projectName(cwd)))")
         if let b = resolved.binding {
@@ -1397,19 +1616,22 @@ final class CodexEngine: @unchecked Sendable {
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-            var terminalJob: JobRecord?
+            var terminalJob: (JobRecord, UInt64)?
             defer {
                 self.stateLock.lock()
                 if self.activeWriters[canonCwd]?.ownerId == jid {
                     self.activeWriters.removeValue(forKey: canonCwd)
                 }
                 let finished = self.jobs.values.filter { $0.isTerminal }.sorted { $0.updated_at_ts > $1.updated_at_ts }
-                for old in finished.dropFirst(100) { self.jobs.removeValue(forKey: old.job_id) }
+                for old in finished.dropFirst(100) {
+                    self.jobs.removeValue(forKey: old.job_id)
+                    self.jobVersions.removeValue(forKey: old.job_id)
+                }
                 let sems = self.jobDoneSems.removeValue(forKey: jid) ?? []
                 self.stateLock.unlock()
 
-                if let tj = terminalJob {
-                    self.jobStore.writeJob(tj)
+                if let (tj, ver) = terminalJob {
+                    self.persistJob(tj, version: ver)
                     self.onJobTerminal?(tj)
                 }
                 for s in sems { s.signal() }
@@ -1453,7 +1675,9 @@ final class CodexEngine: @unchecked Sendable {
                     j.progress_note = String(res.text.prefix(200))
                     j.updated_at_ts = Date().timeIntervalSince1970
                     self.jobs[jid] = j
-                    terminalJob = j
+                    let ver = (self.jobVersions[jid] ?? 0) &+ 1
+                    self.jobVersions[jid] = ver
+                    terminalJob = (j, ver)
                 }
                 self.stateLock.unlock()
                 guard terminalJob != nil else { return }
@@ -1477,7 +1701,9 @@ final class CodexEngine: @unchecked Sendable {
                     j.elapsed_ms = GravdexFmt.nonnegativeInt((Date().timeIntervalSince1970 - j.started_at_ts) * 1000)
                     j.updated_at_ts = Date().timeIntervalSince1970
                     self.jobs[jid] = j
-                    terminalJob = j
+                    let ver = (self.jobVersions[jid] ?? 0) &+ 1
+                    self.jobVersions[jid] = ver
+                    terminalJob = (j, ver)
                 }
                 self.stateLock.unlock()
                 guard terminalJob != nil else { return }
@@ -1490,25 +1716,26 @@ final class CodexEngine: @unchecked Sendable {
                     )
                 }
             }
-
-
         }
 
         return job
     }
 
     private func updateRunningJob(_ jid: String, mutate: (inout JobRecord) -> Void) {
+        let now = Date().timeIntervalSince1970
         stateLock.lock()
         guard var j = jobs[jid], j.status == "running" else {
             stateLock.unlock()
             return
         }
         mutate(&j)
-        j.elapsed_ms = GravdexFmt.nonnegativeInt((Date().timeIntervalSince1970 - j.started_at_ts) * 1000)
-        j.updated_at_ts = Date().timeIntervalSince1970
+        j.elapsed_ms = GravdexFmt.nonnegativeInt((now - j.started_at_ts) * 1000)
+        j.updated_at_ts = now
         jobs[jid] = j
-        jobStore.writeJob(j)
+        let ver = (jobVersions[jid] ?? 0) &+ 1
+        jobVersions[jid] = ver
         stateLock.unlock()
+        persistJob(j, version: ver)
         notifyUI()
     }
 
@@ -1529,6 +1756,7 @@ final class CodexEngine: @unchecked Sendable {
     }
 
     func waitTask(jobId: String, maxWaitSec: TimeInterval = 120.0) throws -> JobRecord {
+        let waitSec = maxWaitSec.isFinite ? max(1.0, min(300.0, maxWaitSec)) : 120.0
         let cur = try taskStatus(jobId: jobId)
         if cur.isTerminal { return cur }
         let sem = DispatchSemaphore(value: 0)
@@ -1540,7 +1768,7 @@ final class CodexEngine: @unchecked Sendable {
         if jobs[jobId] == nil {
             stateLock.unlock()
             let watcher = try JobDirectoryWatcher(dir: jobStore.dir)
-            let deadline = ProcessInfo.processInfo.systemUptime + max(1, min(300, maxWaitSec))
+            let deadline = ProcessInfo.processInfo.systemUptime + waitSec
             while true {
                 let job = try taskStatus(jobId: jobId)
                 let remaining = deadline - ProcessInfo.processInfo.systemUptime
@@ -1554,11 +1782,12 @@ final class CodexEngine: @unchecked Sendable {
             jobDoneSems[jobId]?.removeAll { $0 === sem }
             if jobDoneSems[jobId]?.isEmpty == true { jobDoneSems.removeValue(forKey: jobId) }
         } }
-        _ = sem.wait(timeout: .now() + max(1.0, min(300.0, maxWaitSec)))
+        _ = sem.wait(timeout: .now() + waitSec)
         return try taskStatus(jobId: jobId)
     }
 
     func cancelTask(jobId: String) throws -> JobRecord {
+        let now = Date().timeIntervalSince1970
         stateLock.lock()
         guard var j = jobs[jobId] else {
             stateLock.unlock()
@@ -1573,18 +1802,21 @@ final class CodexEngine: @unchecked Sendable {
             j.phase = "failed"
             j.progress_note = GravdexL10n.text("已手动中断", "Cancelled manually")
             j.error = GravdexL10n.text("用户已取消任务", "Cancelled by user")
-            j.updated_at_ts = Date().timeIntervalSince1970
+            j.elapsed_ms = GravdexFmt.nonnegativeInt((now - j.started_at_ts) * 1000)
+            j.updated_at_ts = now
             jobs[jobId] = j
         }
+        let ver = (jobVersions[jobId] ?? 0) &+ 1
+        jobVersions[jobId] = ver
         let sems = jobDoneSems.removeValue(forKey: jobId) ?? []
-
         stateLock.unlock()
 
+        // Persist cancelled status and wake waiters immediately before turn/interrupt RPC.
+        persistJob(j, version: ver)
+        for s in sems { s.signal() }
         if let t = tid, let turn = turnId {
             _ = try? sendRequest(method: "turn/interrupt", params: ["threadId": t, "turnId": turn], timeout: 5.0)
         }
-        jobStore.writeJob(j)
-        for s in sems { s.signal() }
         recordDiag(source: "job", level: "warn", message: "Cancelled job \(jobId)")
         notifyUI(immediate: true)
         return j
@@ -1602,25 +1834,52 @@ final class CodexEngine: @unchecked Sendable {
         let targetCwd = b.cwd
         return try startTask(
             prompt: prompt, cwd: targetCwd, model: b.model, effort: b.reasoning_effort,
-            sandbox: sandbox, threadId: b.codex_thread_id, agyId: b.agy_conversation_id,
+            serviceTier: b.service_tier, sandbox: sandbox, threadId: b.codex_thread_id, agyId: b.agy_conversation_id,
             bridgeDirection: "user_to_codex"
         )
     }
 
+    func listActiveJobs() -> [JobRecord] {
+        let now = Date().timeIntervalSince1970
+        stateLock.lock()
+        let memJobs = Array(jobs.values)
+        stateLock.unlock()
+        let diskJobs = jobStore.listJobs(limit: Int.max)
+        var byId: [String: JobRecord] = [:]
+        for d in diskJobs where !d.isTerminal { byId[d.job_id] = d }
+        for m in memJobs {
+            if m.isTerminal {
+                byId.removeValue(forKey: m.job_id)
+            } else {
+                var copy = m
+                if copy.status == "running" {
+                    copy.elapsed_ms = GravdexFmt.nonnegativeInt((now - copy.started_at_ts) * 1000)
+                }
+                byId[copy.job_id] = copy
+            }
+        }
+        return byId.values.sorted { a, b in
+            if a.started_at_ts == b.started_at_ts { return a.job_id < b.job_id }
+            return a.started_at_ts > b.started_at_ts
+        }
+    }
+
     func listMergedJobs(limit: Int = 60) -> (TelemetryStats, [JobRecord]) {
         let (stats, hist) = telemetryStore.computeStatsAndHistory(limit: limit)
+        let now = Date().timeIntervalSince1970
         stateLock.lock()
         let memJobs = Array(jobs.values)
         stateLock.unlock()
         let diskJobs = jobStore.listJobs(limit: limit)
 
         var byId: [String: JobRecord] = [:]
+        byId.reserveCapacity(hist.count + diskJobs.count + memJobs.count)
         for h in hist { byId[h.job_id] = h }
         for d in diskJobs { byId[d.job_id] = d }
         for m in memJobs {
             var copy = m
             if copy.status == "running" {
-                copy.elapsed_ms = GravdexFmt.nonnegativeInt((Date().timeIntervalSince1970 - copy.started_at_ts) * 1000)
+                copy.elapsed_ms = GravdexFmt.nonnegativeInt((now - copy.started_at_ts) * 1000)
             }
             byId[copy.job_id] = copy
         }
@@ -1630,6 +1889,34 @@ final class CodexEngine: @unchecked Sendable {
             return a.started_at_ts > b.started_at_ts
         }
         return (stats, Array(merged.prefix(max(0, limit))))
+    }
+
+    func buildRuntimeAPIDict(port: UInt16) -> [String: Any] {
+        let defs = CodexDiscovery.readCodexDefaults(url: configURL)
+        let now = Date().timeIntervalSince1970
+        stateLock.lock()
+        let p = proc
+        let pExit = procLastExitCode
+        let writersCount = activeWriters.count
+        let reqs = mcpRequestsCount
+        stateLock.unlock()
+
+        let alive = p?.isRunning == true
+        let cPid: Any = alive ? Int(p!.processIdentifier) : NSNull()
+        let cState = alive ? "running" : ((pExit != nil && pExit != 0) ? "exited" : "standby")
+        return [
+            "app_pid": Int(getpid()),
+            "app_uptime_sec": max(0, Int(now - appStartedAt)),
+            "app_rss_mb": GravdexPaths.ownMemoryMB(),
+            "mcp_endpoint": "http://127.0.0.1:\(port)/mcp",
+            "mcp_requests_served": reqs,
+            "codex_state": cState,
+            "codex_pid": cPid,
+            "default_model": defs.model,
+            "default_effort": defs.reasoningEffort,
+            "service_tier": defs.serviceTier,
+            "active_writers_count": writersCount,
+        ]
     }
 
     func buildRuntimeSnapshot(sampleProcess: Bool = true) -> RuntimeSnapshot {
@@ -1675,22 +1962,23 @@ final class CodexEngine: @unchecked Sendable {
     }
 
     func doctorReport() -> [String: Any] {
-        let rt = buildRuntimeSnapshot()
-        let exeOk = CodexDiscovery.findCodexBinary() != nil
+        let exe = CodexDiscovery.findCodexBinary()
+        let exeOk = exe != nil
+        let defs = CodexDiscovery.readCodexDefaults(url: configURL)
         return [
             "ok": exeOk,
             "brand": GravdexMeta.appName,
             "server_version": GravdexMeta.version,
             "runtime": "pure_swift_native",
             "protocol": "codex app-server --stdio",
-            "mcp_endpoint": rt.mcpEndpoint,
+            "mcp_endpoint": GravdexMeta.mcpURLString,
             "official_binary": exeOk,
-            "codex_exe": rt.codexExe,
-            "configured_default_model": rt.defaultModel,
-            "configured_default_reasoning_effort": rt.defaultEffort,
-            "configured_service_tier": rt.serviceTier,
-            "app_pid": rt.appPid,
-            "app_rss_mb": rt.appRssMb,
+            "codex_exe": exe ?? GravdexL10n.text("未检测到", "Not found"),
+            "configured_default_model": defs.model,
+            "configured_default_reasoning_effort": defs.reasoningEffort,
+            "configured_service_tier": defs.serviceTier,
+            "app_pid": Int(getpid()),
+            "app_rss_mb": GravdexPaths.ownMemoryMB(),
         ]
     }
 }
