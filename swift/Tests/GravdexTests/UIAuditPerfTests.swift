@@ -106,15 +106,18 @@ struct UIAuditPerfTests {
         #expect(abaCalls == 2)
 
         // Concurrent persisting writers using isolated defaults must converge with memory == persisted defaults.
+        // Use OS threads rather than non-overcommit GCD concurrent queues so synchronous waits never starve
+        // low-core Swift Concurrency cooperative pools.
         let group = DispatchGroup()
-        let queue = DispatchQueue(label: "gravdex.test.l10n.concurrent", attributes: .concurrent)
-        for idx in 0..<64 {
+        for worker in 0..<8 {
             group.enter()
-            queue.async {
+            Thread.detachNewThread {
                 defer { group.leave() }
-                let target: AppLanguage = (idx % 2 == 0) ? .en : .zh
-                GravdexL10n.setCurrent(target, persist: true, defaults: isolated)
-                _ = GravdexL10n.current(defaults: isolated)
+                for step in 0..<8 {
+                    let target: AppLanguage = ((worker + step) % 2 == 0) ? .en : .zh
+                    GravdexL10n.setCurrent(target, persist: true, defaults: isolated)
+                    _ = GravdexL10n.current(defaults: isolated)
+                }
             }
         }
         let convergeOK = group.wait(timeout: .now() + 10) == .success
@@ -163,15 +166,13 @@ struct UIAuditPerfTests {
         }
         defer { NotificationCenter.default.removeObserver(token) }
 
-        let writersDone = OSAllocatedUnfairLock<Bool>(initialState: false)
-        let writersGroup = DispatchGroup()
+        let writersRemaining = OSAllocatedUnfairLock<Int>(initialState: 4)
         let stressGroup = DispatchGroup()
         for worker in 0..<4 {
-            writersGroup.enter()
             stressGroup.enter()
-            queue.async {
+            Thread.detachNewThread {
                 defer {
-                    writersGroup.leave()
+                    writersRemaining.withLock { $0 -= 1 }
                     stressGroup.leave()
                 }
                 for step in 0..<24 {
@@ -191,21 +192,18 @@ struct UIAuditPerfTests {
         }
         for _ in 0..<2 {
             stressGroup.enter()
-            queue.async {
+            Thread.detachNewThread {
                 defer { stressGroup.leave() }
-                while !writersDone.withLock({ $0 }) {
+                while writersRemaining.withLock({ $0 > 0 }) {
                     GravdexL10n.resetCache()
                     _ = GravdexL10n.current(defaults: isolated)
                 }
             }
         }
-        writersGroup.notify(queue: queue) {
-            writersDone.withLock { $0 = true }
-        }
         let stressOK = stressGroup.wait(timeout: .now() + 10) == .success
         #expect(stressOK)
         if !stressOK {
-            writersDone.withLock { $0 = true }
+            writersRemaining.withLock { $0 = 0 }
             stressTimedOut = true
             return
         }

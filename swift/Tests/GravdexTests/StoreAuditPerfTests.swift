@@ -148,10 +148,50 @@ import Testing
         let firstMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
         #expect(firstMs < 100.0)
 
-        // Zero, negative, and NaN timeouts must return promptly without trapping.
+        // Second wait with no new writes must actually block until timeout (proving EV_CLEAR coalesced all 8 writes).
+        let tIdle = DispatchTime.now().uptimeNanoseconds
+        watcher.wait(seconds: 0.06)
+        let idleMs = Double(DispatchTime.now().uptimeNanoseconds - tIdle) / 1e6
+        #expect(idleMs >= 30.0)
+
+        // Live concurrent write wakes a blocked wait() promptly (proving EV_CLEAR stays armed, unlike EV_ONESHOT).
+        let writeDone = DispatchGroup()
+        writeDone.enter()
+        let liveFile = dir.appendingPathComponent("live-wakeup.json")
+        Thread.detachNewThread {
+            defer { writeDone.leave() }
+            Thread.sleep(forTimeInterval: 0.025)
+            try? Data("ok".utf8).write(to: liveFile)
+        }
+        let tLive = DispatchTime.now().uptimeNanoseconds
+        watcher.wait(seconds: 2.0)
+        let liveMs = Double(DispatchTime.now().uptimeNanoseconds - tLive) / 1e6
+        #expect(writeDone.wait(timeout: .now() + 2) == .success)
+        #expect(liveMs < 500.0)
+
+        // Zero, negative, NaN, and infinite timeouts must all clamp and return promptly without trapping.
+        let tClamp = DispatchTime.now().uptimeNanoseconds
         watcher.wait(seconds: 0)
         watcher.wait(seconds: -5)
         watcher.wait(seconds: .nan)
+        watcher.wait(seconds: .infinity)
+        watcher.wait(seconds: -.infinity)
+        let clampMs = Double(DispatchTime.now().uptimeNanoseconds - tClamp) / 1e6
+        #expect(clampMs < 100.0)
+
+        // Missing directory must throw ENOENT and regular file path must throw ENOTDIR without leaking descriptors.
+        do {
+            _ = try JobDirectoryWatcher(dir: dir.appendingPathComponent("does-not-exist"))
+            Issue.record("Expected ENOENT for missing watch directory")
+        } catch {
+            #expect((error as? POSIXError)?.code == .ENOENT)
+        }
+        do {
+            _ = try JobDirectoryWatcher(dir: liveFile)
+            Issue.record("Expected ENOTDIR for non-directory path")
+        } catch {
+            #expect((error as? POSIXError)?.code == .ENOTDIR)
+        }
     }
 
     // MARK: - GeminiSync Regression Tests

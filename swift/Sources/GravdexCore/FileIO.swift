@@ -686,46 +686,75 @@ final class LineCache<Value> {
 }
 
 final class JobDirectoryWatcher {
-    private final class WakeState: @unchecked Sendable {
-        private let condition = NSCondition()
-        private var pending = false
-
-        func notify() {
-            condition.lock()
-            pending = true
-            condition.signal()
-            condition.unlock()
-        }
-
-        func wait(seconds: Double) {
-            let clamped = max(0, seconds.isFinite ? seconds : 0)
-            let deadline = Date(timeIntervalSinceNow: clamped)
-            condition.lock()
-            defer { condition.unlock() }
-            while !pending {
-                if clamped == 0 || !condition.wait(until: deadline) {
-                    return
-                }
-            }
-            pending = false
-        }
-    }
-
-    private let source: DispatchSourceFileSystemObject
-    private let state = WakeState()
+    private let kq: Int32
+    private let fd: Int32
 
     init(dir: URL) throws {
-        let fd = open(dir.path, O_EVTONLY | O_CLOEXEC)
-        guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-        source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete], queue: .global())
-        let registered = DispatchSemaphore(value: 0)
-        source.setRegistrationHandler { registered.signal() }
-        source.setEventHandler { [state] in state.notify() }
-        source.setCancelHandler { close(fd) }
-        source.activate()
-        registered.wait()
+        let dirFD = open(dir.path, O_EVTONLY | O_DIRECTORY | O_CLOEXEC)
+        guard dirFD >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        let queue = kqueue()
+        guard queue >= 0 else {
+            let err = errno
+            close(dirFD)
+            throw POSIXError(.init(rawValue: err) ?? .EIO)
+        }
+        _ = fcntl(queue, F_SETFD, FD_CLOEXEC)
+        var change = kevent64_s(
+            ident: UInt64(dirFD),
+            filter: Int16(EVFILT_VNODE),
+            flags: UInt16(EV_ADD | EV_CLEAR),
+            fflags: UInt32(NOTE_WRITE | NOTE_RENAME | NOTE_DELETE),
+            data: 0,
+            udata: 0,
+            ext: (0, 0)
+        )
+        var rc: Int32 = -1
+        var regErr: Int32 = 0
+        while true {
+            rc = kevent64(queue, &change, 1, nil, 0, 0, nil)
+            if rc == 0 { break }
+            regErr = errno
+            if regErr != EINTR { break }
+        }
+        guard rc == 0 else {
+            close(queue)
+            close(dirFD)
+            throw POSIXError(.init(rawValue: regErr) ?? .EIO)
+        }
+        self.kq = queue
+        self.fd = dirFD
     }
 
-    func wait(seconds: Double) { state.wait(seconds: seconds) }
-    deinit { source.cancel() }
+    func wait(seconds: Double) {
+        withExtendedLifetime(self) {
+            let clamped = (seconds.isFinite && seconds > 0) ? min(seconds, 86_400) : 0
+            let deadline = clamped > 0 ? ProcessInfo.processInfo.systemUptime + clamped : 0
+            var event = kevent64_s()
+            while true {
+                let remaining = clamped > 0 ? max(0, deadline - ProcessInfo.processInfo.systemUptime) : 0
+                let whole = floor(remaining)
+                let nanos = Int((remaining - whole) * 1_000_000_000)
+                var ts = timespec(tv_sec: Int(whole), tv_nsec: max(0, min(999_999_999, nanos)))
+                let rc = kevent64(kq, nil, 0, &event, 1, 0, &ts)
+                if rc < 0 {
+                    let err = errno
+                    if err == EINTR {
+                        if clamped == 0 || ProcessInfo.processInfo.systemUptime >= deadline { return }
+                        continue
+                    }
+                    // Back off briefly on unexpected kernel error (e.g. EBADF) to prevent busy-spin.
+                    if clamped > 0 && remaining > 0 {
+                        Thread.sleep(forTimeInterval: min(0.05, remaining))
+                    }
+                    return
+                }
+                return
+            }
+        }
+    }
+
+    deinit {
+        close(kq)
+        close(fd)
+    }
 }

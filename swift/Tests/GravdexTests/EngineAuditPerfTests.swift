@@ -474,18 +474,17 @@ private final class RawHTTPClient {
 
         // B22: Concurrent listCodexThreads coalesces into 1 legacy fallback sequence, and next force call remembers capability (only 1 RPC).
         let group = DispatchGroup()
-        let resultsLock = NSLock()
-        var threadCounts: [Int] = []
+        let threadCounts = OSAllocatedUnfairLock<[Int]>(initialState: [])
         for _ in 0..<4 {
             group.enter()
-            DispatchQueue.global().async {
+            Thread.detachNewThread {
+                defer { group.leave() }
                 let items = engine.listCodexThreads(limit: 10, force: true)
-                resultsLock.withLock { threadCounts.append(items.count) }
-                group.leave()
+                threadCounts.withLock { $0.append(items.count) }
             }
         }
-        group.wait()
-        #expect(threadCounts == [1, 1, 1, 1])
+        try #require(group.wait(timeout: .now() + 15) == .success)
+        #expect(threadCounts.withLock { $0 } == [1, 1, 1, 1])
 
         let logAfterFirst = try String(contentsOf: rpcLog).split(separator: "\n").filter { $0.contains("\"thread/list\"") }
         // 1 rejected useStateDbOnly + 1 fallback = 2 total across all 4 concurrent callers.
@@ -631,7 +630,7 @@ private final class RawHTTPClient {
         let startDone = DispatchGroup()
         let startFailed = OSAllocatedUnfairLock<Bool>(initialState: false)
         startDone.enter()
-        DispatchQueue.global().async {
+        Thread.detachNewThread {
             defer { startDone.leave() }
             do {
                 try engine.ensureStarted()

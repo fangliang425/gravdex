@@ -92,6 +92,9 @@ final class CodexEngine: @unchecked Sendable {
     private var jobs: [String: JobRecord] = [:]
     private var jobVersions: [String: UInt64] = [:]
     private var jobDoneSems: [String: [DispatchSemaphore]] = [:]
+    private var activeJobThreads: Int = 0
+    private static let maxActiveJobThreads = 64
+    private let quotaQueue = DispatchQueue(label: "Gravdex.quota", qos: .userInitiated)
     private var diagLogs: [DiagLogEntry] = []
     private var diagSeq: UInt64 = 0
     private var stderrTail: [String] = []
@@ -776,18 +779,24 @@ final class CodexEngine: @unchecked Sendable {
         quotaRefreshing = group
         stateLock.unlock()
 
-        @Sendable func refresh() -> QuotaPayload {
+        @Sendable func runRefresh(_ engine: CodexEngine) -> QuotaPayload {
             defer {
-                stateLock.withLock { quotaRefreshing = nil }
+                engine.stateLock.withLock { engine.quotaRefreshing = nil }
                 group.leave()
             }
-            return fetchQuotaLive()
+            return engine.fetchQuotaLive()
         }
         if !force, let cached {
-            DispatchQueue.global(qos: .utility).async { _ = refresh() }
+            quotaQueue.async { [weak self] in
+                guard let self else {
+                    group.leave()
+                    return
+                }
+                _ = runRefresh(self)
+            }
             return cached.payload
         }
-        return refresh()
+        return runRefresh(self)
     }
 
     private func fetchQuotaLive() -> QuotaPayload {
@@ -1607,6 +1616,15 @@ final class CodexEngine: @unchecked Sendable {
 
         stateLock.lock()
         guard !shuttingDown else { stateLock.unlock(); throw CancellationError() }
+        guard activeJobThreads < Self.maxActiveJobThreads else {
+            stateLock.unlock()
+            throw NSError(domain: "GravdexCodex", code: 429, userInfo: [
+                NSLocalizedDescriptionKey: GravdexL10n.text(
+                    "并发异步任务数已达上限（\(Self.maxActiveJobThreads)），请稍后再试。",
+                    "Too many concurrent async jobs (limit: \(Self.maxActiveJobThreads)); please retry later."
+                ),
+            ])
+        }
         if sandbox == "workspace-write" && resolved.preventConcurrent, let existing = activeWriters[canonCwd] {
             let elapsed = max(0, Int(nowTs - existing.startedAt))
             stateLock.unlock()
@@ -1617,6 +1635,7 @@ final class CodexEngine: @unchecked Sendable {
         if sandbox == "workspace-write" && resolved.preventConcurrent {
             activeWriters[canonCwd] = (jid, nowTs)
         }
+        activeJobThreads += 1
 
         let job = JobRecord(
             job_id: jid, status: "running", phase: "connecting",
@@ -1645,11 +1664,14 @@ final class CodexEngine: @unchecked Sendable {
         }
         notifyUI()
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        // Run blocking turn execution on a dedicated OS thread rather than DispatchQueue.global(),
+        // avoiding non-overcommit thread-pool starvation under low-core Swift Concurrency workloads.
+        let jobThread = Thread { [weak self] in
             guard let self = self else { return }
             var terminalJob: (JobRecord, UInt64)?
             defer {
                 self.stateLock.lock()
+                self.activeJobThreads = max(0, self.activeJobThreads - 1)
                 if self.activeWriters[canonCwd]?.ownerId == jid {
                     self.activeWriters.removeValue(forKey: canonCwd)
                 }
@@ -1748,6 +1770,9 @@ final class CodexEngine: @unchecked Sendable {
                 }
             }
         }
+        jobThread.name = "Gravdex.job.\(jid)"
+        jobThread.qualityOfService = .userInitiated
+        jobThread.start()
 
         return job
     }
