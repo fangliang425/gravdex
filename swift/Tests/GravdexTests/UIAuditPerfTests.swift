@@ -1,9 +1,23 @@
 import AppKit
 import Combine
 import Foundation
+import os
 import SwiftUI
 import Testing
 @testable import GravdexCore
+
+private final class HookUserDefaults: UserDefaults {
+    private let onStringForKey: (String) -> String?
+
+    init(onStringForKey: @escaping (String) -> String?) {
+        self.onStringForKey = onStringForKey
+        super.init(suiteName: nil)!
+    }
+
+    override func string(forKey defaultName: String) -> String? {
+        onStringForKey(defaultName)
+    }
+}
 
 @Suite(.serialized)
 struct UIAuditPerfTests {
@@ -33,12 +47,23 @@ struct UIAuditPerfTests {
     // MARK: - L10n Thread-Safety & Cache Population Regression
 
     @Test func l10nColdCachePopulationAndConcurrentAccess() throws {
+        struct ObserverBox: Sendable {
+            var observed: AppLanguage?
+            var notifyCount = 0
+            var reentrantPersistTriggered = false
+            var coldReadInNotify: AppLanguage?
+            var reentrantMode: Int = 0 // 0=normal, 1=persisting re-enter once, 2=cold read in notify
+        }
+
         let suiteName = "com.gravdex.test.l10n.\(UUID().uuidString)"
         let isolated = try #require(UserDefaults(suiteName: suiteName))
         let original = GravdexL10n.current
+        var stressTimedOut = false
         defer {
-            GravdexL10n.setCurrent(original, persist: false)
-            isolated.removePersistentDomain(forName: suiteName)
+            if !stressTimedOut {
+                GravdexL10n.setCurrent(original, persist: false)
+                isolated.removePersistentDomain(forName: suiteName)
+            }
         }
 
         // Cold read populates cache without mutating UserDefaults.standard.
@@ -46,7 +71,41 @@ struct UIAuditPerfTests {
         let firstRead = GravdexL10n.current
         #expect(firstRead == GravdexL10n.storedOrSystem())
 
-        // Concurrent readers & writers using isolated defaults stay consistent without crashes.
+        // Deterministic verification that `state` is never held across storedOrSystem(defaults:)
+        // and that a stale cold read neither overwrites a concurrent setCurrent nor poisons cache after ABA resetCache().
+        var hookCalls = 0
+        let concurrentWriteHook = HookUserDefaults { key in
+            guard key == GravdexMeta.languagePrefKey else { return nil }
+            hookCalls += 1
+            // Re-entering GravdexL10n while resolving would trap OSAllocatedUnfairLock if `state` were held.
+            GravdexL10n.setCurrent(.en, persist: false)
+            _ = GravdexL10n.current
+            return "zh"
+        }
+        GravdexL10n.resetCache()
+        #expect(GravdexL10n.current(defaults: concurrentWriteHook) == .en)
+        #expect(GravdexL10n.current == .en)
+        #expect(hookCalls == 1)
+
+        var abaCalls = 0
+        let abaHook = HookUserDefaults { key in
+            guard key == GravdexMeta.languagePrefKey else { return nil }
+            abaCalls += 1
+            if abaCalls == 1 {
+                // Simulate setCurrent + resetCache racing with an in-flight cold read.
+                GravdexL10n.setCurrent(.en, persist: false)
+                GravdexL10n.resetCache()
+                return "zh"
+            }
+            return "en"
+        }
+        GravdexL10n.resetCache()
+        _ = GravdexL10n.current(defaults: abaHook)
+        // Because generation changed mid-read, the stale "zh" must NOT have been cached.
+        #expect(GravdexL10n.current(defaults: abaHook) == .en)
+        #expect(abaCalls == 2)
+
+        // Concurrent persisting writers using isolated defaults must converge with memory == persisted defaults.
         let group = DispatchGroup()
         let queue = DispatchQueue(label: "gravdex.test.l10n.concurrent", attributes: .concurrent)
         for idx in 0..<64 {
@@ -55,31 +114,132 @@ struct UIAuditPerfTests {
                 defer { group.leave() }
                 let target: AppLanguage = (idx % 2 == 0) ? .en : .zh
                 GravdexL10n.setCurrent(target, persist: true, defaults: isolated)
-                _ = GravdexL10n.current
+                _ = GravdexL10n.current(defaults: isolated)
             }
         }
-        group.wait()
+        let convergeOK = group.wait(timeout: .now() + 10) == .success
+        #expect(convergeOK)
+        if !convergeOK {
+            stressTimedOut = true
+            return
+        }
+        #expect(GravdexL10n.current == GravdexL10n.storedOrSystem(defaults: isolated))
 
-        // Final serialized write must match both in-memory cache and persisted defaults.
-        // Also verify reading GravdexL10n.current inside a synchronous UserDefaults.didChangeNotification observer never traps.
-        var observedDuringNotify: AppLanguage?
+        // Sustained same-domain overlap: persisting writers, external UserDefaults mutations holding an
+        // observer mutex while calling setCurrent, and continuous cold-read resetCache() loops must never AB-BA deadlock.
+        let observerState = OSAllocatedUnfairLock<ObserverBox>(initialState: ObserverBox())
+        let observerMutex = NSRecursiveLock()
         let token = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification,
             object: isolated,
             queue: nil
         ) { _ in
-            observedDuringNotify = GravdexL10n.current
+            observerMutex.lock()
+            defer { observerMutex.unlock() }
+            let mode = observerState.withLock { $0.reentrantMode }
+            if mode == 2 {
+                GravdexL10n.resetCache()
+                let cold = GravdexL10n.current(defaults: isolated)
+                observerState.withLock {
+                    $0.observed = cold
+                    $0.coldReadInNotify = cold
+                    $0.notifyCount += 1
+                }
+                return
+            }
+            let seen = GravdexL10n.current(defaults: isolated)
+            let shouldPersistReenter: Bool = observerState.withLock {
+                $0.observed = seen
+                $0.notifyCount += 1
+                if mode == 1 && !$0.reentrantPersistTriggered {
+                    $0.reentrantPersistTriggered = true
+                    return true
+                }
+                return false
+            }
+            if shouldPersistReenter {
+                GravdexL10n.setCurrent(seen.toggled, persist: true, defaults: isolated)
+            }
         }
         defer { NotificationCenter.default.removeObserver(token) }
 
+        let writersDone = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let writersGroup = DispatchGroup()
+        let stressGroup = DispatchGroup()
+        for worker in 0..<4 {
+            writersGroup.enter()
+            stressGroup.enter()
+            queue.async {
+                defer {
+                    writersGroup.leave()
+                    stressGroup.leave()
+                }
+                for step in 0..<24 {
+                    let target: AppLanguage = ((worker + step) % 2 == 0) ? .en : .zh
+                    if step % 4 == 0 {
+                        // Reverse lock order (observerMutex -> setCurrent) against concurrent setCurrent -> didChange -> observerMutex.
+                        observerMutex.lock()
+                        GravdexL10n.setCurrent(target, persist: true, defaults: isolated)
+                        observerMutex.unlock()
+                    } else if step % 4 == 1 {
+                        isolated.set(step, forKey: "unrelated_key_\(worker)")
+                    } else {
+                        GravdexL10n.setCurrent(target, persist: true, defaults: isolated)
+                    }
+                }
+            }
+        }
+        for _ in 0..<2 {
+            stressGroup.enter()
+            queue.async {
+                defer { stressGroup.leave() }
+                while !writersDone.withLock({ $0 }) {
+                    GravdexL10n.resetCache()
+                    _ = GravdexL10n.current(defaults: isolated)
+                }
+            }
+        }
+        writersGroup.notify(queue: queue) {
+            writersDone.withLock { $0 = true }
+        }
+        let stressOK = stressGroup.wait(timeout: .now() + 10) == .success
+        #expect(stressOK)
+        if !stressOK {
+            writersDone.withLock { $0 = true }
+            stressTimedOut = true
+            return
+        }
+        #expect(observerState.withLock { $0.notifyCount } > 0)
+
+        // Final serialized writes must match both in-memory cache and persisted defaults.
         GravdexL10n.setCurrent(.en, persist: true, defaults: isolated)
         #expect(GravdexL10n.current == .en)
         #expect(GravdexL10n.storedOrSystem(defaults: isolated) == .en)
-        #expect(observedDuringNotify == .en)
+        #expect(observerState.withLock { $0.observed } == .en)
         GravdexL10n.setCurrent(.zh, persist: true, defaults: isolated)
         #expect(GravdexL10n.current == .zh)
         #expect(GravdexL10n.storedOrSystem(defaults: isolated) == .zh)
-        #expect(observedDuringNotify == .zh)
+        #expect(observerState.withLock { $0.observed } == .zh)
+
+        // Deterministic persisting re-entry inside didChangeNotification must converge both memory and defaults to the inner write.
+        observerState.withLock {
+            $0.reentrantMode = 1
+            $0.reentrantPersistTriggered = false
+        }
+        GravdexL10n.setCurrent(.en, persist: true, defaults: isolated)
+        #expect(observerState.withLock { $0.reentrantPersistTriggered } == true)
+        #expect(GravdexL10n.current == .zh)
+        #expect(GravdexL10n.storedOrSystem(defaults: isolated) == .zh)
+
+        // Deterministic cold read (resetCache + current(defaults:)) inside didChangeNotification must not deadlock and must read persisted value.
+        observerState.withLock {
+            $0.reentrantMode = 2
+            $0.coldReadInNotify = nil
+        }
+        GravdexL10n.setCurrent(.en, persist: true, defaults: isolated)
+        #expect(observerState.withLock { $0.coldReadInNotify } == .en)
+        #expect(GravdexL10n.current == .en)
+        #expect(GravdexL10n.storedOrSystem(defaults: isolated) == .en)
     }
 
     // MARK: - CLI Subcommand Regression Tests

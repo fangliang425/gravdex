@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 import Testing
 @testable import GravdexCore
 
@@ -591,6 +592,68 @@ private final class RawHTTPClient {
             try await Task.sleep(nanoseconds: 35_000_000)
         }
         #expect(fired >= 1 && fired <= 5)
+    }
+
+    @Test func testShutdownAbortsHungStartupHandshakePromptly() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let startedFlag = dir.appendingPathComponent("started")
+        let stub = dir.appendingPathComponent("codex-hang-init")
+        let script = #"""
+        #!/usr/bin/python3
+        import pathlib, sys, time
+        sys.stdin.readline()
+        pathlib.Path(sys.argv[0]).parent.joinpath("started").write_text("1")
+        time.sleep(30)
+        """#
+        try Data(script.utf8).write(to: stub)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stub.path)
+
+        let bindings = BindingStore(
+            bindingsURL: dir.appendingPathComponent("b"),
+            agySessionsURL: dir.appendingPathComponent("a"),
+            messagesURL: dir.appendingPathComponent("m"),
+            runtimeCtxURL: dir.appendingPathComponent("r"),
+            projectsDir: dir,
+            databaseURL: dir.appendingPathComponent("agy.db"),
+            annotationsDir: dir.appendingPathComponent("annotations")
+        )
+        let engine = CodexEngine(
+            jobStore: JobFileStore(dir: dir.appendingPathComponent("jobs")),
+            telemetryStore: TelemetryStore(fileURL: dir.appendingPathComponent("t")),
+            bindingStore: bindings,
+            quotaURL: dir.appendingPathComponent("q"),
+            configURL: dir.appendingPathComponent("defaults"),
+            binaryLookup: { stub.path }
+        )
+
+        let startDone = DispatchGroup()
+        let startFailed = OSAllocatedUnfairLock<Bool>(initialState: false)
+        startDone.enter()
+        DispatchQueue.global().async {
+            defer { startDone.leave() }
+            do {
+                try engine.ensureStarted()
+            } catch {
+                startFailed.withLock { $0 = true }
+            }
+        }
+
+        // Wait deterministically until the stub process has started and received `initialize`.
+        let readyDeadline = ProcessInfo.processInfo.systemUptime + 5.0
+        while !FileManager.default.fileExists(atPath: startedFlag.path) && ProcessInfo.processInfo.systemUptime < readyDeadline {
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        #expect(FileManager.default.fileExists(atPath: startedFlag.path))
+
+        let t0 = ProcessInfo.processInfo.systemUptime
+        engine.shutdown()
+        let shutdownElapsed = ProcessInfo.processInfo.systemUptime - t0
+        #expect(startDone.wait(timeout: .now() + 5) == .success)
+        #expect(startFailed.withLock { $0 } == true)
+        // Must abort immediately instead of stalling on the 20s initialize timeout.
+        #expect(shutdownElapsed < 3.0)
     }
 
     // MARK: - 5. Reproducible Micro-Benchmarks

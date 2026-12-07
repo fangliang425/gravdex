@@ -18,7 +18,79 @@ jobs:
         run: swift --version
       - name: Run SwiftPM test suite
         working-directory: swift
-        run: script -q /dev/null swift test
+        run: |
+          TIMEOUT_FLAG=$(mktemp "${TMPDIR:-/tmp}/gravdex-ci-timeout.XXXXXX")
+          WATCHDOG_PID=""
+          TEST_PID=""
+          collect_descendants() {
+            local pid="$1"
+            local child
+            for child in $(pgrep -P "$pid" 2>/dev/null || true); do
+              echo "$child"
+              collect_descendants "$child"
+            done
+          }
+          cleanup() {
+            if [ -n "$WATCHDOG_PID" ]; then
+              pkill -P "$WATCHDOG_PID" 2>/dev/null || true
+              kill "$WATCHDOG_PID" 2>/dev/null || true
+              wait "$WATCHDOG_PID" 2>/dev/null || true
+            fi
+            if [ -n "$TEST_PID" ] && kill -0 "$TEST_PID" 2>/dev/null; then
+              for p in $(collect_descendants "$TEST_PID") "$TEST_PID"; do
+                kill -TERM "$p" 2>/dev/null || true
+              done
+            fi
+            rm -f "$TIMEOUT_FLAG"
+          }
+          trap cleanup EXIT INT TERM
+
+          script -q /dev/null swift test &
+          TEST_PID=$!
+          (
+            SLEEP_PID=""
+            trap '[ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2>/dev/null || true; exit 0' TERM
+            for _ in $(seq 1 240); do
+              kill -0 "$TEST_PID" 2>/dev/null || exit 0
+              sleep 1 </dev/null >/dev/null 2>&1 &
+              SLEEP_PID=$!
+              wait "$SLEEP_PID" 2>/dev/null || true
+              SLEEP_PID=""
+            done
+            if kill -0 "$TEST_PID" 2>/dev/null; then
+              trap '' TERM INT
+              echo "1" > "$TIMEOUT_FLAG"
+              echo "::error::swift test exceeded 240s; capturing macOS thread samples"
+              PIDS=$(collect_descendants "$TEST_PID" | awk '!seen[$0]++')
+              for p in $PIDS; do
+                if kill -0 "$p" 2>/dev/null; then
+                  echo "=== sample pid $p ==="
+                  sample "$p" 1 -mayDie 2>&1 || true
+                fi
+              done
+              for p in $PIDS "$TEST_PID"; do
+                kill -TERM "$p" 2>/dev/null || true
+              done
+              sleep 2 </dev/null >/dev/null 2>&1
+              for p in $PIDS "$TEST_PID"; do
+                if kill -0 "$p" 2>/dev/null; then
+                  kill -KILL "$p" 2>/dev/null || true
+                fi
+              done
+            fi
+          ) &
+          WATCHDOG_PID=$!
+
+          set +e
+          wait "$TEST_PID"
+          STATUS=$?
+          TEST_PID=""
+          if [ -s "$TIMEOUT_FLAG" ]; then
+            wait "$WATCHDOG_PID" 2>/dev/null || true
+            WATCHDOG_PID=""
+            exit 124
+          fi
+          exit "$STATUS"
 
   build-app-bundle:
     name: Build & Verify Gravdex.app (macOS)

@@ -294,6 +294,7 @@ final class CodexEngine: @unchecked Sendable {
         p.environment = env
 
         let inPipe = Pipe()
+        _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         let outPipe = Pipe()
         let errPipe = Pipe()
         p.standardInput = inPipe
@@ -313,7 +314,12 @@ final class CodexEngine: @unchecked Sendable {
         self.stdinHandle = inPipe.fileHandleForWriting
         self.procStartedAt = Date().timeIntervalSince1970
         self.procLastExitCode = nil
+        let aborted = shuttingDown
         stateLock.unlock()
+        if aborted {
+            terminateProcLocked()
+            throw CancellationError()
+        }
 
         recordDiag(source: "codex", level: "info", message: "Spawned official codex app-server (pid=\(p.processIdentifier))")
 
@@ -364,6 +370,10 @@ final class CodexEngine: @unchecked Sendable {
                 ])
             }
             stateLock.lock()
+            if shuttingDown {
+                stateLock.unlock()
+                throw CancellationError()
+            }
             if self.proc === p {
                 self.procReady = true
                 self.userAgent = ua
@@ -511,12 +521,18 @@ final class CodexEngine: @unchecked Sendable {
         stateLock.unlock()
 
         // Close stdin and wake blocked waiters immediately before waiting on process exit.
-        if let fh { writeLock.withLock { try? fh.close() } }
+        // Try writeLock non-blockingly first so a sendJSON blocked on a full pipe buffer cannot
+        // deadlock shutdown/reset; if busy, terminate/kill the child first so write(2) returns EPIPE.
+        var stdinClosed = false
+        if let fh, writeLock.try() {
+            try? fh.close()
+            writeLock.unlock()
+            stdinClosed = true
+        }
         for w in waiters { w.sem.signal() }
         for ch in channels { ch.push(nil) }
 
-        guard let proc = p else { return }
-        if proc.isRunning {
+        if let proc = p, proc.isRunning {
             proc.terminate()
             let deadline = ProcessInfo.processInfo.systemUptime + 2.5
             while proc.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
@@ -527,7 +543,10 @@ final class CodexEngine: @unchecked Sendable {
                 proc.waitUntilExit()
             }
         }
-        notifyUI()
+        if let fh, !stdinClosed {
+            writeLock.withLock { try? fh.close() }
+        }
+        if p != nil { notifyUI() }
     }
 
     func shutdown() {
@@ -550,11 +569,18 @@ final class CodexEngine: @unchecked Sendable {
         }
         let allSems = jobDoneSems.values.flatMap { $0 }
         jobDoneSems.removeAll()
+        // If startLocked() is blocked in its handshake while holding lifecycleLock, wake its
+        // pending RPC waiters and terminate the spawning subprocess immediately so shutdown never stalls.
+        let startupProc = !procReady ? proc : nil
+        let startupWaiters = !procReady ? Array(pending.values) : []
+        if !procReady { pending.removeAll() }
         stateLock.unlock()
 
         for (j, ver) in interrupted { persistJob(j, version: ver) }
         if !interrupted.isEmpty { notifyUI(immediate: true) }
         for s in allSems { s.signal() }
+        for w in startupWaiters { w.sem.signal() }
+        if let sp = startupProc, sp.isRunning { sp.terminate() }
 
         lifecycleLock.lock()
         terminateProcLocked()
@@ -576,7 +602,8 @@ final class CodexEngine: @unchecked Sendable {
         defer { writeLock.unlock() }
         stateLock.lock()
         let fh = self.stdinHandle
-        let alive = self.proc?.isRunning == true
+        let alive = !self.shuttingDown
+            && self.proc?.isRunning == true
             && (allowDuringInit || self.procReady)
             && (expected == nil || proc === expected)
         stateLock.unlock()
@@ -592,6 +619,10 @@ final class CodexEngine: @unchecked Sendable {
                              expected: Process? = nil, allowDuringInit: Bool = false) throws -> [String: Any] {
         let waiter = PendingRPC()
         stateLock.lock()
+        if shuttingDown {
+            stateLock.unlock()
+            throw CancellationError()
+        }
         let rid = nextId
         nextId += 1
         pending[rid] = waiter
