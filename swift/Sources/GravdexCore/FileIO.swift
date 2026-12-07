@@ -8,6 +8,14 @@ struct FileStamp: Equatable {
     let nanos: Int
     let size: Int64
 
+    init(stat s: stat) {
+        device = s.st_dev
+        inode = s.st_ino
+        seconds = s.st_mtimespec.tv_sec
+        nanos = s.st_mtimespec.tv_nsec
+        size = s.st_size
+    }
+
     init?(_ url: URL) {
         self.init(path: url.path)
     }
@@ -15,22 +23,38 @@ struct FileStamp: Equatable {
     init?(path: String) {
         var s = stat()
         guard stat(path, &s) == 0 else { return nil }
-        device = s.st_dev
-        inode = s.st_ino
-        seconds = s.st_mtimespec.tv_sec
-        nanos = s.st_mtimespec.tv_nsec
-        size = s.st_size
+        self.init(stat: s)
+    }
+
+    init?(linkPath: String) {
+        var s = stat()
+        guard lstat(linkPath, &s) == 0 else { return nil }
+        self.init(stat: s)
     }
 }
 
-// The owner serializes access. A nonblocking kqueue read checks every registered
-// vnode in one syscall. On descriptor exhaustion the caller checks file stamps.
+// The owner serializes access. A nonblocking kevent64(KEVENT_FLAG_IMMEDIATE)
+// checks every registered vnode in one fast syscall (~200ns). On descriptor
+// exhaustion the caller falls back to file stamps.
 final class VnodeChanges {
+    private struct VnodeKey: Hashable {
+        let dev: dev_t
+        let ino: UInt64
+    }
+
     // Three indexes can coexist, with old and new subscriptions briefly
-    // overlapping during refresh. Reserve the other half for RPC, SQLite and HTTP.
-    private static let descriptorBudget = max(1, Int(sysconf(_SC_OPEN_MAX)) / 12)
-    private let queue = kqueue()
+    // overlapping during refresh. Reserve plenty of FDs for RPC, SQLite and HTTP,
+    // while capping the budget so high RLIMIT_NOFILE cannot open unbounded FDs.
+    private static let descriptorBudget: Int = {
+        let raw = sysconf(_SC_OPEN_MAX)
+        let scaled = raw > 0 ? Int(raw) / 12 : 1
+        return min(512, max(1, scaled))
+    }()
+
+    private var queue: Int32 = kqueue()
     private var descriptors: [Int32] = []
+    private var byInode: [VnodeKey: (fd: Int32, fflags: UInt32)] = [:]
+    private var pendingChanges: [kevent64_s] = []
     private(set) var complete = true
 
     init() {
@@ -38,29 +62,105 @@ final class VnodeChanges {
         if complete { _ = fcntl(queue, F_SETFD, FD_CLOEXEC) }
     }
 
-    func watch(_ path: String, contents: Bool = true, link: Bool = false) {
-        guard complete else { return }
-        guard descriptors.count < Self.descriptorBudget else { fallBackToStamps(); return }
-        let fd = open(path, O_EVTONLY | O_CLOEXEC | (link ? O_SYMLINK : 0))
-        guard fd >= 0 else { fallBackToStamps(); return }
+    private func enqueue(fd: Int32, fflags: UInt32) {
+        pendingChanges.append(kevent64_s(
+            ident: UInt64(fd),
+            filter: Int16(EVFILT_VNODE),
+            flags: UInt16(EV_ADD | EV_CLEAR),
+            fflags: fflags,
+            data: 0,
+            udata: 0,
+            ext: (0, 0)
+        ))
+    }
+
+    /// Commits all queued EV_ADD registrations in a single kevent64 syscall.
+    func flush() {
+        guard complete, !pendingChanges.isEmpty else { return }
+        let count = Int32(pendingChanges.count)
+        let ok = pendingChanges.withUnsafeBufferPointer { buf -> Bool in
+            guard let base = buf.baseAddress else { return true }
+            while true {
+                let rc = kevent64(queue, base, count, nil, 0, 0, nil)
+                if rc == 0 { return true }
+                if errno == EINTR { continue }
+                return false
+            }
+        }
+        pendingChanges.removeAll(keepingCapacity: true)
+        if !ok { fallBackToStamps() }
+    }
+
+    @discardableResult
+    func watch(_ path: String, contents: Bool = true, link: Bool = false, statInfo: stat? = nil, immediate: Bool = true) -> Int32 {
+        guard complete else { return -1 }
         var flags = UInt32(NOTE_RENAME | NOTE_DELETE | NOTE_REVOKE | NOTE_ATTRIB)
         if contents { flags |= UInt32(NOTE_WRITE | NOTE_EXTEND) }
-        var change = kevent(ident: UInt(fd), filter: Int16(EVFILT_VNODE), flags: UInt16(EV_ADD | EV_CLEAR),
-                            fflags: flags, data: 0, udata: nil)
-        if kevent(queue, &change, 1, nil, 0, nil) == 0 { descriptors.append(fd) }
-        else { close(fd); fallBackToStamps() }
+
+        if let info = statInfo {
+            let key = VnodeKey(dev: info.st_dev, ino: info.st_ino)
+            if let existing = byInode[key] {
+                if (existing.fflags & flags) == flags { return existing.fd }
+                let merged = existing.fflags | flags
+                enqueue(fd: existing.fd, fflags: merged)
+                byInode[key] = (existing.fd, merged)
+                if immediate { flush() }
+                return complete ? existing.fd : -1
+            }
+        }
+
+        guard descriptors.count < Self.descriptorBudget else { fallBackToStamps(); return -1 }
+        let fd = open(path, O_EVTONLY | O_CLOEXEC | (link ? O_SYMLINK : 0))
+        guard fd >= 0 else { fallBackToStamps(); return -1 }
+
+        var st = stat()
+        let key: VnodeKey?
+        if let info = statInfo {
+            key = VnodeKey(dev: info.st_dev, ino: info.st_ino)
+        } else if fstat(fd, &st) == 0 {
+            let k = VnodeKey(dev: st.st_dev, ino: st.st_ino)
+            if let existing = byInode[k] {
+                close(fd)
+                if (existing.fflags & flags) == flags { return existing.fd }
+                let merged = existing.fflags | flags
+                enqueue(fd: existing.fd, fflags: merged)
+                byInode[k] = (existing.fd, merged)
+                if immediate { flush() }
+                return complete ? existing.fd : -1
+            }
+            key = k
+        } else {
+            key = nil
+        }
+
+        descriptors.append(fd)
+        if let key { byInode[key] = (fd, flags) }
+        enqueue(fd: fd, fflags: flags)
+        if immediate { flush() }
+        return complete ? fd : -1
     }
 
     private func fallBackToStamps() {
         complete = false
+        pendingChanges.removeAll()
         for fd in descriptors { close(fd) }
         descriptors.removeAll()
+        byInode.removeAll()
+        if queue >= 0 {
+            close(queue)
+            queue = -1
+        }
     }
 
     func changed() -> Bool {
+        if !pendingChanges.isEmpty { flush() }
         guard queue >= 0, complete else { return true }
-        var event = kevent(), timeout = timespec()
-        return kevent(queue, nil, 0, &event, 1, &timeout) != 0
+        var event = kevent64_s()
+        while true {
+            let rc = kevent64(queue, nil, 0, &event, 1, UInt32(KEVENT_FLAG_IMMEDIATE), nil)
+            if rc < 0 && errno == EINTR { continue }
+            return rc != 0
+        }
     }
 
     deinit {
@@ -78,15 +178,39 @@ final class ProjectDirectorySnapshot {
     private var values: [String: String] = [:]
     private var inputChanged = false
 
+    @inline(__always)
+    private static func parentPath(of path: String) -> String {
+        guard let slash = path.lastIndex(of: "/") else { return "" }
+        if slash == path.startIndex { return "/" }
+        return String(path[..<slash])
+    }
+
     private func watchPath(_ path: String) {
         var part = path
+        while part.count > 1 && part.hasSuffix("/") { part.removeLast() }
         while part != "/" && !part.isEmpty && watched.insert(part).inserted {
-            let parent = (part as NSString).deletingLastPathComponent
+            let parent = Self.parentPath(of: part)
             var info = stat()
             if lstat(part, &info) == 0 {
-                monitor.watch(part, contents: false, link: info.st_mode & S_IFMT == S_IFLNK)
-            } else if missingParents.insert(parent).inserted {
-                monitor.watch(parent)
+                let isLink = (info.st_mode & S_IFMT) == S_IFLNK
+                monitor.watch(part, contents: false, link: isLink, statInfo: info, immediate: false)
+            } else {
+                // Only watch parent when it exists; otherwise keep climbing until
+                // we reach the deepest existing ancestor so missing subtrees do not
+                // poison the entire kqueue monitor.
+                var parentInfo = stat()
+                if !parent.isEmpty && lstat(parent, &parentInfo) == 0, missingParents.insert(parent).inserted {
+                    let parentIsLink = (parentInfo.st_mode & S_IFMT) == S_IFLNK
+                    if parentIsLink {
+                        monitor.watch(parent, contents: false, link: true, statInfo: parentInfo, immediate: false)
+                        var targetInfo = stat()
+                        if stat(parent, &targetInfo) == 0 {
+                            monitor.watch(parent, contents: true, link: false, statInfo: targetInfo, immediate: false)
+                        }
+                    } else {
+                        monitor.watch(parent, contents: true, link: false, statInfo: parentInfo, immediate: false)
+                    }
+                }
             }
             part = parent
         }
@@ -94,10 +218,13 @@ final class ProjectDirectorySnapshot {
 
     func normalized(_ path: String) -> String? {
         if let known = values[path] { return known.isEmpty ? nil : known }
-        let raw = (path.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = trimmed.hasPrefix("~") ? (trimmed as NSString).expandingTildeInPath : trimmed
         if raw.hasPrefix("/") {
             watchPath(raw)
-            watchPath(GravdexFmt.normPath(raw))
+            let norm = GravdexFmt.normPath(raw)
+            if norm != raw { watchPath(norm) }
+            monitor.flush()
         }
         let value = GravdexFmt.normalizedProjectDirectory(path)
         values[path] = value ?? ""
@@ -108,8 +235,10 @@ final class ProjectDirectorySnapshot {
     // A simultaneous replacement either changes the stamp or queues an event.
     func watchInput(_ path: String, stamp: FileStamp?) {
         watchPath(path)
-        watchPath(GravdexFmt.normPath(path))
-        if stamp != nil { monitor.watch(path) }
+        let norm = GravdexFmt.normPath(path)
+        if norm != path { watchPath(norm) }
+        if stamp != nil { monitor.watch(path, contents: true, immediate: false) }
+        monitor.flush()
         if FileStamp(path: path) != stamp { inputChanged = true }
     }
 
@@ -120,7 +249,7 @@ final class ProjectDirectorySnapshot {
     }
 
     func fallbackDirectoriesMatch() -> Bool {
-        guard !monitor.complete else { return false }
+        guard !monitor.complete, !inputChanged else { return false }
         return values.allSatisfy { (GravdexFmt.normalizedProjectDirectory($0.key) ?? "") == $0.value }
     }
 }
@@ -129,6 +258,7 @@ final class ProjectDirectorySnapshot {
 final class StampedDirectory {
     private let directory: URL
     private let suffix: String
+    private let suffixBytes: [UInt8]
     private let path: String
     private(set) var stamp: FileStamp?
     private var changes: VnodeChanges?
@@ -140,6 +270,7 @@ final class StampedDirectory {
     init(_ directory: URL, extension suffix: String) {
         self.directory = directory
         self.suffix = suffix
+        self.suffixBytes = Array(suffix.utf8)
         path = directory.path
     }
 
@@ -153,6 +284,34 @@ final class StampedDirectory {
         return !dirty
     }
 
+    private func listMatchingNames() -> [String]? {
+        guard let dir = opendir(path) else { return nil }
+        defer { closedir(dir) }
+        var names: [String] = []
+        let suffixLen = suffixBytes.count
+        while let entry = readdir(dir) {
+            let nameLen = Int(entry.pointee.d_namlen)
+            if nameLen == 0 { continue }
+            let matched = withUnsafePointer(to: &entry.pointee.d_name) { ptr -> String? in
+                let raw = UnsafeRawPointer(ptr).assumingMemoryBound(to: UInt8.self)
+                // Skip "." and ".."
+                if raw[0] == 46 && (nameLen == 1 || (nameLen == 2 && raw[1] == 46)) { return nil }
+                if suffixLen > 0 {
+                    // Match URL.pathExtension == suffix: requires '.' at index > 0 followed by exact suffix.
+                    guard nameLen > suffixLen + 1 else { return nil }
+                    let dotIdx = nameLen - suffixLen - 1
+                    guard raw[dotIdx] == 46 else { return nil }
+                    for i in 0..<suffixLen where raw[dotIdx + 1 + i] != suffixBytes[i] {
+                        return nil
+                    }
+                }
+                return String(decoding: UnsafeBufferPointer(start: raw, count: nameLen), as: UTF8.self)
+            }
+            if let matched { names.append(matched) }
+        }
+        return names
+    }
+
     func snapshot() -> (revision: UInt64, entries: [URL: FileStamp]) {
         let current = FileStamp(path: path)
         if stamp == current {
@@ -163,21 +322,62 @@ final class StampedDirectory {
         }
         let monitor = VnodeChanges()
         var next: [URL: FileStamp] = [:]
+        var resolvedStamp = current
         if current != nil {
-            monitor.watch(path)
-            guard let urls = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else {
-                changes = nil
-                return (revision, entries)
+            let dirFd = monitor.watch(path, immediate: true)
+            if dirFd >= 0 {
+                var dirSt = stat()
+                resolvedStamp = fstat(dirFd, &dirSt) == 0 ? FileStamp(stat: dirSt) : FileStamp(path: path)
+            } else {
+                resolvedStamp = FileStamp(path: path)
             }
-            for url in urls where url.pathExtension == suffix {
-                monitor.watch(url.path)
-                next[url] = FileStamp(url)
+            if resolvedStamp != nil {
+                guard let names = listMatchingNames() else {
+                    if FileStamp(path: path) == nil {
+                        changes = VnodeChanges()
+                        dirty = false
+                        if stamp != nil || !entries.isEmpty { revision &+= 1 }
+                        stamp = nil
+                        entries = [:]
+                        fallbackStamps = []
+                        return (revision, entries)
+                    }
+                    changes = nil
+                    return (revision, entries)
+                }
+                next.reserveCapacity(names.count)
+                var opened: [(url: URL, filePath: String, fd: Int32)] = []
+                opened.reserveCapacity(names.count)
+                for name in names {
+                    let url = directory.appendingPathComponent(name)
+                    let filePath = url.path
+                    let fd = monitor.watch(filePath, immediate: false)
+                    opened.append((url, filePath, fd))
+                }
+                // Register all watched files in one kevent64 syscall BEFORE stamping them.
+                monitor.flush()
+                if monitor.complete {
+                    for item in opened {
+                        var st = stat()
+                        if item.fd >= 0 && fstat(item.fd, &st) == 0 {
+                            next[item.url] = FileStamp(stat: st)
+                        } else if let fileStamp = FileStamp(path: item.filePath) {
+                            next[item.url] = fileStamp
+                        }
+                    }
+                } else {
+                    for item in opened {
+                        if let fileStamp = FileStamp(path: item.filePath) {
+                            next[item.url] = fileStamp
+                        }
+                    }
+                }
             }
         }
         changes = monitor
         dirty = false
-        if current != stamp || next != entries { revision &+= 1 }
-        stamp = current
+        if resolvedStamp != stamp || next != entries { revision &+= 1 }
+        stamp = resolvedStamp
         entries = next
         fallbackStamps = monitor.complete ? [] : next.map { ($0.key.path, $0.value) }
         return (revision, entries)
@@ -186,8 +386,12 @@ final class StampedDirectory {
 
 extension GravdexPaths {
     static func withFileLock<T>(url: URL, _ body: () throws -> T) throws -> T {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let fd = open(url.path + ".lock", O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        let lockPath = url.path + ".lock"
+        var fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        if fd < 0 && errno == ENOENT {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        }
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         defer { close(fd) }
         try exclusive(fd)
@@ -200,20 +404,106 @@ extension GravdexPaths {
         }
     }
 
-    static func appendLine(_ data: Data, to url: URL) throws {
-        let fd = open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o644)
-        guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-        defer { close(fd) }
-        try exclusive(fd)
+    static func writeAll(_ data: Data, to fd: Int32) throws {
+        guard !data.isEmpty else { return }
         try data.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return }
             var offset = 0
             while offset < bytes.count {
-                let n = Darwin.write(fd, bytes.baseAddress!.advanced(by: offset), bytes.count - offset)
+                let n = Darwin.write(fd, base.advanced(by: offset), bytes.count - offset)
                 if n < 0 && errno == EINTR { continue }
                 guard n > 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
                 offset += n
             }
         }
+    }
+
+    static func appendLine(_ data: Data, to url: URL) throws {
+        var fd = open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o644)
+        if fd < 0 && errno == ENOENT {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            fd = open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o644)
+        }
+        guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        try exclusive(fd)
+        try writeAll(data, to: fd)
+    }
+
+    /// Reads an entire file and its matching fstat stamp atomically from a single descriptor.
+    static func readFileWithStamp(path: String) throws -> (stamp: FileStamp, data: Data)? {
+        let fd = open(path, O_RDONLY | O_CLOEXEC)
+        if fd < 0 {
+            if errno == ENOENT || errno == ENOTDIR { return nil }
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        let stamp = FileStamp(stat: st)
+        let data = try readRemaining(fd: fd, hintSize: Int(clamping: st.st_size))
+        return (stamp, data)
+    }
+
+    /// Reads a file using a known size hint without an extra fstat syscall.
+    static func readFileFast(path: String, sizeHint: Int) -> Data? {
+        let fd = open(path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        return try? readRemaining(fd: fd, hintSize: sizeHint)
+    }
+
+    static func readRemaining(fd: Int32, hintSize: Int = 0) throws -> Data {
+        if hintSize > 0 && hintSize <= 16 * 1024 * 1024 {
+            var result = Data(count: hintSize)
+            var total = 0
+            let eofReached = try result.withUnsafeMutableBytes { rawBuf -> Bool in
+                guard let base = rawBuf.baseAddress else { return false }
+                while total < hintSize {
+                    let n = Darwin.read(fd, base.advanced(by: total), hintSize - total)
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        throw POSIXError(.init(rawValue: errno) ?? .EIO)
+                    }
+                    if n == 0 { return true }
+                    total += n
+                }
+                return false
+            }
+            if total < hintSize {
+                result.count = total
+                return result
+            }
+            if eofReached { return result }
+            // Check whether file grew past hintSize.
+            try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 8192) { scratch in
+                guard let base = scratch.baseAddress else { return }
+                while true {
+                    let n = Darwin.read(fd, base, scratch.count)
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        throw POSIXError(.init(rawValue: errno) ?? .EIO)
+                    }
+                    if n == 0 { break }
+                    result.append(base, count: n)
+                }
+            }
+            return result
+        }
+        var result = Data()
+        try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 16384) { scratch in
+            guard let base = scratch.baseAddress else { return }
+            while true {
+                let n = Darwin.read(fd, base, scratch.count)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(.init(rawValue: errno) ?? .EIO)
+                }
+                if n == 0 { break }
+                result.append(base, count: n)
+            }
+        }
+        return result
     }
 }
 
@@ -221,55 +511,208 @@ extension GravdexPaths {
 final class LineCache<Value> {
     private var stamp: FileStamp?
     private var offset: UInt64 = 0
-    private var lines: [Data] = []
+    private var buffer = Data()
+    private var lineStarts: [Int] = []
+    private var lineValid: [Bool] = []
     private var values: [Value] = []
-    let decode: (Data) -> Value?
+    private let decodeBytes: (UnsafeBufferPointer<UInt8>, Range<Int>) -> Value?
 
-    init(_ decode: @escaping (Data) -> Value?) { self.decode = decode }
+    init(_ decode: @escaping (Data) -> Value?) {
+        self.decodeBytes = { bytes, range in
+            if range.isEmpty { return decode(Data()) }
+            guard let base = bytes.baseAddress else { return decode(Data()) }
+            let slice = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base.advanced(by: range.lowerBound)),
+                             count: range.count,
+                             deallocator: .none)
+            return decode(slice)
+        }
+    }
+
+    init(decodeBytes: @escaping (UnsafeBufferPointer<UInt8>, Range<Int>) -> Value?) {
+        self.decodeBytes = decodeBytes
+    }
+
+    func reset() {
+        stamp = nil
+        offset = 0
+        buffer.removeAll(keepingCapacity: false)
+        lineStarts.removeAll(keepingCapacity: false)
+        lineValid.removeAll(keepingCapacity: false)
+        values.removeAll(keepingCapacity: false)
+    }
 
     func read(_ url: URL) throws -> [Value] {
-        let next = FileStamp(url)
-        if next == stamp { return values }
-        let append = next?.inode == stamp?.inode && (next?.size ?? 0) > (stamp?.size ?? 0)
-        if !append { lines = []; values = []; offset = 0 }
-        guard let next else { stamp = nil; return [] }
-        let file = try FileHandle(forReadingFrom: url)
-        defer { try? file.close() }
-        try file.seek(toOffset: offset)
-        let data = try file.readToEnd() ?? Data()
-        var start = data.startIndex
-        for i in data.indices where data[i] == 10 {
-            let line = Data(data[start..<i])
-            lines.append(line)
-            if let value = decode(line) { values.append(value) }
-            start = i + 1
+        try readWithStamp(url).values
+    }
+
+    func readWithStamp(_ url: URL) throws -> (stamp: FileStamp?, values: [Value]) {
+        let path = url.path
+        let quick = FileStamp(path: path)
+        if quick == stamp { return (stamp, values) }
+        guard quick != nil else {
+            reset()
+            return (nil, [])
         }
-        offset += UInt64(start)
+        let fd = open(path, O_RDONLY | O_CLOEXEC)
+        if fd < 0 {
+            if errno == ENOENT {
+                reset()
+                return (nil, [])
+            }
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        let next = FileStamp(stat: st)
+        if next == stamp { return (stamp, values) }
+
+        let isAppend = next.device == stamp?.device
+            && next.inode == stamp?.inode
+            && next.size > (stamp?.size ?? 0)
+            && UInt64(next.size) >= offset
+        let seekOffset: UInt64 = isAppend ? offset : 0
+        if seekOffset > 0 {
+            guard lseek(fd, off_t(seekOffset), SEEK_SET) >= 0 else {
+                throw POSIXError(.init(rawValue: errno) ?? .EIO)
+            }
+        }
+        let expectedBytes = max(0, Int(clamping: next.size) - Int(clamping: seekOffset))
+        let chunk = try GravdexPaths.readRemaining(fd: fd, hintSize: expectedBytes)
+
+        if !isAppend {
+            reset()
+        }
+
+        var consumed = 0
+        chunk.withUnsafeBytes { rawBuf in
+            let bytes = rawBuf.bindMemory(to: UInt8.self)
+            guard let base = bytes.baseAddress else { return }
+            let count = bytes.count
+            var start = 0
+            let baseOffset = buffer.count
+            while start < count {
+                guard let found = memchr(base.advanced(by: start), 10, count - start) else { break }
+                let nl = UnsafeRawPointer(found) - UnsafeRawPointer(base)
+                lineStarts.append(baseOffset + start)
+                if let value = decodeBytes(bytes, start..<nl) {
+                    values.append(value)
+                    lineValid.append(true)
+                } else {
+                    lineValid.append(false)
+                }
+                start = nl + 1
+            }
+            consumed = start
+            if consumed > 0 {
+                buffer.append(base, count: consumed)
+            }
+        }
+        offset += UInt64(consumed)
         stamp = next
-        return values
+        return (next, values)
+    }
+
+    /// Invokes `visit` with the raw UTF-8 line bytes of the last `limit` valid lines in reverse order (newest first).
+    func forEachTrailingValidLine(limit: Int, _ visit: (Data) -> Void) {
+        guard limit > 0, !lineStarts.isEmpty else { return }
+        var remaining = limit
+        let totalLines = lineStarts.count
+        let bufCount = buffer.count
+        buffer.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var idx = totalLines - 1
+            while idx >= 0 && remaining > 0 {
+                if lineValid[idx] {
+                    let start = lineStarts[idx]
+                    let end = (idx + 1 < totalLines ? lineStarts[idx + 1] : bufCount) - 1
+                    if end >= start {
+                        let slice = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base.advanced(by: start)),
+                                         count: end - start,
+                                         deallocator: .none)
+                        visit(slice)
+                    }
+                    remaining -= 1
+                }
+                idx -= 1
+            }
+        }
     }
 
     func append(_ data: Data, to url: URL, maximum: Int) throws {
+        let cap = max(0, maximum)
         try GravdexPaths.withFileLock(url: url) {
-            try GravdexPaths.appendLine(data + Data([10]), to: url)
-            _ = try read(url)
-            if lines.count > maximum {
-                var compact = Data()
-                for line in lines.suffix(maximum) { compact.append(line); compact.append(10) }
-                try GravdexPaths.atomicWrite(compact, to: url)
-                let clean = values.count == lines.count
-                lines = Array(lines.suffix(maximum))
-                values = clean ? Array(values.suffix(maximum)) : lines.compactMap(decode)
-                offset = UInt64(compact.count)
-                stamp = FileStamp(url)
+            var needsLeadingNewline = false
+            if let curStamp = FileStamp(url), curStamp.size > 0,
+               (stamp == nil || curStamp != stamp || UInt64(curStamp.size) != offset) {
+                let fd = open(url.path, O_RDONLY | O_CLOEXEC)
+                if fd >= 0 {
+                    defer { close(fd) }
+                    var lastByte: UInt8 = 0
+                    if pread(fd, &lastByte, 1, off_t(curStamp.size - 1)) == 1 && lastByte != 10 {
+                        needsLeadingNewline = true
+                    }
+                }
+            }
+            var payload = Data()
+            payload.reserveCapacity(data.count + (needsLeadingNewline ? 2 : 1))
+            if needsLeadingNewline { payload.append(10) }
+            payload.append(data)
+            payload.append(10)
+            try GravdexPaths.appendLine(payload, to: url)
+            _ = try readWithStamp(url)
+            if lineStarts.count > cap {
+                if cap == 0 {
+                    try GravdexPaths.atomicWrite(Data(), to: url)
+                    reset()
+                    stamp = FileStamp(url)
+                } else {
+                    let dropLines = lineStarts.count - cap
+                    let cutByte = lineStarts[dropLines]
+                    let compact = Data(buffer[cutByte..<buffer.count])
+                    try GravdexPaths.atomicWrite(compact, to: url)
+                    var droppedValues = 0
+                    for i in 0..<dropLines where lineValid[i] { droppedValues += 1 }
+                    if droppedValues > 0 { values.removeFirst(droppedValues) }
+                    lineValid.removeFirst(dropLines)
+                    lineStarts = lineStarts[dropLines...].map { $0 - cutByte }
+                    buffer = compact
+                    offset = UInt64(compact.count)
+                    stamp = FileStamp(url)
+                }
             }
         }
     }
 }
 
 final class JobDirectoryWatcher {
+    private final class WakeState: @unchecked Sendable {
+        private let condition = NSCondition()
+        private var pending = false
+
+        func notify() {
+            condition.lock()
+            pending = true
+            condition.signal()
+            condition.unlock()
+        }
+
+        func wait(seconds: Double) {
+            let clamped = max(0, seconds.isFinite ? seconds : 0)
+            let deadline = Date(timeIntervalSinceNow: clamped)
+            condition.lock()
+            defer { condition.unlock() }
+            while !pending {
+                if clamped == 0 || !condition.wait(until: deadline) {
+                    return
+                }
+            }
+            pending = false
+        }
+    }
+
     private let source: DispatchSourceFileSystemObject
-    private let signal = DispatchSemaphore(value: 0)
+    private let state = WakeState()
 
     init(dir: URL) throws {
         let fd = open(dir.path, O_EVTONLY | O_CLOEXEC)
@@ -277,12 +720,12 @@ final class JobDirectoryWatcher {
         source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete], queue: .global())
         let registered = DispatchSemaphore(value: 0)
         source.setRegistrationHandler { registered.signal() }
-        source.setEventHandler { [signal] in signal.signal() }
+        source.setEventHandler { [state] in state.notify() }
         source.setCancelHandler { close(fd) }
         source.activate()
         registered.wait()
     }
 
-    func wait(seconds: Double) { _ = signal.wait(timeout: .now() + seconds) }
+    func wait(seconds: Double) { state.wait(seconds: seconds) }
     deinit { source.cancel() }
 }
