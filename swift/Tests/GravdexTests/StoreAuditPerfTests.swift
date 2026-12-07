@@ -236,9 +236,13 @@ import Testing
         #expect(AgyCatalog.parseLocalFilePath("file://evil.example/Users/a/proj") == nil)
         #expect(AgyCatalog.parseLocalFilePath("https://example.com/proj") == nil)
 
-        // Fast JSON string array parsing with escapes and fallback.
+        // Fast JSON string array parsing with escapes, unterminated strings, and fallback.
         #expect(AgyCatalog.parseWorkspaceURIs(#"["file:///a/b","file:///c\/d\"\u0020e"]"#) == ["file:///a/b", "file:///c/d\" e"])
         #expect(AgyCatalog.parseWorkspaceURIs("file:///plain/path") == ["file:///plain/path"])
+        let unterminatedEscaped = #"["a\nb"#
+        #expect(AgyCatalog.parseWorkspaceURIs(unterminatedEscaped) == [unterminatedEscaped])
+        let danglingBackslash = #"["a\"#
+        #expect(AgyCatalog.parseWorkspaceURIs(danglingBackslash) == [danglingBackslash])
     }
 
     // MARK: - CodexCatalog Regression Tests
@@ -332,6 +336,19 @@ import Testing
         #expect(defs.model == #"gpt-6.2-"pro""#)
         #expect(defs.reasoningEffort == "xhigh")
         #expect(defs.serviceTier == "ultrafast")
+
+        // Transiently unreadable config.toml must not cache empty defaults under its FileStamp.
+        let transient = dir.appendingPathComponent("transient.toml")
+        try Data("model = \"recovered-model\"\n".utf8).write(to: transient)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: transient.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: transient.path) }
+        if geteuid() != 0 {
+            let failed = CodexDiscovery.readCodexDefaults(url: transient)
+            #expect(failed.model == CodexDefaults().model)
+            try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: transient.path)
+            let recovered = CodexDiscovery.readCodexDefaults(url: transient)
+            #expect(recovered.model == "recovered-model")
+        }
     }
 
     @Test func policyEngineIgnoresWhitespaceCwdAndRegularFileAncestor() throws {
@@ -450,6 +467,12 @@ import Testing
 
         #expect(store.clear() == 3)
         #expect(store.computeStatsAndHistory(limit: 10).0.totalCalls == 0)
+
+        // Huge finite float duration_ms must clamp to Int.max without trapping during history decoding.
+        try Data(#"{"job_id":"j-huge","status":"completed","date":"\#(today)","duration_ms":1e30,"model":"alpha"}"#.utf8 + Data([10])).write(to: url)
+        let (hugeStats, hugeHist) = store.computeStatsAndHistory(limit: 10)
+        #expect(hugeStats.totalCalls == 1 && hugeStats.p95DurationMs == Int.max)
+        #expect(hugeHist.first?.job_id == "j-huge" && hugeHist.first?.elapsed_ms == Int.max)
     }
 
     @Test func bindingStoreAuditEdgeCases() throws {

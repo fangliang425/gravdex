@@ -176,13 +176,23 @@ enum CodexDiscovery {
         let stamp = FileStamp(url)
         if let defaults, defaults.url == url && defaults.stamp == stamp { return defaults.value }
         var defs = CodexDefaults()
-        defer { defaults = (url, stamp, defs) }
-        guard let loaded = try? GravdexPaths.readFileWithStamp(path: url.path) else {
+        guard stamp != nil else {
+            defaults = (url, nil, defs)
             return defs
         }
-        let raw = String(decoding: loaded.data, as: UTF8.self)
-        parseTopLevelTOML(raw, into: &defs)
-        return defs
+        do {
+            guard let loaded = try GravdexPaths.readFileWithStamp(path: url.path) else {
+                defaults = (url, nil, defs)
+                return defs
+            }
+            let raw = String(decoding: loaded.data, as: UTF8.self)
+            parseTopLevelTOML(raw, into: &defs)
+            defaults = (url, loaded.stamp, defs)
+            return defs
+        } catch {
+            // Do not cache empty defaults on transient IO/permission errors so the next call retries.
+            return defs
+        }
     }
 
     private static func parseTopLevelTOML(_ raw: String, into defs: inout CodexDefaults) {
@@ -1608,7 +1618,7 @@ final class TelemetryStore {
                 let summary = (r["summary_preview"] as? String) ?? ""
                 let prompt = (r["prompt_preview"] as? String) ?? ""
                 let st = (r["status"] as? String) ?? "completed"
-                let durMs = (r["duration_ms"] as? Int) ?? (r["duration_ms"] as? Double).map { $0.isFinite ? Int($0) : 0 } ?? 0
+                let durMs = (r["duration_ms"] as? Int) ?? (r["duration_ms"] as? Double).map(GravdexFmt.nonnegativeInt) ?? 0
                 hist.append(
                     JobRecord(
                         job_id: jid,

@@ -201,11 +201,13 @@ final class AgyCatalog {
         i += 1
         let start = i
         var hasEscape = false
+        var closed = false
         while i < n {
             let b = buf[i]
             if b == 34 {
                 let end = i
                 i += 1
+                closed = true
                 if !hasEscape {
                     return String(decoding: UnsafeBufferPointer(start: buf.baseAddress!.advanced(by: start), count: end - start), as: UTF8.self)
                 }
@@ -213,13 +215,14 @@ final class AgyCatalog {
             }
             if b == 92 {
                 hasEscape = true
+                guard i + 1 < n else { return nil }
                 i += 2
                 continue
             }
             if b < 0x20 { return nil }
             i += 1
         }
-        guard hasEscape else { return nil }
+        guard closed && hasEscape else { return nil }
         // Slow path: decode escapes from start ..< (i - 1).
         let end = i - 1
         var out: [UInt8] = []
