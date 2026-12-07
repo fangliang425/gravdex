@@ -1,0 +1,590 @@
+import AppKit
+import Combine
+import Foundation
+import SwiftUI
+import Testing
+@testable import GravdexCore
+
+@Suite(.serialized)
+struct UIAuditPerfTests {
+    @MainActor
+    private func isolatedModel(in dir: URL, language: AppLanguage = .zh) -> (GravdexViewModel, BindingStore) {
+        let bindings = BindingStore(
+            bindingsURL: dir.appendingPathComponent("b"),
+            agySessionsURL: dir.appendingPathComponent("a"),
+            messagesURL: dir.appendingPathComponent("m"),
+            runtimeCtxURL: dir.appendingPathComponent("r"),
+            projectsDir: dir,
+            databaseURL: dir.appendingPathComponent("agy.db"),
+            annotationsDir: dir.appendingPathComponent("annotations"),
+            languageProvider: { language }
+        )
+        let engine = CodexEngine(
+            jobStore: JobFileStore(dir: dir.appendingPathComponent("jobs")),
+            telemetryStore: TelemetryStore(fileURL: dir.appendingPathComponent("t")),
+            bindingStore: bindings,
+            quotaURL: dir.appendingPathComponent("q"),
+            configURL: dir.appendingPathComponent("c"),
+            binaryLookup: { nil }
+        )
+        return (GravdexViewModel(engine: engine, language: language), bindings)
+    }
+
+    // MARK: - L10n Thread-Safety & Cache Population Regression
+
+    @Test func l10nColdCachePopulationAndConcurrentAccess() throws {
+        let suiteName = "com.gravdex.test.l10n.\(UUID().uuidString)"
+        let isolated = try #require(UserDefaults(suiteName: suiteName))
+        let original = GravdexL10n.current
+        defer {
+            GravdexL10n.setCurrent(original, persist: false)
+            isolated.removePersistentDomain(forName: suiteName)
+        }
+
+        // Cold read populates cache without mutating UserDefaults.standard.
+        GravdexL10n.resetCache()
+        let firstRead = GravdexL10n.current
+        #expect(firstRead == GravdexL10n.storedOrSystem())
+
+        // Concurrent readers & writers using isolated defaults stay consistent without crashes.
+        let group = DispatchGroup()
+        let queue = DispatchQueue(label: "gravdex.test.l10n.concurrent", attributes: .concurrent)
+        for idx in 0..<64 {
+            group.enter()
+            queue.async {
+                defer { group.leave() }
+                let target: AppLanguage = (idx % 2 == 0) ? .en : .zh
+                GravdexL10n.setCurrent(target, persist: true, defaults: isolated)
+                _ = GravdexL10n.current
+            }
+        }
+        group.wait()
+
+        // Final serialized write must match both in-memory cache and persisted defaults.
+        GravdexL10n.setCurrent(.en, persist: true, defaults: isolated)
+        #expect(GravdexL10n.current == .en)
+        #expect(GravdexL10n.storedOrSystem(defaults: isolated) == .en)
+        GravdexL10n.setCurrent(.zh, persist: true, defaults: isolated)
+        #expect(GravdexL10n.current == .zh)
+        #expect(GravdexL10n.storedOrSystem(defaults: isolated) == .zh)
+    }
+
+    // MARK: - CLI Subcommand Regression Tests
+
+    @Test func cliArgumentValidationAndLaunchServicesPSN() {
+        // macOS LaunchServices passes -psn_* flags when launching GUI apps; must return nil (launch GUI).
+        #expect(CLISubcommands.handleIfNeeded(args: ["Gravdex"]) == nil)
+        #expect(CLISubcommands.handleIfNeeded(args: ["Gravdex", "-psn_0_123456"]) == nil)
+        // Strict flag count validation for --version / --help / -h.
+        #expect(CLISubcommands.handleIfNeeded(args: ["Gravdex", "--version", "unexpected"]) == 2)
+        #expect(CLISubcommands.handleIfNeeded(args: ["Gravdex", "--help", "unexpected"]) == 2)
+        #expect(CLISubcommands.handleIfNeeded(args: ["Gravdex", "-h", "unexpected"]) == 2)
+        #expect(CLISubcommands.handleIfNeeded(args: ["Gravdex", "--wait", "bad", "--timeout", "nan"]) == 2)
+        #expect(CLISubcommands.handleIfNeeded(args: ["Gravdex", "--wait", "bad", "--timeout", "-1"]) == 2)
+    }
+
+    @Test func cliWaitNotFoundDeadlinePromptAndTerminalImmediate() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = JobFileStore(dir: dir)
+
+        // Missing job must exit promptly at notFoundTimeout instead of overshooting by 5 seconds.
+        var lines: [String] = []
+        let start = ProcessInfo.processInfo.systemUptime
+        let code = CLISubcommands.runWait(jobId: "missing_job", timeout: 30, store: store, notFoundTimeout: 0.08) {
+            lines.append($0)
+        }
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        #expect(code == 2)
+        #expect(elapsed < 1.0)
+        let last = try #require(lines.last)
+        let parsed = try #require(try JSONSerialization.jsonObject(with: Data(last.utf8)) as? [String: Any])
+        #expect(parsed["status"] as? String == "not_found")
+
+        // Immediately terminal job succeeds even with timeout == 0.
+        try GravdexPaths.atomicWrite(Data(#"{"job_id":"done_job","status":"completed"}"#.utf8), to: dir.appendingPathComponent("done_job.json"))
+        lines.removeAll()
+        let okCode = CLISubcommands.runWait(jobId: "done_job", timeout: 0, store: store) { lines.append($0) }
+        #expect(okCode == 0)
+        #expect(lines.last?.contains("\"completed\"") == true)
+
+        // Running job with timeout == 0 times out immediately.
+        try GravdexPaths.atomicWrite(Data(#"{"job_id":"run_job","status":"running"}"#.utf8), to: dir.appendingPathComponent("run_job.json"))
+        lines.removeAll()
+        let timeoutCode = CLISubcommands.runWait(jobId: "run_job", timeout: 0, store: store) { lines.append($0) }
+        #expect(timeoutCode == 1)
+        #expect(lines.last?.contains("\"timeout\"") == true)
+    }
+
+    @Test func cliSyncAgySessionsNoPoisonBackoffAndCorruptRecovery() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sessionsURL = dir.appendingPathComponent("agy-sessions.json")
+        let retryURL = sessionsURL.appendingPathExtension("retry")
+        let store = BindingStore(
+            bindingsURL: dir.appendingPathComponent("b"),
+            agySessionsURL: sessionsURL,
+            messagesURL: dir.appendingPathComponent("m"),
+            runtimeCtxURL: dir.appendingPathComponent("r"),
+            projectsDir: dir.appendingPathComponent("projects"),
+            databaseURL: dir.appendingPathComponent("agy.db"),
+            annotationsDir: dir.appendingPathComponent("annotations")
+        )
+
+        // Seed corrupted JSON to verify recovery instead of aborting lock block.
+        try Data("{corrupted-json".utf8).write(to: sessionsURL)
+
+        // Calling syncAgySessions with no LS env vars must NOT create .retry backoff marker.
+        CLISubcommands.syncAgySessions(
+            payload: ["conversationId": "conv-recover-1\n", "workspacePaths": [dir.path]],
+            force: true,
+            targetURL: sessionsURL,
+            store: store,
+            env: [:]
+        )
+        #expect(!FileManager.default.fileExists(atPath: retryURL.path))
+        let repaired = try Data(contentsOf: sessionsURL)
+        let doc = try #require(try JSONSerialization.jsonObject(with: repaired) as? [String: Any])
+        let convs = try #require(doc["conversations"] as? [[String: Any]])
+        #expect(convs.count == 1)
+        #expect(convs.first?["id"] as? String == "conv-recover-1")
+        #expect(convs.first?["workspace_path"] as? String == dir.path)
+
+        // Verify loopback URLSession disables proxies and disk caches.
+        let cfg = CLISubcommands.loopbackSession.configuration
+        #expect(cfg.connectionProxyDictionary?.isEmpty == true)
+        #expect(cfg.urlCache == nil)
+        #expect(cfg.httpCookieStorage == nil)
+    }
+
+    @Test func cliHookNoPollAndAutoWireAndStdioCRLF() throws {
+        // Hex task ID + Chinese poll keyword denied via static regex.
+        let denyHex = CLISubcommands.evaluateHookNoPoll(payload: [
+            "toolCall": ["name": "schedule", "args": ["Prompt": "检查任务 a1b2c3d4 进度"]]
+        ])
+        #expect(denyHex["decision"] as? String == "deny")
+
+        // Lowercase "prompt" fallback also guarded.
+        let denyLower = CLISubcommands.evaluateHookNoPoll(payload: [
+            "toolCall": ["name": "schedule", "args": ["prompt": "poll codex status"]]
+        ])
+        #expect(denyLower["decision"] as? String == "deny")
+
+        // Unrelated schedule prompt allowed.
+        let allowOther = CLISubcommands.evaluateHookNoPoll(payload: [
+            "toolCall": ["name": "schedule", "args": ["Prompt": "Remind me to stand up in 30 minutes"]]
+        ])
+        #expect(allowOther["decision"] as? String == "allow")
+
+        // Trailing CR stripping prevents bogus -32700 parse errors on CRLF blank lines.
+        #expect(CLISubcommands.normalizedStdioLine(Data("\r".utf8)).isEmpty)
+        #expect(CLISubcommands.normalizedStdioLine(Data("{\"a\":1}\r".utf8)) == Data("{\"a\":1}".utf8))
+
+        // Verify real --mcp-stdio CLI skips CRLF blank lines and handles valid CRLF JSON-RPC cleanly.
+        let exe = try builtCLI()
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let task = Process()
+        task.executableURL = exe
+        task.arguments = ["--mcp-stdio"]
+        task.environment = [
+            "GRAVDEX_CONFIG_DIR": dir.path,
+            "GRAVDEX_AGY_DB_FILE": dir.appendingPathComponent("agy.db").path,
+            "GRAVDEX_ANNOTATIONS_DIR": dir.appendingPathComponent("annotations").path,
+            "GRAVDEX_CODEX_CONFIG_TOML": dir.appendingPathComponent("defaults").path,
+            "CODEX_JOBS_DIR": dir.path,
+            "PATH": "/usr/bin:/bin",
+        ]
+        let stdin = Pipe(), stdout = Pipe()
+        task.standardInput = stdin
+        task.standardOutput = stdout
+        task.standardError = FileHandle.nullDevice
+        try task.run()
+        let payload = "\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\r\n"
+        try stdin.fileHandleForWriting.write(contentsOf: Data(payload.utf8))
+        try stdin.fileHandleForWriting.close()
+        let out = try stdout.fileHandleForReading.readToEnd() ?? Data()
+        task.waitUntilExit()
+        let text = String(decoding: out, as: UTF8.self)
+        #expect(task.terminationStatus == 0)
+        #expect(!text.contains("-32700"))
+        #expect(text.contains("\"id\":7"))
+
+        // PreToolUse trims trailing newline on conversationId.
+        let store = BindingStore(
+            bindingsURL: dir.appendingPathComponent("b"),
+            agySessionsURL: dir.appendingPathComponent("a"),
+            messagesURL: dir.appendingPathComponent("m"),
+            runtimeCtxURL: dir.appendingPathComponent("r"),
+            projectsDir: dir,
+            databaseURL: dir.appendingPathComponent("agy.db"),
+            annotationsDir: dir.appendingPathComponent("annotations")
+        )
+        _ = try store.upsertBinding(agyId: "agy-trim", agyTitle: "T", codexId: "cx-1", codexTitle: "C", cwd: dir.path, model: nil, effort: nil)
+        let wireReply = CLISubcommands.handlePreToolAutoWire(
+            payload: [
+                "conversationId": "agy-trim\n",
+                "cwd": dir.path,
+                "toolCall": ["name": "call_mcp_tool", "args": ["ServerName": "codex", "ToolName": "codex_ask", "Arguments": [:]]],
+            ],
+            store: store
+        )
+        #expect(wireReply["decision"] as? String == "allow")
+        let overwritten = (wireReply["overwrite"] as? [String: Any])?["Arguments"] as? [String: Any]
+        #expect(overwritten?["thread_id"] as? String == "cx-1")
+    }
+
+    // MARK: - ViewModel Stale State, Disabled Guard, Smart Timer & Scoped Refresh Regressions
+
+    @MainActor @Test func viewModelStaleSelectionDisabledGuardAndSmartTimer() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (vm, store) = isolatedModel(in: dir, language: .en)
+        defer { vm.stopObserving() }
+
+        // 1. Smart refresh interval: 60s hidden idle, 5s visible idle non-runtime, 1s runtime/popover/running.
+        vm.startRefreshTimer()
+        #expect(vm.scheduledRefreshInterval == 60)
+        vm.isMainWindowVisible = true
+        vm.activeTab = .overview
+        #expect(vm.scheduledRefreshInterval == 5)
+        vm.activeTab = .topology
+        #expect(vm.scheduledRefreshInterval == 5)
+        vm.activeTab = .runtime
+        #expect(vm.scheduledRefreshInterval == 1)
+        vm.activeTab = .jobs
+        #expect(vm.scheduledRefreshInterval == 5)
+        vm.isPopoverShown = true
+        #expect(vm.scheduledRefreshInterval == 1)
+        vm.isPopoverShown = false
+        vm.isMainWindowVisible = false
+        #expect(vm.scheduledRefreshInterval == 60)
+
+        // 2. Stale selection & pairing cleanup in apply(_:).
+        let w1 = try store.upsertBinding(agyId: "a1", agyTitle: "A1", codexId: "c1", codexTitle: "C1", cwd: dir.path, model: nil, effort: nil)
+        let w2 = try store.upsertBinding(agyId: "a2", agyTitle: "A2", codexId: "c2", codexTitle: "C2", cwd: dir.path, model: nil, effort: nil)
+        let s1 = AgySession(normCwd: dir.path, id: "a1", title: "A1", summary: "", project_id: "p", project_name: "Proj", workspace_path: dir.path, run_state: "RUN_STATE_IDLE", update_time: "", disabled: false, binding_id: w1.id, codex_thread_id: "c1")
+        let s3 = AgySession(normCwd: dir.path, id: "a3", title: "A3", summary: "", project_id: "p", project_name: "Proj", workspace_path: dir.path, run_state: "RUN_STATE_IDLE", update_time: "", disabled: false, binding_id: nil, codex_thread_id: nil)
+        let job1 = try JSONDecoder().decode(JobRecord.self, from: Data(#"{"job_id":"j1","status":"completed"}"#.utf8))
+        let job2 = try JSONDecoder().decode(JobRecord.self, from: Data(#"{"job_id":"j2","status":"completed"}"#.utf8))
+
+        vm.apply(UIStateSnapshot(stats: TelemetryStats(), jobs: [job1, job2], quota: nil, sampledProcess: false, runtime: RuntimeSnapshot(), bindings: [w1, w2], sessions: [s1, s3], messages: [], syncedProjects: [dir.path]))
+        vm.selectedJobId = "j1"
+        vm.activeBindingId = w1.id
+        vm.pairingAgyId = "a3"
+
+        // Removing j1 & w1 and disabling a3 must update selectedJobId, activeBindingId, and clear pairingAgyId.
+        var disabledS3 = s3
+        disabledS3.disabled = true
+        vm.apply(UIStateSnapshot(stats: TelemetryStats(), jobs: [job2], quota: nil, sampledProcess: false, runtime: RuntimeSnapshot(), bindings: [w2], sessions: [s1, disabledS3], messages: [], syncedProjects: [dir.path]))
+        #expect(vm.selectedJobId == "j2")
+        #expect(vm.activeBindingId == w2.id)
+        #expect(vm.pairingAgyId == nil)
+
+        // 3. connectWire rejects a disabled AgySession.
+        let cx = CodexThreadInfo(normCwd: dir.path, id: "c3", name: "C3", preview: "", cwd: dir.path, project_name: "Proj", model: "m", reasoning_effort: "low", branch: "", updated_at: 0, active_in_memory: false)
+        vm.pairingAgyId = disabledS3.id
+        vm.connectWire(agy: disabledS3, codex: cx)
+        #expect(vm.pairingAgyId == nil)
+        #expect(vm.toastMessage?.contains("disabled") == true)
+
+        // 4. toggleAgyDisabled clears pairingAgyId immediately.
+        vm.pairingAgyId = "a3"
+        vm.toggleAgyDisabled(agyId: "a3", disabled: true)
+        #expect(vm.pairingAgyId == nil)
+
+        // 5. Partial periodic snapshot preserves existing bindings, sessions, messages, syncedProjects without objectWillChange.
+        let msg = BridgeMessage(id: "m1", ts: "2026-12-07T00:00:00Z", ts_ms: 1, binding_id: w2.id, agy_conversation_id: "a2", codex_thread_id: "c2", direction: "codex_to_agy", status: "completed", job_id: nil, model: nil, reasoning_effort: nil, duration_ms: nil, changed_files_count: nil, content: "Hello")
+        vm.bridgeMessages = [msg]
+        var changes = 0
+        let sub = vm.objectWillChange.sink { changes += 1 }
+        withExtendedLifetime(sub) {
+            vm.apply(UIStateSnapshot(
+                stats: TelemetryStats(),
+                jobs: [job2],
+                quota: nil,
+                sampledProcess: false,
+                runtime: RuntimeSnapshot(),
+                bindings: [],
+                sessions: [],
+                messages: [],
+                syncedProjects: [],
+                includesBindings: false,
+                includesMessages: false,
+                includesSyncedProjects: false
+            ))
+        }
+        #expect(changes == 0)
+        #expect(vm.bindings == [w2])
+        #expect(vm.bridgeMessages == [msg])
+        #expect(vm.syncedProjects == [dir.path])
+
+        // 6. toggleAppearance works properly when starting from "system" in light mode.
+        let savedTheme = UserDefaults.standard.string(forKey: GravdexMeta.themePrefKey)
+        defer {
+            if let savedTheme { UserDefaults.standard.set(savedTheme, forKey: GravdexMeta.themePrefKey) }
+            else { UserDefaults.standard.removeObject(forKey: GravdexMeta.themePrefKey) }
+        }
+        vm.appearanceMode = "system"
+        vm.toggleAppearance(currentlyDark: false)
+        #expect(vm.appearanceMode == "dark")
+        vm.toggleAppearance(currentlyDark: true)
+        #expect(vm.appearanceMode == "light")
+    }
+
+    @MainActor @Test func viewModelDeallocatesCleanlyWithoutRetainCycle() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        weak var weakVM: GravdexViewModel?
+        do {
+            let (vm, _) = isolatedModel(in: dir)
+            weakVM = vm
+            vm.startRefreshTimer()
+            vm.refreshLocalState()
+            try await Task.sleep(nanoseconds: 50_000_000)
+            vm.stopObserving()
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(weakVM == nil)
+    }
+
+    // MARK: - Canvas, Topology Filtering, Caching & Light/Dark Bilingual Rendering
+
+    @MainActor @Test func canvasEdgeCasesTopologyFilteringAndRendering() throws {
+        // Non-finite widths must never produce NaN or crash.
+        for badWidth: CGFloat in [0, -10, .nan, .infinity, -.infinity] {
+            let bar = DottedProgressBar.layout(width: badWidth, progress: .nan, terminal: false, idle: false)
+            #expect(bar.pill == 0 && bar.dots == 0)
+            let vial = TokenVialBar.widths(width: badWidth, input: 100, cached: 50, output: 20)
+            #expect(vial == [0, 0, 0])
+        }
+        #expect(GravdexPalette(isDark: true) == .dark)
+        #expect(GravdexPalette(isDark: false) == .light)
+
+        // TopologyFiltering ordering & nil normCwd safety.
+        let pA = "/tmp/project-a"
+        let pB = "/tmp/project-b"
+        let selected = AgySession(normCwd: pA, id: "agy-1", title: "Alpha", summary: "", project_id: "pa", project_name: "ProjA", workspace_path: pA, run_state: "RUN_STATE_IDLE", update_time: "")
+        let tOccupied = CodexThreadInfo(normCwd: pA, id: "cx-occ", name: "Occupied", preview: "", cwd: pA, project_name: "ProjA", model: "m", reasoning_effort: "low", branch: "", updated_at: 1, active_in_memory: false)
+        let tFree = CodexThreadInfo(normCwd: pA, id: "cx-free", name: "FreeMatch", preview: "", cwd: pA, project_name: "ProjA", model: "m", reasoning_effort: "low", branch: "", updated_at: 2, active_in_memory: false)
+        let tOther = CodexThreadInfo(normCwd: pB, id: "cx-other", name: "OtherRepo", preview: "", cwd: pB, project_name: "ProjB", model: "m", reasoning_effort: "low", branch: "", updated_at: 3, active_in_memory: false)
+        let occBinding = SessionBinding(id: "b-occ", agy_conversation_id: "agy-2", agy_title: "Beta", codex_thread_id: "cx-occ", codex_title: "Occupied", cwd: pA, enabled: true)
+        let byCodex = ["cx-occ": occBinding]
+
+        let allOrdered = TopologyFiltering.filterCodex([tOther, tOccupied, tFree], query: "", selectedAgy: selected, bindingsByCodexId: byCodex, sameProjectOnly: false)
+        #expect(allOrdered.map(\.id) == ["cx-free", "cx-occ", "cx-other"])
+
+        let sameOnly = TopologyFiltering.filterCodex([tOther, tOccupied, tFree], query: "", selectedAgy: selected, bindingsByCodexId: byCodex, sameProjectOnly: true)
+        #expect(sameOnly.map(\.id) == ["cx-free", "cx-occ"])
+
+        let searched = TopologyFiltering.filterCodex([tOther, tOccupied, tFree], query: "FREEMATCH", selectedAgy: selected, bindingsByCodexId: byCodex, sameProjectOnly: false)
+        #expect(searched.map(\.id) == ["cx-free"])
+
+        // FastTextSearch handles ASCII case-folding, mixed CJK + ASCII, and non-ASCII fallback.
+        let asciiQ = FastTextSearch.Query("  FeAtUrE  ")
+        #expect(asciiQ.matches("实现 feature 模块"))
+        #expect(!asciiQ.matches("实现 bugfix 模块"))
+        let cjkQ = FastTextSearch.Query("模块")
+        #expect(cjkQ.matches("实现 feature 模块"))
+        #expect(!cjkQ.matches("other"))
+        #expect(FastTextSearch.Query("   ").matches("anything"))
+
+        // MarkdownInlineCache & PlainPreviewCache & DiffLinesCache correctness.
+        MarkdownInlineCache.reset()
+        let plain = MarkdownInlineCache.attributed(for: "Plain message without markdown")
+        #expect(String(plain.characters) == "Plain message without markdown")
+        let md = MarkdownInlineCache.attributed(for: "Hello **world** `code`")
+        #expect(String(md.characters) == "Hello world code")
+        #expect(MarkdownInlineCache.attributed(for: "Hello **world** `code`") == md)
+
+        PlainPreviewCache.reset()
+        #expect(PlainPreviewCache.preview(for: "**Done** `ok`") == "Done ok")
+        DiffLinesCache.reset()
+        #expect(DiffLinesCache.lines(jobId: "j", diff: "+a\n-b") == ["+a", "-b"])
+        #expect(DiffLinesCache.lines(jobId: "j", diff: "+a\n-b\n c") == ["+a", "-b", " c"])
+
+        // Smoke-render GravdexRootView & MenuBarPopoverView across Light/Dark & EN/ZH with exited Codex state.
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (vm, _) = isolatedModel(in: dir, language: .en)
+        defer { vm.stopObserving() }
+        vm.runtime.codexState = "exited"
+        vm.jobs = [try JSONDecoder().decode(JobRecord.self, from: Data(#"{"job_id":"j-hero","status":"completed","model":"gpt-6.2-sol","reasoning_effort":"high","service_tier":"ultrafast","progress_note":"**Finished** refactoring"}"#.utf8))]
+        for mode in ["dark", "light"] {
+            for lang in [AppLanguage.zh, AppLanguage.en] {
+                vm.appearanceMode = mode
+                vm.language = lang
+                let rootImg = ImageRenderer(content: GravdexRootView(vm: vm).frame(width: 960, height: 660)).cgImage
+                let popImg = ImageRenderer(content: MenuBarPopoverView(vm: vm)).cgImage
+                #expect(rootImg != nil)
+                #expect(popImg != nil)
+            }
+        }
+    }
+
+    // MARK: - Reproducible UI/L10n/Canvas Micro-Benchmarks
+
+    @MainActor @Test func uiHotPathMicroBenchmarks() {
+        // 1. GravdexL10n.current cached vs uncached UserDefaults lookup
+        let origLang = GravdexL10n.current
+        defer { GravdexL10n.setCurrent(origLang, persist: false) }
+        _ = GravdexL10n.current // warm cache
+        let l10nIterations = 50_000
+        let tL10nOldStart = DispatchTime.now().uptimeNanoseconds
+        var l10nSink = 0
+        for _ in 0..<l10nIterations {
+            if GravdexL10n.storedOrSystem() == .en { l10nSink &+= 1 }
+        }
+        let tL10nOld = Double(DispatchTime.now().uptimeNanoseconds - tL10nOldStart) / Double(l10nIterations)
+        let tL10nNewStart = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<l10nIterations {
+            if GravdexL10n.current == .en { l10nSink &+= 1 }
+        }
+        let tL10nNew = Double(DispatchTime.now().uptimeNanoseconds - tL10nNewStart) / Double(l10nIterations)
+        print(String(format: "BENCH ui_l10n_uncached %.1f ns/op; BENCH ui_l10n_cached %.1f ns/op; speedup %.1fx", tL10nOld, tL10nNew, tL10nOld / max(1, tL10nNew)))
+        #expect(tL10nOld > tL10nNew * 3.0)
+
+        // 2. MarkdownInlineCache vs uncached AttributedString(markdown:)
+        MarkdownInlineCache.reset()
+        let mdSample = "Refactored **TopologyStudioView** with `MarkdownInlineCache` and [zero-alloc](https://example.com) search."
+        let plainSample = "Completed 14 unit tests across 7 suites with zero regressions."
+        let mdIterations = 1_000
+        _ = MarkdownInlineCache.attributed(for: mdSample) // warm cache
+        _ = MarkdownInlineCache.attributed(for: plainSample) // warm cache
+        let tMdOldStart = DispatchTime.now().uptimeNanoseconds
+        var mdSink = 0
+        for _ in 0..<mdIterations {
+            let a = (try? AttributedString(markdown: mdSample, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(mdSample)
+            let b = (try? AttributedString(markdown: plainSample, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(plainSample)
+            mdSink &+= a.characters.count + b.characters.count
+        }
+        let tMdOld = Double(DispatchTime.now().uptimeNanoseconds - tMdOldStart) / Double(mdIterations)
+        let tMdNewStart = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<mdIterations {
+            let a = MarkdownInlineCache.attributed(for: mdSample)
+            let b = MarkdownInlineCache.attributed(for: plainSample)
+            mdSink &+= a.characters.count + b.characters.count
+        }
+        let tMdNew = Double(DispatchTime.now().uptimeNanoseconds - tMdNewStart) / Double(mdIterations)
+        print(String(format: "BENCH ui_markdown_uncached %.1f ns/op; BENCH ui_markdown_cached %.1f ns/op; speedup %.1fx", tMdOld, tMdNew, tMdOld / max(1, tMdNew)))
+        #expect(tMdOld > tMdNew * 10.0)
+
+        // 3. PlainPreviewCache vs uncached GravdexFmt.plainPreview
+        PlainPreviewCache.reset()
+        let previewSample = "**Verification complete**.\n\n| Module | Result |\n|---|---|\n| UI | Pass |"
+        _ = PlainPreviewCache.preview(for: previewSample)
+        let pvIterations = 1_000
+        let tPvOldStart = DispatchTime.now().uptimeNanoseconds
+        var pvSink = 0
+        for _ in 0..<pvIterations {
+            pvSink &+= GravdexFmt.plainPreview(previewSample).count
+        }
+        let tPvOld = Double(DispatchTime.now().uptimeNanoseconds - tPvOldStart) / Double(pvIterations)
+        let tPvNewStart = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<pvIterations {
+            pvSink &+= PlainPreviewCache.preview(for: previewSample).count
+        }
+        let tPvNew = Double(DispatchTime.now().uptimeNanoseconds - tPvNewStart) / Double(pvIterations)
+        print(String(format: "BENCH ui_plain_preview_uncached %.1f ns/op; BENCH ui_plain_preview_cached %.1f ns/op; speedup %.1fx", tPvOld, tPvNew, tPvOld / max(1, tPvNew)))
+        #expect(tPvOld > tPvNew * 10.0)
+
+        // 4. Topology filtering + binding lookups (60 Agy sessions, 120 Codex threads, 25 bindings)
+        let sessions = (0..<60).map { i in
+            AgySession(normCwd: "/work/repo-\(i % 8)", id: "agy-\(i)", title: "Session \(i)", summary: "", project_id: "p\(i % 8)", project_name: "Repo \(i % 8)", workspace_path: "/work/repo-\(i % 8)", run_state: "RUN_STATE_IDLE", update_time: "")
+        }
+        let threads = (0..<120).map { i in
+            CodexThreadInfo(normCwd: "/work/repo-\(i % 8)", id: "cx-\(i)", name: "Thread Feature \(i)", preview: "Implementing module \(i)", cwd: "/work/repo-\(i % 8)", project_name: "Repo \(i % 8)", model: "gpt-6.2-sol", reasoning_effort: "high", branch: "main", updated_at: Double(i), active_in_memory: false)
+        }
+        let bindings = (0..<25).map { i in
+            SessionBinding(id: "wire-\(i)", agy_conversation_id: "agy-\(i)", agy_title: "Session \(i)", codex_thread_id: "cx-\(i)", codex_title: "Thread Feature \(i)", cwd: "/work/repo-\(i % 8)", enabled: true)
+        }
+        let byCodex = Dictionary(uniqueKeysWithValues: bindings.map { ($0.codex_thread_id, $0) })
+        let byAgySession = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
+        let sel = sessions[3]
+        let topoIterations = 300
+        var topoSink = 0
+
+        let tTopoOldStart = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<topoIterations {
+            let q = "feature".lowercased()
+            let project = sel.normCwd ?? ""
+            let rows = threads.filter {
+                $0.name.lowercased().contains(q) || $0.project_name.lowercased().contains(q) || $0.preview.lowercased().contains(q) || $0.id.lowercased().contains(q)
+            }
+            let matches = rows.filter { $0.normCwd == project }
+            let occupied = Set(bindings.filter { $0.agy_conversation_id != sel.id }.map(\.codex_thread_id))
+            let ordered = matches.filter { !occupied.contains($0.id) } + matches.filter { occupied.contains($0.id) } + rows.filter { $0.normCwd != project }
+            for cx in ordered {
+                if let occ = bindings.first(where: { $0.codex_thread_id == cx.id && $0.agy_conversation_id != sel.id }) {
+                    topoSink &+= sessions.first(where: { $0.id == occ.agy_conversation_id })?.title.count ?? 0
+                }
+            }
+        }
+        let tTopoOld = Double(DispatchTime.now().uptimeNanoseconds - tTopoOldStart) / Double(topoIterations)
+
+        let tTopoNewStart = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<topoIterations {
+            let ordered = TopologyFiltering.filterCodex(threads, query: "feature", selectedAgy: sel, bindingsByCodexId: byCodex, sameProjectOnly: false)
+            for cx in ordered {
+                if let occ = byCodex[cx.id], occ.agy_conversation_id != sel.id {
+                    topoSink &+= byAgySession[occ.agy_conversation_id]?.title.count ?? 0
+                }
+            }
+        }
+        let tTopoNew = Double(DispatchTime.now().uptimeNanoseconds - tTopoNewStart) / Double(topoIterations)
+        print(String(format: "BENCH ui_topology_filter_old %.1f µs/op; BENCH ui_topology_filter_new %.1f µs/op; speedup %.1fx", tTopoOld / 1000.0, tTopoNew / 1000.0, tTopoOld / max(1, tTopoNew)))
+        #expect(tTopoOld > tTopoNew * 1.5)
+
+        // 5. DiffLinesCache vs repeated components(separatedBy: "\n") on a 1500-line diff
+        DiffLinesCache.reset()
+        let bigDiff = (0..<1500).map { i in i % 3 == 0 ? "+added line \(i)" : (i % 3 == 1 ? "-removed line \(i)" : " context line \(i)") }.joined(separator: "\n")
+        _ = DiffLinesCache.lines(jobId: "bench-job", diff: bigDiff)
+        let diffIterations = 500
+        var diffSink = 0
+        let tDiffOldStart = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<diffIterations {
+            diffSink &+= bigDiff.components(separatedBy: "\n").count
+        }
+        let tDiffOld = Double(DispatchTime.now().uptimeNanoseconds - tDiffOldStart) / Double(diffIterations)
+        let tDiffNewStart = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<diffIterations {
+            diffSink &+= DiffLinesCache.lines(jobId: "bench-job", diff: bigDiff).count
+        }
+        let tDiffNew = Double(DispatchTime.now().uptimeNanoseconds - tDiffNewStart) / Double(diffIterations)
+        print(String(format: "BENCH ui_diff_split_old %.1f µs/op; BENCH ui_diff_split_new %.1f µs/op; speedup %.1fx", tDiffOld / 1000.0, tDiffNew / 1000.0, tDiffOld / max(1, tDiffNew)))
+        #expect(tDiffOld > tDiffNew * 20.0)
+
+        // 6. ParticleOrbView filament squared-distance pruning vs legacy hypot loop
+        let proj = ParticleOrbView.projectPoints(t: 1.25, center: CGPoint(x: 22, y: 22), radius: 17.16, speed: 1.45, isIdle: false)
+        let maxDist = 17.16 * 0.72
+        let orbIterations = 2_000
+        var orbSink = 0
+        let tOrbOldStart = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<orbIterations {
+            var paths = [Path(), Path(), Path()]
+            for i in 0..<proj.count {
+                for j in (i + 1)..<proj.count {
+                    let d = hypot(CGFloat(proj[i].x - proj[j].x), CGFloat(proj[i].y - proj[j].y))
+                    if Double(d) < maxDist {
+                        let depth = ((proj[i].z + proj[j].z) * 0.5 + 1.0) * 0.5
+                        let intensity = depth * (1.0 - Double(d) / maxDist)
+                        let band = min(2, max(0, Int(intensity * 3.0)))
+                        paths[band].move(to: CGPoint(x: proj[i].x, y: proj[i].y))
+                        paths[band].addLine(to: CGPoint(x: proj[j].x, y: proj[j].y))
+                    }
+                }
+            }
+            orbSink &+= paths[0].isEmpty ? 0 : 1
+        }
+        let tOrbOld = Double(DispatchTime.now().uptimeNanoseconds - tOrbOldStart) / Double(orbIterations)
+        let tOrbNewStart = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<orbIterations {
+            let paths = ParticleOrbView.buildFilamentPaths(points: proj, maxDist: maxDist)
+            orbSink &+= paths[0].isEmpty ? 0 : 1
+        }
+        let tOrbNew = Double(DispatchTime.now().uptimeNanoseconds - tOrbNewStart) / Double(orbIterations)
+        print(String(format: "BENCH ui_orb_filaments_old %.1f ns/op; BENCH ui_orb_filaments_new %.1f ns/op; speedup %.2fx", tOrbOld, tOrbNew, tOrbOld / max(1, tOrbNew)))
+
+        #expect(l10nSink >= 0 && mdSink > 0 && pvSink > 0 && topoSink >= 0 && diffSink > 0 && orbSink >= 0)
+    }
+}

@@ -84,15 +84,17 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     }
 
     private func attemptBindMCPServer() {
+        bindRetryTimer?.invalidate()
+        bindRetryTimer = nil
         do {
             try httpServer.start()
             retryIndex = 0
             lastBindError = nil
             if vm.serverBindError != nil { vm.serverBindError = nil }
-            bindRetryTimer?.invalidate()
-            bindRetryTimer = nil
+            if !vm.runtime.mcpListening { vm.runtime.mcpListening = true }
             vm.refreshLocalState()
         } catch {
+            if vm.runtime.mcpListening { vm.runtime.mcpListening = false }
             let message = error.localizedDescription
             if lastBindError != message {
                 lastBindError = message
@@ -100,9 +102,16 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
                 CodexEngine.shared.recordDiag(source: "mcp", level: "warn", message: message)
             }
             let delay: [TimeInterval] = [2, 5, 10, 30]
-            bindRetryTimer = Timer.scheduledTimer(withTimeInterval: delay[retryIndex], repeats: false) { [weak self] _ in
-                Task { @MainActor in if self?.didCleanup == false { self?.attemptBindMCPServer() } }
+            let interval = delay[retryIndex]
+            let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, !self.didCleanup else { return }
+                    self.bindRetryTimer = nil
+                    self.attemptBindMCPServer()
+                }
             }
+            timer.tolerance = interval * 0.1
+            bindRetryTimer = timer
             retryIndex = min(retryIndex + 1, delay.count - 1)
         }
     }
@@ -120,6 +129,10 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
 
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if confirmedQuit { return .terminateNow }
+        if quitAlertVisible {
+            NSApp.activate(ignoringOtherApps: true)
+            return .terminateCancel
+        }
 
         popover.animates = false
         popover.performClose(nil)
@@ -183,6 +196,16 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         bindRetryTimer?.invalidate()
         bindRetryTimer = nil
+        MCPDispatcher.onBringWindowToFront = nil
+        CodexEngine.shared.onJobTerminal = nil
+        vm.onMenuBarNeedsUpdate = nil
+        vm.onOpenMainWindow = nil
+        vm.onQuitRequested = nil
+        vm.onLanguageChanged = nil
+        mainWindow?.delegate = nil
+        if GravdexMeta.supportsUserNotifications {
+            UNUserNotificationCenter.current().delegate = nil
+        }
         vm.stopObserving()
         httpServer.stop()
         CodexEngine.shared.shutdown()
@@ -263,7 +286,8 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
 
     private func updateStatusBar() {
         guard let btn = statusItem?.button else { return }
-        let isRunning = !vm.runningJobs.isEmpty
+        let active = vm.runningJobs.first
+        let isRunning = active != nil
         let offline = !vm.runtime.mcpListening
         let key = offline ? 2 : (isRunning ? 1 : 0)
         if lastIcon != key {
@@ -274,12 +298,12 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         let title: String
         if offline {
             title = GravdexL10n.text(" 端口占用", " Port Busy", lang: vm.language)
-        } else if let active = vm.runningJobs.first {
-            let sec = active.elapsed_ms / 1000
+        } else if let active {
+            let sec = max(0, active.elapsed_ms) / 1000
             let m = sec / 60, s = sec % 60
-            title = m > 0 ? " \(m)m\(String(format: "%02d", s))s" : " \(s)s"
+            title = m > 0 ? (s < 10 ? " \(m)m0\(s)s" : " \(m)m\(s)s") : " \(s)s"
         } else if let rem = vm.quota?.primary?.remaining_percent {
-            title = " \(rem)%"
+            title = " \(max(0, min(100, rem)))%"
         } else {
             title = ""
         }
@@ -288,10 +312,7 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
 
     func showMainWindow(tab: MainTab?) {
         if let t = tab {
-            vm.activeTab = t
-            if t == .topology && vm.codexThreads.isEmpty {
-                vm.refreshTopology(force: false)
-            }
+            vm.selectTab(t)
         }
         if mainWindow == nil {
             let hosting = NSHostingController(rootView: GravdexRootView(vm: vm))
@@ -364,8 +385,8 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     public func windowDidMiniaturize(_ notification: Notification) { syncVisibility(mainWindow) }
     public func windowDidDeminiaturize(_ notification: Notification) { syncVisibility(mainWindow) }
     public func windowDidChangeOcclusionState(_ notification: Notification) { syncVisibility(mainWindow) }
-    public func windowDidEnterFullScreen(_ notification: Notification) { vm.fullScreen = true }
-    public func windowDidExitFullScreen(_ notification: Notification) { vm.fullScreen = false }
+    public func windowDidEnterFullScreen(_ notification: Notification) { if !vm.fullScreen { vm.fullScreen = true } }
+    public func windowDidExitFullScreen(_ notification: Notification) { if vm.fullScreen { vm.fullScreen = false } }
 
     public nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
@@ -373,7 +394,7 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     }
 
     private func maybePostNotification(_ job: JobRecord) {
-        guard UserDefaults.standard.bool(forKey: GravdexMeta.notifyPrefKey),
+        guard vm.notifyEnabled,
               GravdexMeta.supportsUserNotifications else { return }
         let lang = vm.language
         let content = UNMutableNotificationContent()

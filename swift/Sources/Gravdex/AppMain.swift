@@ -13,7 +13,7 @@ struct GravdexEntry {
         // 2. Single-instance guard: if Gravdex GUI is already running, activate it instead of duplicating
         let runningApps = NSRunningApplication.runningApplications(withBundleIdentifier: GravdexMeta.bundleId)
         let myPid = ProcessInfo.processInfo.processIdentifier
-        if let other = runningApps.first(where: { $0.processIdentifier != myPid }) {
+        if let other = runningApps.first(where: { $0.processIdentifier != myPid && !$0.isTerminated }) {
             DistributedNotificationCenter.default().postNotificationName(GravdexMeta.reopenNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
             other.activate(options: [.activateIgnoringOtherApps])
             Darwin.exit(0)

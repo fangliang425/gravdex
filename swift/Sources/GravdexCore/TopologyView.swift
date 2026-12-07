@@ -21,12 +21,167 @@ private extension View {
     }
 }
 
+// MARK: - Bounded Inline Markdown Cache & Single-Pass Session Filtering
+
+@MainActor
+enum MarkdownInlineCache {
+    private static let maxEntries = 256
+    private static var cache: [String: AttributedString] = [:]
+
+    private static func hasMarkdownSyntax(_ text: String) -> Bool {
+        for byte in text.utf8 {
+            switch byte {
+            case 42, 95, 96, 91, 126, 92, 60: // * _ ` [ ~ \ <
+                return true
+            default:
+                continue
+            }
+        }
+        return false
+    }
+
+    static func attributed(for content: String) -> AttributedString {
+        guard !content.isEmpty else { return AttributedString() }
+        if let hit = cache[content] { return hit }
+        let parsed: AttributedString
+        if hasMarkdownSyntax(content) {
+            parsed = (try? AttributedString(markdown: content, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+                ?? AttributedString(content)
+        } else {
+            parsed = AttributedString(content)
+        }
+        if cache.count >= maxEntries { cache.removeAll(keepingCapacity: true) }
+        cache[content] = parsed
+        return parsed
+    }
+
+    static func reset() {
+        cache.removeAll(keepingCapacity: false)
+    }
+}
+
+enum FastTextSearch {
+    struct Query {
+        let raw: String
+        private let asciiLowerNeedle: [UInt8]?
+
+        init(_ query: String) {
+            let trimmed = query.trimmingCharacters(in: .whitespaces)
+            self.raw = trimmed
+            if trimmed.isEmpty {
+                self.asciiLowerNeedle = []
+            } else if trimmed.utf8.allSatisfy({ $0 < 128 }) {
+                self.asciiLowerNeedle = trimmed.utf8.map { ($0 >= 65 && $0 <= 90) ? ($0 &+ 32) : $0 }
+            } else {
+                self.asciiLowerNeedle = nil
+            }
+        }
+
+        var isEmpty: Bool { raw.isEmpty }
+
+        @inline(__always)
+        func matches(_ haystack: String) -> Bool {
+            guard !raw.isEmpty else { return true }
+            guard let needle = asciiLowerNeedle else {
+                return haystack.range(of: raw, options: .caseInsensitive) != nil
+            }
+            let nCount = needle.count
+            guard nCount > 0 else { return true }
+            var copy = haystack
+            return copy.withUTF8 { buf in
+                let hCount = buf.count
+                guard hCount >= nCount else { return false }
+                let first = needle[0]
+                let limit = hCount - nCount
+                var i = 0
+                while i <= limit {
+                    var b = buf[i]
+                    if b >= 65 && b <= 90 { b &+= 32 }
+                    if b == first {
+                        var j = 1
+                        while j < nCount {
+                            var c = buf[i &+ j]
+                            if c >= 65 && c <= 90 { c &+= 32 }
+                            if c != needle[j] { break }
+                            j &+= 1
+                        }
+                        if j == nCount { return true }
+                    }
+                    i &+= 1
+                }
+                return false
+            }
+        }
+    }
+}
+
+enum TopologyFiltering {
+    static func filterAgy(_ sessions: [AgySession], query: String) -> [AgySession] {
+        let q = FastTextSearch.Query(query)
+        guard !q.isEmpty else { return sessions }
+        return sessions.filter {
+            q.matches($0.title) || q.matches($0.project_name) || q.matches($0.id)
+        }
+    }
+
+    static func filterCodex(
+        _ threads: [CodexThreadInfo],
+        query: String,
+        selectedAgy: AgySession?,
+        bindingsByCodexId: [String: SessionBinding],
+        sameProjectOnly: Bool
+    ) -> [CodexThreadInfo] {
+        let q = FastTextSearch.Query(query)
+        let project = selectedAgy?.normCwd ?? ""
+        let selectedId = selectedAgy?.id
+
+        if project.isEmpty {
+            guard !q.isEmpty else { return threads }
+            return threads.filter { matchesCodex($0, query: q) }
+        }
+
+        var unoccupied: [CodexThreadInfo] = []
+        var occupied: [CodexThreadInfo] = []
+        var others: [CodexThreadInfo] = []
+        for thread in threads {
+            if !q.isEmpty && !matchesCodex(thread, query: q) { continue }
+            if thread.normCwd == project {
+                if let bound = bindingsByCodexId[thread.id], bound.agy_conversation_id != selectedId {
+                    occupied.append(thread)
+                } else {
+                    unoccupied.append(thread)
+                }
+            } else if !sameProjectOnly {
+                others.append(thread)
+            }
+        }
+        var result: [CodexThreadInfo] = []
+        result.reserveCapacity(unoccupied.count + occupied.count + others.count)
+        result.append(contentsOf: unoccupied)
+        result.append(contentsOf: occupied)
+        if !sameProjectOnly { result.append(contentsOf: others) }
+        return result
+    }
+
+    @inline(__always)
+    private static func matchesCodex(_ thread: CodexThreadInfo, query q: FastTextSearch.Query) -> Bool {
+        q.matches(thread.name) || q.matches(thread.project_name) || q.matches(thread.preview) || q.matches(thread.id)
+    }
+
+    static func filterMessages(_ messages: [BridgeMessage], activeBinding: SessionBinding?) -> [BridgeMessage] {
+        guard let b = activeBinding else { return Array(messages.suffix(20)) }
+        return messages.filter {
+            $0.binding_id == b.id || ($0.binding_id == nil && $0.codex_thread_id == b.codex_thread_id)
+        }
+    }
+}
+
 private struct WireCurve: Shape {
     let start: CGPoint
     let end: CGPoint
-    private var reach: CGFloat { max(1, abs(end.x - start.x) * 0.48) }
+    private var reach: CGFloat { max(CGFloat(1), abs(end.x - start.x) * CGFloat(0.48)) }
     func point(_ t: CGFloat) -> CGPoint {
-        let u = 1 - t
+        let u = CGFloat(1) - t
         return CGPoint(x: u*u*u*start.x + 3*u*u*t*(start.x + reach) + 3*u*t*t*(end.x - reach) + t*t*t*end.x,
                        y: (u*u*u + 3*u*u*t)*start.y + (3*u*t*t + t*t*t)*end.y)
     }
@@ -35,6 +190,165 @@ private struct WireCurve: Shape {
             p.move(to: start)
             p.addCurve(to: end, control1: CGPoint(x: start.x + reach, y: start.y), control2: CGPoint(x: end.x - reach, y: end.y))
         }
+    }
+}
+
+/// Isolates high-frequency pointer hover and wire hover state so 120Hz mouse motion never re-evaluates session lists or chat markdown.
+private struct PairingColumnsSurface<Content: View>: View {
+    let pairingAgyId: String?
+    let activeBindingId: String?
+    let activeWires: [SessionBinding]
+    let runningThreadIds: Set<String>
+    let isMainWindowVisible: Bool
+    let lowPower: Bool
+    let palette: GravdexPalette
+    let language: AppLanguage
+    let onSelectWire: (String) -> Void
+    let onDeleteWire: (String) -> Void
+    let content: Content
+
+    @ViewState private var hoveredWire: String?
+    @ViewState private var pointer: CGPoint?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(
+        pairingAgyId: String?,
+        activeBindingId: String?,
+        activeWires: [SessionBinding],
+        runningThreadIds: Set<String>,
+        isMainWindowVisible: Bool,
+        lowPower: Bool,
+        palette: GravdexPalette,
+        language: AppLanguage,
+        onSelectWire: @escaping (String) -> Void,
+        onDeleteWire: @escaping (String) -> Void,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.pairingAgyId = pairingAgyId
+        self.activeBindingId = activeBindingId
+        self.activeWires = activeWires
+        self.runningThreadIds = runningThreadIds
+        self.isMainWindowVisible = isMainWindowVisible
+        self.lowPower = lowPower
+        self.palette = palette
+        self.language = language
+        self.onSelectWire = onSelectWire
+        self.onDeleteWire = onDeleteWire
+        self.content = content()
+    }
+
+    private func t(_ zh: String, _ en: String) -> String { GravdexL10n.text(zh, en, lang: language) }
+
+    var body: some View {
+        ZStack {
+            content
+        }
+        .overlayPreferenceValue(PortAnchorKey.self) { anchors in
+            GeometryReader { geo in wires(anchors: anchors, geo: geo) }
+        }
+        .onContinuousHover { phase in
+            guard pairingAgyId != nil else { return }
+            if case .active(let location) = phase {
+                if let prev = pointer,
+                   abs(prev.x - location.x) < 0.5 && abs(prev.y - location.y) < 0.5 {
+                    return
+                }
+                pointer = location
+            } else if pointer != nil {
+                pointer = nil
+            }
+        }
+        .onChange(of: pairingAgyId) { next in
+            if next == nil && pointer != nil { pointer = nil }
+        }
+        .onChange(of: activeWires) { next in
+            if let hw = hoveredWire, !next.contains(where: { $0.id == hw }) {
+                hoveredWire = nil
+            }
+        }
+    }
+
+    private struct WireDrawing: Identifiable {
+        let id: String
+        let curve: WireCurve
+        let busy: Bool
+        let opacity: Double
+    }
+
+    @ViewBuilder private func wires(anchors: [String: Anchor<CGRect>], geo: GeometryProxy) -> some View {
+        if let left = anchors["leftViewport"], let right = anchors["rightViewport"] {
+            let leftRect = geo[left], rightRect = geo[right]
+            let curves: [WireDrawing] = activeWires.compactMap { wire in
+                guard let a = anchors["agy:" + wire.agy_conversation_id], let b = anchors["codex:" + wire.codex_thread_id] else { return nil }
+                let aRect = geo[a], bRect = geo[b]
+                let start = endpoint(aRect, inside: leftRect), end = endpoint(bRect, inside: rightRect)
+                let overshoot = Double(abs(start.y - aRect.midY) + abs(end.y - bRect.midY))
+                return WireDrawing(id: wire.id, curve: WireCurve(start: start, end: end),
+                                   busy: runningThreadIds.contains(wire.codex_thread_id), opacity: max(0.28, 1.0 - overshoot / 90.0))
+            }
+            let busy = curves.filter(\.busy)
+            let moving = isMainWindowVisible && !reduceMotion && !lowPower && !busy.isEmpty
+            ZStack {
+                ForEach(curves) { wire in
+                    wireControl(wire, selected: activeBindingId == wire.id)
+                }
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !moving)) { clock in
+                    if moving {
+                        let rem = clock.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.5)
+                        let phase = CGFloat((rem < 0 ? rem + 1.5 : rem) / 1.5)
+                        Canvas { ctx, _ in
+                            for wire in busy {
+                                let p = wire.curve.point(phase)
+                                ctx.fill(Path(ellipseIn: CGRect(x: p.x - 3.5, y: p.y - 3.5, width: 7, height: 7)), with: .color(palette.ok.opacity(wire.opacity)))
+                            }
+                        }
+                    }
+                }.allowsHitTesting(false)
+                if let id = pairingAgyId, let a = anchors["agy:" + id], let pointer {
+                    WireCurve(start: endpoint(geo[a], inside: leftRect), end: pointer)
+                        .stroke(palette.accent, style: StrokeStyle(lineWidth: 1.5, dash: [5, 4])).allowsHitTesting(false)
+                }
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .mask {
+                Path { path in
+                    path.addRect(leftRect)
+                    path.addRect(rightRect)
+                    let top = min(leftRect.minY, rightRect.minY)
+                    path.addRect(CGRect(x: leftRect.maxX, y: top, width: max(CGFloat(0), rightRect.minX - leftRect.maxX),
+                                        height: max(leftRect.maxY, rightRect.maxY) - top))
+                }
+            }
+        }
+    }
+
+    private func wireControl(_ wire: WireDrawing, selected: Bool) -> some View {
+        let highlighted = selected || hoveredWire == wire.id
+        let tint = wire.busy ? palette.ok : palette.accent
+        return ZStack {
+            wire.curve.stroke(tint.opacity(0.18), lineWidth: highlighted ? 8 : 5)
+                .allowsHitTesting(false)
+            wire.curve.stroke(LinearGradient(colors: [tint, palette.cyan], startPoint: .leading, endPoint: .trailing), lineWidth: highlighted ? 3 : 2)
+                .contentShape(wire.curve.stroke(lineWidth: 22))
+                .onTapGesture { onSelectWire(wire.id) }
+            if hoveredWire == wire.id {
+                Button {
+                    hoveredWire = nil
+                    onDeleteWire(wire.id)
+                } label: {
+                    Image(systemName: "xmark.circle.fill").frame(width: 20, height: 20)
+                }.buttonStyle(.plain).help(t("断开此连线", "Disconnect wire")).position(wire.curve.point(0.5))
+            }
+        }
+        .opacity(wire.opacity)
+        .contentShape(wire.curve.stroke(lineWidth: 22))
+        .onHover { inside in
+            if inside { hoveredWire = wire.id } else if hoveredWire == wire.id { hoveredWire = nil }
+        }
+    }
+
+    private func endpoint(_ rect: CGRect, inside viewport: CGRect) -> CGPoint {
+        CGPoint(x: rect.midX, y: min(viewport.maxY - 3, max(viewport.minY + 3, rect.midY)))
     }
 }
 
@@ -52,68 +366,37 @@ struct TopologyStudioView: View {
     @ViewState private var validatedDirectory: String?
     @ViewState private var drafts: [String: String] = [:]
     @ViewState private var sameProjectOnly = false
-    @ViewState private var hoveredWire: String?
-    @ViewState private var pointer: CGPoint?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ViewState private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
-
-    private var filteredAgy: [AgySession] {
-        let q = agySearch.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !q.isEmpty else { return vm.agySessions }
-        return vm.agySessions.filter {
-            $0.title.lowercased().contains(q) || $0.project_name.lowercased().contains(q) || $0.id.lowercased().contains(q)
-        }
-    }
-
-    private var filteredCodex: [CodexThreadInfo] {
-        let q = codexSearch.trimmingCharacters(in: .whitespaces).lowercased()
-        let selected = selectedAgy
-        let project = selected?.normCwd ?? ""
-        let rows = vm.codexThreads.filter { q.isEmpty ||
-            $0.name.lowercased().contains(q) || $0.project_name.lowercased().contains(q) || $0.preview.lowercased().contains(q) || $0.id.lowercased().contains(q)
-        }
-        guard !project.isEmpty else { return rows }
-        let matches = rows.filter { $0.normCwd == project }
-        let occupied = Set(vm.bindings.filter { $0.agy_conversation_id != selected?.id }.map(\.codex_thread_id))
-        let ordered = matches.filter { !occupied.contains($0.id) } + matches.filter { occupied.contains($0.id) }
-        return sameProjectOnly ? ordered : ordered + rows.filter { $0.normCwd != project }
-    }
-
-    private var selectedAgy: AgySession? {
-        guard let pid = vm.pairingAgyId else { return nil }
-        return vm.agySessions.first { $0.id == pid }
-    }
-
-    private var activeBinding: SessionBinding? {
-        if let aid = vm.activeBindingId, let found = vm.bindings.first(where: { $0.id == aid }) {
-            return found
-        }
-        return vm.bindings.first
-    }
 
     private func t(_ zh: String, _ en: String) -> String { vm.t(zh, en) }
 
-    private var channelTitle: String {
-        guard let wire = activeBinding else { return t("双向对话信道", "Bidirectional Bridge") }
+    private func channelTitle(for wire: SessionBinding?) -> String {
+        guard let wire else { return t("双向对话信道", "Bidirectional Bridge") }
         let project = vm.projectName(for: wire), title = vm.agyTitle(for: wire)
         let source = project == title ? title : "\(project) · \(title)"
         return t("双向对话信道 · \(source) ⇄ \(wire.codex_title)", "Bridge · \(source) ⇄ \(wire.codex_title)")
     }
 
-    private var activeMessages: [BridgeMessage] {
-        guard let b = activeBinding else { return Array(vm.bridgeMessages.suffix(20)) }
-        return vm.bridgeMessages.filter {
-            $0.binding_id == b.id || ($0.binding_id == nil && $0.codex_thread_id == b.codex_thread_id)
-        }
-    }
-
     var body: some View {
         let runningThreadIds = vm.runningThreadIds
+        let selected: AgySession? = vm.pairingAgyId.flatMap { vm.agySession(for: $0) }
+        let active: SessionBinding? = vm.activeBindingId.flatMap { vm.binding(for: $0) } ?? vm.bindings.first
+        let agyList = TopologyFiltering.filterAgy(vm.agySessions, query: agySearch)
+        let codexList = TopologyFiltering.filterCodex(
+            vm.codexThreads,
+            query: codexSearch,
+            selectedAgy: selected,
+            bindingsByCodexId: vm.bindingsByCodexId,
+            sameProjectOnly: sameProjectOnly
+        )
+        let messages = TopologyFiltering.filterMessages(vm.bridgeMessages, activeBinding: active)
+        let lastMessageId = messages.last?.id
+
         return VStack(spacing: 14) {
             // 1. Calm 1-Line Apple Guidance & Active Wires Ribbon
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
-                    if let sel = selectedAgy {
+                    if let sel = selected {
                         Image(systemName: "link.badge.plus").foregroundColor(palette.accent)
                         Text(t("已选中主控「\(sel.title)」— 点击右侧同项目 Codex 会话完成连线", "Selected \"\(sel.title)\" — click a same-project Codex thread on the right to connect"))
                             .font(.system(size: 12.5, weight: .medium))
@@ -141,29 +424,31 @@ struct TopologyStudioView: View {
                 .padding(.vertical, 9)
                 .background(
                     RoundedRectangle(cornerRadius: 10)
-                        .fill(selectedAgy != nil ? palette.accent.opacity(0.12) : palette.surfaceSoft)
+                        .fill(selected != nil ? palette.accent.opacity(0.12) : palette.surfaceSoft)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 10)
-                        .stroke(selectedAgy != nil ? palette.accent.opacity(0.42) : palette.border, lineWidth: 1)
+                        .stroke(selected != nil ? palette.accent.opacity(0.42) : palette.border, lineWidth: 1)
                 )
 
                 if !vm.bindings.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(vm.bindings) { wire in
-                                let isAct = activeBinding?.id == wire.id
+                                let isAct = active?.id == wire.id
                                 let isRunning = runningThreadIds.contains(wire.codex_thread_id)
+                                let project = vm.projectName(for: wire)
+                                let title = vm.agyTitle(for: wire)
                                 HStack(spacing: 6) {
                                     Circle()
                                         .fill(!wire.enabled ? palette.subtle : (isRunning ? palette.warn : palette.ok))
                                         .frame(width: 6.5, height: 6.5)
                                     if !wire.enabled { Text(t("已暂停", "Paused")).font(.caption2).foregroundColor(palette.subtle) }
-                                    if vm.projectName(for: wire) != vm.agyTitle(for: wire) {
-                                        Text(vm.projectName(for: wire)).font(.caption2).foregroundColor(palette.muted).lineLimit(1)
+                                    if project != title {
+                                        Text(project).font(.caption2).foregroundColor(palette.muted).lineLimit(1)
                                         Text("·").foregroundColor(palette.subtle)
                                     }
-                                    Text(vm.agyTitle(for: wire)).lineLimit(1).frame(maxWidth: 150)
+                                    Text(title).lineLimit(1).frame(maxWidth: 150)
                                         .font(.system(size: 11.5, weight: .semibold))
                                         .foregroundColor(palette.text)
                                     Image(systemName: "arrow.right")
@@ -195,24 +480,32 @@ struct TopologyStudioView: View {
                     }
                 }
 
-                // 2. Session columns and their shared wire overlay
-                ZStack {
+                // 2. Session columns and their isolated hover/wire overlay
+                PairingColumnsSurface(
+                    pairingAgyId: vm.pairingAgyId,
+                    activeBindingId: active?.id,
+                    activeWires: vm.activeWires,
+                    runningThreadIds: runningThreadIds,
+                    isMainWindowVisible: vm.isMainWindowVisible,
+                    lowPower: lowPower,
+                    palette: palette,
+                    language: vm.language,
+                    onSelectWire: { wireId in
+                        vm.activeBindingId = wireId
+                        vm.pairingAgyId = nil
+                    },
+                    onDeleteWire: { wireId in
+                        vm.deleteBinding(wireId)
+                    }
+                ) {
                     HStack(alignment: .top, spacing: 0) {
-                        leftAgyColumn
+                        leftAgyColumn(sessions: agyList, active: active)
                             .frame(maxWidth: .infinity)
                         Spacer()
                             .frame(width: 136)
-                        rightCodexColumn
+                        rightCodexColumn(threads: codexList, selected: selected, active: active)
                             .frame(maxWidth: .infinity)
                     }
-
-                }
-                .overlayPreferenceValue(PortAnchorKey.self) { anchors in
-                    GeometryReader { geo in wires(anchors: anchors, geo: geo) }
-                }
-                .onContinuousHover { phase in
-                    guard vm.pairingAgyId != nil else { return }
-                    if case .active(let location) = phase { pointer = location } else { pointer = nil }
                 }
             }
             .padding(16)
@@ -223,14 +516,14 @@ struct TopologyStudioView: View {
             VStack(alignment: .leading, spacing: 11) {
                 HStack {
                     Label(
-                        channelTitle,
+                        channelTitle(for: active),
                         systemImage: "arrow.left.arrow.right.circle.fill"
                     )
                     .lineLimit(1).font(.system(size: 13.5, weight: .semibold))
                     .foregroundColor(palette.text)
 
                     Spacer()
-                    if let wire = activeBinding {
+                    if let wire = active {
                         Button(t("复制 Codex ID", "Copy Thread ID")) {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(wire.codex_thread_id, forType: .string)
@@ -248,16 +541,16 @@ struct TopologyStudioView: View {
                     }
                 }
 
-                if let wire = activeBinding { configurationBar(wire) }
+                if let wire = active { configurationBar(wire) }
 
                 ScrollViewReader { proxy in ScrollView {
-                    if activeMessages.isEmpty {
+                    if messages.isEmpty {
                         VStack(spacing: 6) {
                             Image(systemName: "sparkles")
                                 .font(.system(size: 20))
                                 .foregroundColor(palette.subtle)
-                            Text(activeBinding != nil
-                                 ? t("连线已就绪。从 Antigravity 派发任务，或直接在下方发一句话给「\(activeBinding!.codex_title)」，双方对话将实时汇总在这里。", "Wire ready. Delegate from Antigravity or message \"\(activeBinding!.codex_title)\" directly below — exchanges appear here live.")
+                            Text(active != nil
+                                 ? t("连线已就绪。从 Antigravity 派发任务，或直接在下方发一句话给「\(active!.codex_title)」，双方对话将实时汇总在这里。", "Wire ready. Delegate from Antigravity or message \"\(active!.codex_title)\" directly below — exchanges appear here live.")
                                  : t("在上方先点左再点右建立一条会话连线，即可开启零轮询双向协作。", "Connect a left Antigravity session to a right Codex thread above to start zero-polling collaboration."))
                                 .font(.system(size: 12))
                                 .foregroundColor(palette.muted)
@@ -268,7 +561,7 @@ struct TopologyStudioView: View {
                         .padding(.vertical, 28)
                     } else {
                         LazyVStack(spacing: 9) {
-                            ForEach(activeMessages) { msg in
+                            ForEach(messages) { msg in
                                 let fromCodex = msg.direction == "codex_to_agy"
                                 let direct = msg.direction == "user_to_codex"
                                 let tint = direct ? palette.purple : (fromCodex ? palette.ok : palette.accent)
@@ -308,8 +601,7 @@ struct TopologyStudioView: View {
                                                 .font(.system(size: 10.5, design: .monospaced))
                                                 .foregroundColor(palette.subtle)
                                         }
-                                        let body = try? AttributedString(markdown: msg.content, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
-                                        Text(body ?? AttributedString(msg.content))
+                                        Text(MarkdownInlineCache.attributed(for: msg.content))
                                             .font(.system(size: 12.5))
                                             .foregroundColor(palette.text)
                                             .textSelection(.enabled)
@@ -337,13 +629,13 @@ struct TopologyStudioView: View {
                         .padding(10)
                     }
                 }
-                .onChange(of: activeMessages.last?.id) { if let id = $0 { proxy.scrollTo(id, anchor: .top) } }
-                .onAppear { if let id = activeMessages.last?.id { proxy.scrollTo(id, anchor: .top) } } }
+                .onChange(of: lastMessageId) { if let id = $0 { proxy.scrollTo(id, anchor: .top) } }
+                .onAppear { if let id = lastMessageId { proxy.scrollTo(id, anchor: .top) } } }
                 .frame(minHeight: 72, maxHeight: 165)
                 .background(RoundedRectangle(cornerRadius: 11).fill(palette.surfaceSoft))
                 .overlay(RoundedRectangle(cornerRadius: 11).stroke(palette.border, lineWidth: 1))
 
-                if let wire = activeBinding {
+                if let wire = active {
                     HStack(spacing: 8) {
                         TextField(t("直接给已连线的「\(wire.codex_title)」发消息或指令…", "Send a direct message or instruction to \"\(wire.codex_title)\"…"), text: Binding(get: { drafts[wire.id] ?? "" }, set: { drafts[wire.id] = $0 }), axis: .vertical).lineLimit(1...4)
                             .textFieldStyle(.plain)
@@ -381,9 +673,19 @@ struct TopologyStudioView: View {
         }
         .frame(maxHeight: .infinity)
         .onExitCommand { if showNewCodexSheet { showNewCodexSheet = false } else { vm.pairingAgyId = nil } }
-        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled }
-        .task(id: newCodexCwd) {
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).receive(on: DispatchQueue.main)) { _ in
+            let next = ProcessInfo.processInfo.isLowPowerModeEnabled
+            if lowPower != next { lowPower = next }
+        }
+        .onChange(of: vm.bindings) { next in
+            if !drafts.isEmpty {
+                let validIds = Set(next.map(\.id))
+                drafts = drafts.filter { validIds.contains($0.key) }
+            }
+        }
+        .task(id: showNewCodexSheet ? newCodexCwd : nil) {
             validatedDirectory = nil
+            guard showNewCodexSheet else { return }
             let path = newCodexCwd
             let valid = await Task.detached {
                 GravdexFmt.isProjectDirectory(path)
@@ -392,89 +694,9 @@ struct TopologyStudioView: View {
         }
     }
 
-    @ViewBuilder private func wires(anchors: [String: Anchor<CGRect>], geo: GeometryProxy) -> some View {
-        if let left = anchors["leftViewport"], let right = anchors["rightViewport"] {
-            let leftRect = geo[left], rightRect = geo[right]
-            let running = vm.runningThreadIds
-            let selected = activeBinding?.id
-            let wires = vm.activeWires
-            let curves: [WireDrawing] = wires.compactMap { wire in
-                guard let a = anchors["agy:" + wire.agy_conversation_id], let b = anchors["codex:" + wire.codex_thread_id] else { return nil }
-                let start = endpoint(geo[a], inside: leftRect), end = endpoint(geo[b], inside: rightRect)
-                let overshoot = Double(abs(start.y - geo[a].midY) + abs(end.y - geo[b].midY))
-                return WireDrawing(id: wire.id, curve: WireCurve(start: start, end: end),
-                                   busy: running.contains(wire.codex_thread_id), opacity: max(0.28, 1.0 - overshoot / 90.0))
-            }
-            let busy = curves.filter(\.busy)
-            let moving = vm.isMainWindowVisible && !reduceMotion && !lowPower && !busy.isEmpty
-            ZStack {
-                ForEach(curves) { wire in
-                    wireControl(wire, selected: selected == wire.id)
-                }
-                TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !moving)) { clock in
-                    if moving {
-                        let t = clock.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.5) / 1.5
-                        Canvas { ctx, _ in
-                            for wire in busy {
-                                let p = wire.curve.point(t)
-                                ctx.fill(Path(ellipseIn: CGRect(x: p.x - 3.5, y: p.y - 3.5, width: 7, height: 7)), with: .color(palette.ok.opacity(wire.opacity)))
-                            }
-                        }
-                    }
-                }.allowsHitTesting(false)
-                if let id = vm.pairingAgyId, let a = anchors["agy:" + id], let pointer {
-                    WireCurve(start: endpoint(geo[a], inside: leftRect), end: pointer)
-                        .stroke(palette.accent, style: StrokeStyle(lineWidth: 1.5, dash: [5, 4])).allowsHitTesting(false)
-                }
-            }
-            .frame(width: geo.size.width, height: geo.size.height)
-            .mask {
-                Path { path in
-                    path.addRect(leftRect)
-                    path.addRect(rightRect)
-                    let top = min(leftRect.minY, rightRect.minY)
-                    path.addRect(CGRect(x: leftRect.maxX, y: top, width: max(0, rightRect.minX - leftRect.maxX),
-                                        height: max(leftRect.maxY, rightRect.maxY) - top))
-                }
-            }
-        }
-    }
-
-    private struct WireDrawing: Identifiable {
-        let id: String
-        let curve: WireCurve
-        let busy: Bool
-        let opacity: Double
-    }
-
-    private func wireControl(_ wire: WireDrawing, selected: Bool) -> some View {
-        let highlighted = selected || hoveredWire == wire.id
-        let tint = wire.busy ? palette.ok : palette.accent
-        return ZStack {
-            wire.curve.stroke(tint.opacity(0.18), lineWidth: highlighted ? 8 : 5)
-            wire.curve.stroke(LinearGradient(colors: [tint, palette.cyan], startPoint: .leading, endPoint: .trailing), lineWidth: highlighted ? 3 : 2)
-                .contentShape(wire.curve.stroke(lineWidth: 22))
-                .onTapGesture { vm.activeBindingId = wire.id; vm.pairingAgyId = nil }
-            if hoveredWire == wire.id {
-                Button { vm.deleteBinding(wire.id) } label: {
-                    Image(systemName: "xmark.circle.fill").frame(width: 20, height: 20)
-                }.buttonStyle(.plain).help(t("断开此连线", "Disconnect wire")).position(wire.curve.point(0.5))
-            }
-        }
-        .opacity(wire.opacity)
-        .contentShape(wire.curve.stroke(lineWidth: 22))
-        .onHover { inside in
-            if inside { hoveredWire = wire.id } else if hoveredWire == wire.id { hoveredWire = nil }
-        }
-    }
-
-    private func endpoint(_ rect: CGRect, inside viewport: CGRect) -> CGPoint {
-        CGPoint(x: rect.midX, y: min(viewport.maxY - 3, max(viewport.minY + 3, rect.midY)))
-    }
-
     // MARK: - Left Column (Antigravity Master Sessions)
 
-    private var leftAgyColumn: some View {
+    private func leftAgyColumn(sessions: [AgySession], active: SessionBinding?) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
                 StatusPill(text: t("主控", "Master"), color: palette.accent)
@@ -482,7 +704,7 @@ struct TopologyStudioView: View {
                     .font(.system(size: 12.5, weight: .bold))
                     .foregroundColor(palette.text)
                 Spacer()
-                Text("\(filteredAgy.count)")
+                Text("\(sessions.count)")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundColor(palette.subtle)
             }
@@ -496,14 +718,14 @@ struct TopologyStudioView: View {
 
             ScrollView {
                 VStack(spacing: 8) {
-                    if filteredAgy.isEmpty {
+                    if sessions.isEmpty {
                         Text(t("暂无已发现的 Antigravity 会话", "No Antigravity project sessions found"))
                             .font(.system(size: 11.5))
                             .foregroundColor(palette.subtle)
                             .padding(.vertical, 24)
                     } else {
-                        ForEach(filteredAgy) { agy in
-                            agySessionCard(agy)
+                        ForEach(sessions) { agy in
+                            agySessionCard(agy, active: active)
                         }
                     }
                 }
@@ -539,14 +761,14 @@ struct TopologyStudioView: View {
 
     private func configurationBar(_ wire: SessionBinding) -> some View {
         let model = wire.model ?? vm.runtime.defaultModel
-        let option = vm.modelOptions.first { $0.id == model }
+        let option = vm.modelOption(for: model)
         let effort = wire.reasoning_effort ?? vm.runtime.defaultEffort
         let tier = CodexServiceTierOption.canonicalID(wire.service_tier ?? vm.runtime.serviceTier)
         let synced = vm.syncedProjects.contains(wire.cwd) && wire.enabled
         return HStack(spacing: 10) {
             configGroup(t("模型", "Model")) {
                 Picker(t("模型", "Model"), selection: Binding(get: { model }, set: { id in
-                    if let next = vm.modelOptions.first(where: { $0.id == id }) { vm.configure(wire, model: next, effort: effort, tier: tier) }
+                    if let next = vm.modelOption(for: id) { vm.configure(wire, model: next, effort: effort, tier: tier) }
                 })) {
                     if option == nil { Text(model).tag(model) }
                     ForEach(vm.modelOptions) { Text($0.display_name).tag($0.id) }
@@ -588,8 +810,8 @@ struct TopologyStudioView: View {
         .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(palette.border, lineWidth: 1))
     }
 
-    private func agySessionCard(_ agy: AgySession) -> some View {
-        let isSelected = vm.pairingAgyId == agy.id || (vm.pairingAgyId == nil && activeBinding?.agy_conversation_id == agy.id)
+    private func agySessionCard(_ agy: AgySession, active: SessionBinding?) -> some View {
+        let isSelected = vm.pairingAgyId == agy.id || (vm.pairingAgyId == nil && active?.agy_conversation_id == agy.id)
         let isWired = agy.binding_id != nil && !agy.disabled
         let isRunning = agy.run_state == "RUN_STATE_RUNNING"
 
@@ -645,7 +867,7 @@ struct TopologyStudioView: View {
 
     // MARK: - Right Column (Codex Worker Threads)
 
-    private var rightCodexColumn: some View {
+    private func rightCodexColumn(threads: [CodexThreadInfo], selected: AgySession?, active: SessionBinding?) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
                 StatusPill(text: t("从属", "Worker"), color: palette.ok)
@@ -653,11 +875,11 @@ struct TopologyStudioView: View {
                     .font(.system(size: 12.5, weight: .bold))
                     .foregroundColor(palette.text)
                 Spacer()
-                if selectedAgy != nil { Button(t("仅看同项目", "Same Project")) { sameProjectOnly.toggle() }.buttonStyle(.bordered).controlSize(.mini).tint(sameProjectOnly ? palette.accent : palette.muted) }
+                if selected != nil { Button(t("仅看同项目", "Same Project")) { sameProjectOnly.toggle() }.buttonStyle(.bordered).controlSize(.mini).tint(sameProjectOnly ? palette.accent : palette.muted) }
                 Button(t("+ 新建", "+ New")) {
-                    newCodexCwd = selectedAgy?.workspace_path.isEmpty == false
-                        ? selectedAgy!.workspace_path
-                        : (activeBinding?.cwd ?? "")
+                    newCodexCwd = selected?.workspace_path.isEmpty == false
+                        ? selected!.workspace_path
+                        : (active?.cwd ?? "")
                     newCodexName = ""
                     showNewCodexSheet.toggle()
                 }
@@ -707,7 +929,8 @@ struct TopologyStudioView: View {
 
             ScrollView {
                 VStack(spacing: 8) {
-                    if let agy = selectedAgy, !vm.loadingTopology, !vm.codexThreads.contains(where: { $0.normCwd == agy.normCwd && vm.occupant(of: $0.id, except: agy.id) == nil }) {
+                    if let agy = selected, let agyProject = agy.normCwd, !agyProject.isEmpty, !vm.loadingTopology,
+                       !vm.codexThreads.contains(where: { $0.normCwd == agyProject && vm.occupant(of: $0.id, except: agy.id) == nil }) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(t("「\(agy.project_name)」暂无空闲 Codex 会话", "No idle Codex thread in \"\(agy.project_name)\"")).lineLimit(1)
                             Button(t("新建同项目 Codex", "Create Same-Project Thread")) {
@@ -718,14 +941,14 @@ struct TopologyStudioView: View {
                         .background(RoundedRectangle(cornerRadius: 9).fill(palette.accent.opacity(0.08)))
                         .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(palette.accent.opacity(0.28), lineWidth: 1))
                     }
-                    if filteredCodex.isEmpty {
+                    if threads.isEmpty {
                         Text(vm.loadingTopology ? t("正在拉取本机 Codex 会话…", "Loading local Codex threads…") : t("暂无 Codex 会话，点击上方「刷新两端」拉取", "No Codex threads yet. Click \"Refresh Both\" above."))
                             .font(.system(size: 11.5))
                             .foregroundColor(palette.subtle)
                             .padding(.vertical, 24)
                     } else {
-                        ForEach(filteredCodex) { cx in
-                            codexThreadCard(cx)
+                        ForEach(threads) { cx in
+                            codexThreadCard(cx, selected: selected, active: active)
                         }
                     }
                 }
@@ -738,23 +961,24 @@ struct TopologyStudioView: View {
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(palette.border, lineWidth: 1))
     }
 
-    private func codexThreadCard(_ cx: CodexThreadInfo) -> some View {
-        let wiredBinding = vm.bindings.first { $0.codex_thread_id == cx.id }
-        let occupied = selectedAgy.flatMap { vm.occupant(of: cx.id, except: $0.id) }
+    private func codexThreadCard(_ cx: CodexThreadInfo, selected: AgySession?, active: SessionBinding?) -> some View {
+        let wiredBinding = vm.binding(forCodex: cx.id)
+        let occupied = selected.flatMap { vm.occupant(of: cx.id, except: $0.id) }
         let isWired = wiredBinding != nil
-        let isSelected = vm.pairingAgyId == nil && activeBinding?.codex_thread_id == cx.id
-        let isRecommended = occupied == nil && selectedAgy?.normCwd != nil && selectedAgy?.normCwd == cx.normCwd
+        let isSelected = vm.pairingAgyId == nil && active?.codex_thread_id == cx.id
+        let isRecommended = occupied == nil && selected?.normCwd != nil && selected?.normCwd == cx.normCwd
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 projectBadge(cx.project_name + (cx.branch.isEmpty ? "" : " · " + cx.branch), highlighted: isSelected || isRecommended)
                 Spacer()
                 if let occupied {
+                    let owner = vm.agyTitle(for: occupied)
                     StatusPill(text: t("已被占用", "Occupied"), color: palette.muted)
-                        .help(t("已被「\(vm.agyTitle(for: occupied))」占用，仅支持 1 对 1", "Wired to \"\(vm.agyTitle(for: occupied))\" (1-to-1 only)"))
+                        .help(t("已被「\(owner)」占用，仅支持 1 对 1", "Wired to \"\(owner)\" (1-to-1 only)"))
                 } else if isRecommended {
                     StatusPill(text: t("同项目可连", "Match"), color: palette.accent)
-                } else if selectedAgy != nil {
+                } else if selected != nil {
                     StatusPill(text: t("不同项目", "Other Repo"), color: palette.subtle)
                 } else if isWired {
                     StatusPill(text: wiredBinding?.enabled == true ? t("已连线", "Wired") : t("已暂停", "Paused"), color: wiredBinding?.enabled == true ? palette.ok : palette.subtle)
@@ -785,9 +1009,9 @@ struct TopologyStudioView: View {
                 )
         )
         .contentShape(Rectangle())
-        .opacity(selectedAgy != nil && !isRecommended ? 0.45 : 1)
+        .opacity(selected != nil && !isRecommended ? 0.45 : 1)
         .onTapGesture {
-            if let agy = selectedAgy {
+            if let agy = selected {
                 vm.connectWire(agy: agy, codex: cx)
             } else if let wb = wiredBinding {
                 vm.activeBindingId = wb.id
@@ -806,7 +1030,7 @@ struct TopologyStudioView: View {
     }
 
     private func sendComposer(bindingId: String) {
-        guard !vm.isSendingMessage, activeBinding?.enabled == true else { return }
+        guard !vm.isSendingMessage, vm.binding(for: bindingId)?.enabled == true else { return }
         let draft = drafts[bindingId] ?? ""
         let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return }

@@ -1,13 +1,14 @@
 // Gravdex — Lightweight Zero-Dependency Bilingual Localization (EN / ZH)
 
 import Foundation
+import os
 
 public enum AppLanguage: String, CaseIterable, Equatable, Sendable {
     case zh
     case en
 
     public static var systemDefault: AppLanguage {
-        Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") == true ? .zh : .en
+        Locale.preferredLanguages.first?.range(of: "zh", options: [.anchored, .caseInsensitive]) != nil ? .zh : .en
     }
 
     /// Label displayed on the language switch button (shows the target language).
@@ -18,13 +19,16 @@ public enum AppLanguage: String, CaseIterable, Equatable, Sendable {
 }
 
 public enum GravdexL10n {
-    private static let lock = NSLock()
-    private static var cachedLanguage: AppLanguage? = nil
+    private static let state = OSAllocatedUnfairLock<AppLanguage?>(initialState: nil)
 
-    /// Current active UI language, persisted in UserDefaults and defaulting to system locale.
+    /// Current active UI language, cached in memory after first resolution for lock-fast background reads.
     public static var current: AppLanguage {
-        if let cached = lock.withLock({ cachedLanguage }) { return cached }
-        return storedOrSystem()
+        state.withLock { cached in
+            if let cached { return cached }
+            let resolved = storedOrSystem()
+            cached = resolved
+            return resolved
+        }
     }
 
     public static func storedOrSystem(defaults: UserDefaults = .standard) -> AppLanguage {
@@ -36,10 +40,17 @@ public enum GravdexL10n {
     }
 
     public static func setCurrent(_ lang: AppLanguage, persist: Bool = true, defaults: UserDefaults = .standard) {
-        lock.withLock { cachedLanguage = lang }
-        if persist {
-            defaults.set(lang.rawValue, forKey: GravdexMeta.languagePrefKey)
+        state.withLockUnchecked { cached in
+            cached = lang
+            if persist {
+                defaults.set(lang.rawValue, forKey: GravdexMeta.languagePrefKey)
+            }
         }
+    }
+
+    /// Clears the in-memory cache (used by unit tests to exercise cold resolution).
+    static func resetCache() {
+        state.withLock { $0 = nil }
     }
 
     @inline(__always)

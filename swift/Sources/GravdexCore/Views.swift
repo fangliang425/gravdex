@@ -17,6 +17,46 @@ struct UIStateSnapshot {
     let messages: [BridgeMessage]
     var syncedProjects: Set<String> = []
     var modelOptions: [CodexModelOption]? = nil
+    var includesBindings: Bool = true
+    var includesMessages: Bool = true
+    var includesSyncedProjects: Bool = true
+}
+
+@MainActor
+enum PlainPreviewCache {
+    private static let maxEntries = 256
+    private static var cache: [String: String] = [:]
+
+    static func preview(for input: String) -> String {
+        guard !input.isEmpty else { return "" }
+        if let hit = cache[input] { return hit }
+        let rendered = GravdexFmt.plainPreview(input)
+        if cache.count >= maxEntries { cache.removeAll(keepingCapacity: true) }
+        cache[input] = rendered
+        return rendered
+    }
+
+    static func reset() {
+        cache.removeAll(keepingCapacity: false)
+    }
+}
+
+@MainActor
+enum DiffLinesCache {
+    private static let maxEntries = 16
+    private static var cache: [String: (raw: String, lines: [String])] = [:]
+
+    static func lines(jobId: String, diff: String) -> [String] {
+        if let hit = cache[jobId], hit.raw == diff { return hit.lines }
+        let split = diff.components(separatedBy: "\n")
+        if cache.count >= maxEntries { cache.removeAll(keepingCapacity: true) }
+        cache[jobId] = (diff, split)
+        return split
+    }
+
+    static func reset() {
+        cache.removeAll(keepingCapacity: false)
+    }
 }
 
 private struct TitleDragArea: NSViewRepresentable {
@@ -29,19 +69,19 @@ private struct TitleDragArea: NSViewRepresentable {
 
 @MainActor
 final class GravdexViewModel: ObservableObject {
-    @Published var activeTab: MainTab = .overview
+    @Published var activeTab: MainTab = .overview { didSet { updateTimer() } }
     @Published var appearanceMode: String = UserDefaults.standard.string(forKey: GravdexMeta.themePrefKey) ?? "dark"
     @Published var language: AppLanguage
     @Published var stats = TelemetryStats()
-    @Published var jobs: [JobRecord] = []
+    @Published var jobs: [JobRecord] = [] { didSet { rebuildJobCaches() } }
     @Published var quota: QuotaPayload? = nil
     @Published var runtime = RuntimeSnapshot()
-    @Published var agySessions: [AgySession] = []
+    @Published var agySessions: [AgySession] = [] { didSet { rebuildSessionCaches() } }
     @Published var codexThreads: [CodexThreadInfo] = []
-    @Published private(set) var modelOptions: [CodexModelOption] = []
+    @Published private(set) var modelOptions: [CodexModelOption] = [] { didSet { rebuildModelOptionCaches() } }
     @Published private(set) var syncedProjects = Set<String>()
     @Published private(set) var savingConfiguration = false
-    @Published var bindings: [SessionBinding] = []
+    @Published var bindings: [SessionBinding] = [] { didSet { rebuildBindingCaches() } }
     @Published var bridgeMessages: [BridgeMessage] = []
     @Published var activeBindingId: String? = nil
     @Published var selectedJobId: String? = nil
@@ -61,6 +101,16 @@ final class GravdexViewModel: ObservableObject {
     @Published private(set) var launchAtLogin = false
     @Published private(set) var updatingLogin = false
 
+    // Pre-indexed O(1) caches rebuilt only when their source collections mutate.
+    private(set) var runningJobs: [JobRecord] = []
+    private(set) var runningThreadIds = Set<String>()
+    private(set) var activeWires: [SessionBinding] = []
+    private(set) var bindingsById: [String: SessionBinding] = [:]
+    private(set) var bindingsByAgyId: [String: SessionBinding] = [:]
+    private(set) var bindingsByCodexId: [String: SessionBinding] = [:]
+    private(set) var agySessionsById: [String: AgySession] = [:]
+    private(set) var modelOptionsById: [String: CodexModelOption] = [:]
+
     var onMenuBarNeedsUpdate: (() -> Void)?
     var onOpenMainWindow: ((MainTab?) -> Void)?
     var onQuitRequested: (() -> Void)?
@@ -69,7 +119,52 @@ final class GravdexViewModel: ObservableObject {
     nonisolated private let engine: CodexEngine
     init(engine: CodexEngine = .shared, language: AppLanguage? = nil) {
         self.engine = engine
-        self.language = language ?? GravdexL10n.storedOrSystem()
+        self.language = language ?? GravdexL10n.current
+    }
+
+    private func rebuildJobCaches() {
+        var running: [JobRecord] = []
+        var threadIds = Set<String>()
+        for job in jobs where job.status == "running" {
+            running.append(job)
+            if let tid = job.thread_id { threadIds.insert(tid) }
+        }
+        runningJobs = running
+        runningThreadIds = threadIds
+    }
+
+    private func rebuildBindingCaches() {
+        var active: [SessionBinding] = []
+        var byId: [String: SessionBinding] = [:]
+        var byAgy: [String: SessionBinding] = [:]
+        var byCodex: [String: SessionBinding] = [:]
+        byId.reserveCapacity(bindings.count)
+        byAgy.reserveCapacity(bindings.count)
+        byCodex.reserveCapacity(bindings.count)
+        for wire in bindings {
+            if wire.enabled { active.append(wire) }
+            byId[wire.id] = wire
+            if byAgy[wire.agy_conversation_id] == nil { byAgy[wire.agy_conversation_id] = wire }
+            if byCodex[wire.codex_thread_id] == nil { byCodex[wire.codex_thread_id] = wire }
+        }
+        activeWires = active
+        bindingsById = byId
+        bindingsByAgyId = byAgy
+        bindingsByCodexId = byCodex
+    }
+
+    private func rebuildSessionCaches() {
+        var byId: [String: AgySession] = [:]
+        byId.reserveCapacity(agySessions.count)
+        for session in agySessions { byId[session.id] = session }
+        agySessionsById = byId
+    }
+
+    private func rebuildModelOptionCaches() {
+        var byId: [String: CodexModelOption] = [:]
+        byId.reserveCapacity(modelOptions.count)
+        for option in modelOptions { byId[option.id] = option }
+        modelOptionsById = byId
     }
 
     func t(_ zh: String, _ en: String) -> String {
@@ -96,19 +191,37 @@ final class GravdexViewModel: ObservableObject {
     private var observing = false
     private var isRefreshing = false
     private var needsRefresh = false
+    private var needsFullRefresh = false
     private var lastRefresh = -Double.infinity
     private var reloadTopologyAfterFetch = false
-    var refreshInterval: Double { isMainWindowVisible || isPopoverShown || !runningJobs.isEmpty ? 1 : 60 }
+    var refreshInterval: Double {
+        if isPopoverShown || !runningJobs.isEmpty || (isMainWindowVisible && activeTab == .runtime) {
+            return 1
+        }
+        return isMainWindowVisible ? 5 : 60
+    }
 
-
-    var runningJobs: [JobRecord] { jobs.filter { $0.status == "running" } }
-    var runningThreadIds: Set<String> { Set(runningJobs.compactMap { $0.thread_id }) }
-    var activeWires: [SessionBinding] { bindings.filter { $0.enabled } }
+    func selectTab(_ tab: MainTab) {
+        let changed = activeTab != tab
+        if changed { activeTab = tab }
+        if tab == .topology {
+            if codexThreads.isEmpty {
+                refreshTopology(force: false)
+            } else if changed {
+                refreshLocalState()
+            }
+        } else if tab == .runtime && changed {
+            refreshLocalState()
+        }
+    }
 
     func startObserving() {
-        refreshQueue.async {
+        refreshQueue.async { [weak self] in
             let enabled = FileManager.default.fileExists(atPath: GravdexMeta.launchAgentURL.path)
-            DispatchQueue.main.async { if self.launchAtLogin != enabled { self.launchAtLogin = enabled } }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.launchAtLogin != enabled { self.launchAtLogin = enabled }
+            }
         }
         startRefreshTimer()
         engine.onStateChanged = { [weak self] in
@@ -120,8 +233,9 @@ final class GravdexViewModel: ObservableObject {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let q = self?.engine.refreshQuota(force: false)
             DispatchQueue.main.async {
-                if let q, self?.quota != q { self?.quota = q }
-                self?.onMenuBarNeedsUpdate?()
+                guard let self else { return }
+                if let q, self.quota != q { self.quota = q }
+                self.onMenuBarNeedsUpdate?()
             }
         }
     }
@@ -134,44 +248,75 @@ final class GravdexViewModel: ObservableObject {
     private func updateTimer() {
         guard observing, timer?.timeInterval != refreshInterval else { return }
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: refreshInterval, repeats: true) { [weak self] _ in
-            Task { @MainActor in
+        let interval = refreshInterval
+        let next = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
                 guard let self, self.observing else { return }
                 let frequent = self.isPopoverShown || self.activeTab == .runtime || !self.runningJobs.isEmpty
-                if frequent || ProcessInfo.processInfo.systemUptime - self.lastRefresh >= 5 { self.refreshLocalState() }
+                if frequent || ProcessInfo.processInfo.systemUptime - self.lastRefresh >= 5 {
+                    self.refreshLocalState(periodic: true)
+                }
             }
         }
-        timer?.tolerance = refreshInterval * 0.1
+        next.tolerance = interval * 0.1
+        timer = next
     }
 
     func stopObserving() {
         observing = false
         timer?.invalidate()
         timer = nil
+        toastTask?.cancel()
+        toastTask = nil
         engine.onStateChanged = nil
     }
 
-    func refreshLocalState() {
-        guard !isRefreshing else { needsRefresh = true; return }
+    func refreshLocalState(periodic: Bool = false) {
+        if isRefreshing {
+            needsRefresh = true
+            if !periodic { needsFullRefresh = true }
+            return
+        }
         isRefreshing = true
         lastRefresh = ProcessInfo.processInfo.systemUptime
-        let sampleProcess = isMainWindowVisible && activeTab == .runtime || isPopoverShown
+        let uiVisible = isMainWindowVisible || isPopoverShown
+        let onTopology = isMainWindowVisible && activeTab == .topology
+        let sampleProcess = (isMainWindowVisible && activeTab == .runtime) || isPopoverShown
         let needsModels = modelOptions.isEmpty
-        refreshQueue.async { [engine] in
+        let includeBindings = !periodic || uiVisible
+        let includeMessages = !periodic || onTopology
+        let includeSynced = !periodic || onTopology
+        refreshQueue.async { [weak self, engine] in
             let options = needsModels ? engine.listModelOptions(force: false) : nil
             let (stats, jobs) = engine.listMergedJobs(limit: 60)
-            let doc = engine.bindingStore.loadDocument()
-            let sessions = engine.bindingStore.listAgySessions(document: doc)
-            let snapshot = UIStateSnapshot(stats: stats, jobs: jobs, quota: engine.getCachedQuota(),
-                sampledProcess: sampleProcess, runtime: engine.buildRuntimeSnapshot(sampleProcess: sampleProcess), bindings: doc.bindings, sessions: sessions,
-                messages: engine.bindingStore.listMessages(limit: 100), syncedProjects: engine.bindingStore.syncedProjects(doc),
-                modelOptions: options)
+            let doc = includeBindings ? engine.bindingStore.loadDocument() : nil
+            let sessions = doc.map { engine.bindingStore.listAgySessions(document: $0) } ?? []
+            let messages = includeMessages ? engine.bindingStore.listMessages(limit: 100) : []
+            let synced = (includeSynced ? doc.map { engine.bindingStore.syncedProjects($0) } : nil) ?? []
+            let snapshot = UIStateSnapshot(
+                stats: stats,
+                jobs: jobs,
+                quota: engine.getCachedQuota(),
+                sampledProcess: sampleProcess,
+                runtime: engine.buildRuntimeSnapshot(sampleProcess: sampleProcess),
+                bindings: doc?.bindings ?? [],
+                sessions: sessions,
+                messages: messages,
+                syncedProjects: synced,
+                modelOptions: options,
+                includesBindings: includeBindings,
+                includesMessages: includeMessages,
+                includesSyncedProjects: includeSynced
+            )
             DispatchQueue.main.async {
+                guard let self else { return }
                 self.apply(snapshot)
                 self.isRefreshing = false
                 if self.needsRefresh {
+                    let full = self.needsFullRefresh
                     self.needsRefresh = false
-                    self.refreshLocalState()
+                    self.needsFullRefresh = false
+                    self.refreshLocalState(periodic: !full)
                 }
             }
         }
@@ -181,42 +326,69 @@ final class GravdexViewModel: ObservableObject {
         if modelOptions.isEmpty, let loaded = snapshot.modelOptions, !loaded.isEmpty { modelOptions = loaded }
         if stats != snapshot.stats { stats = snapshot.stats }
         if jobs != snapshot.jobs { jobs = snapshot.jobs }
-        if selectedJobId == nil, let first = jobs.first { selectedJobId = first.id }
+        if let sid = selectedJobId {
+            if !jobs.contains(where: { $0.id == sid }) {
+                let fallback = jobs.first?.id
+                if selectedJobId != fallback { selectedJobId = fallback }
+            }
+        } else if let first = jobs.first {
+            selectedJobId = first.id
+        }
         if quota != snapshot.quota { quota = snapshot.quota }
         var rt = snapshot.runtime
-        if !snapshot.sampledProcess || !(isMainWindowVisible && activeTab == .runtime || isPopoverShown) {
+        if !snapshot.sampledProcess || !((isMainWindowVisible && activeTab == .runtime) || isPopoverShown) {
             rt.appUptimeSec = runtime.appUptimeSec
             rt.appRssMb = runtime.appRssMb
             rt.codexUptimeSec = runtime.codexUptimeSec
             rt.codexRssMb = runtime.codexRssMb
         }
         if runtime != rt { runtime = rt }
-        if syncedProjects != snapshot.syncedProjects { syncedProjects = snapshot.syncedProjects }
-        if bindings != snapshot.bindings { bindings = snapshot.bindings }
-        if activeBindingId == nil, let first = bindings.first { activeBindingId = first.id }
-        if let pairingAgyId, let existing = bindings.first(where: { $0.agy_conversation_id == pairingAgyId }) {
-            activeBindingId = existing.id
-            self.pairingAgyId = nil
+        if snapshot.includesSyncedProjects && syncedProjects != snapshot.syncedProjects {
+            syncedProjects = snapshot.syncedProjects
         }
-        if agySessions != snapshot.sessions { agySessions = snapshot.sessions }
-        if bridgeMessages != snapshot.messages { bridgeMessages = snapshot.messages }
+        if snapshot.includesBindings {
+            if bindings != snapshot.bindings { bindings = snapshot.bindings }
+            if agySessions != snapshot.sessions { agySessions = snapshot.sessions }
+            if let aid = activeBindingId {
+                if bindingsById[aid] == nil {
+                    let fallback = bindings.first?.id
+                    if activeBindingId != fallback { activeBindingId = fallback }
+                }
+            } else if let first = bindings.first {
+                activeBindingId = first.id
+            }
+            if let pid = pairingAgyId {
+                if let existing = bindingsByAgyId[pid] {
+                    if activeBindingId != existing.id { activeBindingId = existing.id }
+                    self.pairingAgyId = nil
+                } else if let sess = agySessionsById[pid] {
+                    if sess.disabled { self.pairingAgyId = nil }
+                } else if !agySessions.isEmpty {
+                    self.pairingAgyId = nil
+                }
+            }
+        }
+        if snapshot.includesMessages && bridgeMessages != snapshot.messages {
+            bridgeMessages = snapshot.messages
+        }
         updateTimer()
         onMenuBarNeedsUpdate?()
     }
 
-    func refreshTopology(force: Bool) {
+    func refreshTopology(force: Bool, showToast: Bool = true) {
         guard !loadingTopology else { if force { reloadTopologyAfterFetch = true }; return }
         loadingTopology = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
+            guard let self else { return }
             let threads = self.engine.listCodexThreads(limit: 100, force: force)
             let liveOptions = self.engine.listModelOptions(force: force, preferLive: true)
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
                 if !liveOptions.isEmpty && self.modelOptions != liveOptions { self.modelOptions = liveOptions }
                 if self.codexThreads != threads { self.codexThreads = threads }
                 self.refreshLocalState()
                 self.loadingTopology = false
-                if force { self.showToast(self.t("已刷新 Antigravity 与 Codex 会话列表", "Refreshed Antigravity & Codex sessions")) }
+                if force && showToast { self.showToast(self.t("已刷新 Antigravity 与 Codex 会话列表", "Refreshed Antigravity & Codex sessions")) }
                 if self.reloadTopologyAfterFetch { self.reloadTopologyAfterFetch = false; self.refreshTopology(force: true) }
             }
         }
@@ -225,7 +397,7 @@ final class GravdexViewModel: ObservableObject {
     func setLaunchAtLogin(_ enabled: Bool) {
         guard !updatingLogin else { return }
         updatingLogin = true
-        refreshQueue.async {
+        refreshQueue.async { [weak self] in
             let url = GravdexMeta.launchAgentURL
             do {
                 if enabled {
@@ -238,12 +410,14 @@ final class GravdexViewModel: ObservableObject {
                     try FileManager.default.removeItem(at: url)
                 }
                 DispatchQueue.main.async {
+                    guard let self else { return }
                     if self.launchAtLogin != enabled { self.launchAtLogin = enabled }
                     self.updatingLogin = false
                 }
             } catch {
                 let actual = FileManager.default.fileExists(atPath: url.path)
                 DispatchQueue.main.async {
+                    guard let self else { return }
                     if self.launchAtLogin != actual { self.launchAtLogin = actual }
                     self.updatingLogin = false
                     self.showToast(self.t("自启设置失败：\(error.localizedDescription)", "Launch-at-login failed: \(error.localizedDescription)"))
@@ -316,7 +490,7 @@ final class GravdexViewModel: ObservableObject {
     }
 
     func selectAgy(_ agy: AgySession) {
-        if let id = agy.binding_id ?? bindings.first(where: { $0.agy_conversation_id == agy.id })?.id {
+        if let id = agy.binding_id ?? bindingsByAgyId[agy.id]?.id {
             activeBindingId = id
             pairingAgyId = nil
         } else {
@@ -324,11 +498,23 @@ final class GravdexViewModel: ObservableObject {
         }
     }
 
+    func binding(for id: String) -> SessionBinding? { bindingsById[id] }
+    func binding(forAgy agyId: String) -> SessionBinding? { bindingsByAgyId[agyId] }
+    func binding(forCodex codexId: String) -> SessionBinding? { bindingsByCodexId[codexId] }
+    func agySession(for id: String) -> AgySession? { agySessionsById[id] }
+    func modelOption(for id: String) -> CodexModelOption? { modelOptionsById[id] }
+
     func occupant(of thread: String, except agyId: String) -> SessionBinding? {
-        bindings.first { $0.codex_thread_id == thread && $0.agy_conversation_id != agyId }
+        if let b = bindingsByCodexId[thread], b.agy_conversation_id != agyId { return b }
+        return nil
     }
 
     func connectWire(agy: AgySession, codex: CodexThreadInfo) {
+        if agy.disabled {
+            if pairingAgyId == agy.id { pairingAgyId = nil }
+            showToast(t("该会话已停用，请先启用后再连线。", "This session is disabled. Enable it before wiring."))
+            return
+        }
         if let prior = occupant(of: codex.id, except: agy.id) {
             showToast(t(
                 "该 Codex 会话已被「\(agyTitle(for: prior))」占用，仅支持 1 对 1 连线，请先断开原连线。",
@@ -336,7 +522,7 @@ final class GravdexViewModel: ObservableObject {
             ))
             return
         }
-        if let bound = bindings.first(where: { $0.agy_conversation_id == agy.id }) {
+        if let bound = bindingsByAgyId[agy.id] {
             activeBindingId = bound.id
             pairingAgyId = nil
             return
@@ -351,41 +537,48 @@ final class GravdexViewModel: ObservableObject {
         let cwd = agy.workspace_path
         let model = codex.model.isEmpty ? runtime.defaultModel : codex.model
         let effort = codex.reasoning_effort.isEmpty ? runtime.defaultEffort : codex.reasoning_effort
-        let choice = modelOptions.first { $0.id == model }?.selection(effort: effort, tier: runtime.serviceTier)
+        let choice = modelOptionsById[model]?.selection(effort: effort, tier: runtime.serviceTier)
         let tier = choice?.tier ?? runtime.serviceTier
         editBindings({
             try $0.upsertBinding(agyId: agy.id, agyTitle: agy.title, codexId: codex.id, codexTitle: codex.name,
                                  cwd: cwd, model: model, effort: choice?.effort ?? effort, codexCwd: codex.cwd, serviceTier: tier)
-        }) { wire in
+        }) { [weak self] wire in
+            guard let self else { return }
             if self.activeBindingId != wire.id { self.activeBindingId = wire.id }
             if self.pairingAgyId == agy.id { self.pairingAgyId = nil }
             self.showToast(self.t("已建立连线：\(agy.title) ⇄ \(codex.name)", "Wired: \(agy.title) ⇄ \(codex.name)"))
         }
     }
 
-    var currentWire: SessionBinding? { activeWires.first { $0.id == activeBindingId } ?? activeWires.first }
+    var currentWire: SessionBinding? {
+        if let id = activeBindingId, let found = bindingsById[id], found.enabled { return found }
+        return activeWires.first
+    }
 
     func projectName(for wire: SessionBinding) -> String {
-        agySessions.first { $0.id == wire.agy_conversation_id }?.project_name.nonempty ?? GravdexFmt.projectName(wire.cwd, lang: language)
+        agySessionsById[wire.agy_conversation_id]?.project_name.nonempty ?? GravdexFmt.projectName(wire.cwd, lang: language)
     }
 
     func agyTitle(for wire: SessionBinding) -> String {
-        agySessions.first { $0.id == wire.agy_conversation_id }?.title.nonempty ?? wire.agy_title
+        agySessionsById[wire.agy_conversation_id]?.title.nonempty ?? wire.agy_title
     }
 
     func speedLabel(_ tier: String, model: String) -> String {
-        CodexServiceTierOption.displayName(for: tier, options: modelOptions, modelId: model, lang: language)
+        let key = CodexServiceTierOption.canonicalID(tier)
+        let option = modelOptionsById[model]?.service_tiers.first { CodexServiceTierOption.canonicalID($0.id) == key }
+        return (option ?? CodexServiceTierOption(id: key, name: key, description: "")).label(lang: language)
     }
 
     func configLabel(_ wire: SessionBinding) -> String {
         let model = wire.model ?? runtime.defaultModel
-        let display = modelOptions.first { $0.id == model }?.display_name.nonempty ?? model
+        let display = modelOptionsById[model]?.display_name.nonempty ?? model
         return [display, wire.reasoning_effort ?? runtime.defaultEffort,
                 speedLabel(wire.service_tier ?? runtime.serviceTier, model: model)].joined(separator: " · ")
     }
 
     func syncGemini(_ wire: SessionBinding) {
-        editBindings({ try $0.syncBinding(id: wire.id) }) { outcome in
+        editBindings({ try $0.syncBinding(id: wire.id) }) { [weak self] outcome in
+            guard let self else { return }
             self.showToast(outcome == .skipped
                 ? self.t("GEMINI.md 同步失败", "Failed to sync GEMINI.md")
                 : self.t("GEMINI.md 已同步", "GEMINI.md synced"))
@@ -396,9 +589,10 @@ final class GravdexViewModel: ObservableObject {
         guard !savingConfiguration else { return }
         savingConfiguration = true
         let choice = model.selection(effort: effort, tier: tier)
-        refreshQueue.async { [engine] in
+        refreshQueue.async { [weak self, engine] in
             let result = Result { try engine.bindingStore.updateBindingConfig(id: wire.id, model: model.id, effort: choice.effort, serviceTier: choice.tier) }
             DispatchQueue.main.async {
+                guard let self else { return }
                 self.savingConfiguration = false
                 switch result {
                 case .success(let (updated, outcome)):
@@ -414,14 +608,17 @@ final class GravdexViewModel: ObservableObject {
     }
 
     func deleteBinding(_ id: String) {
-        editBindings({ try $0.deleteBinding(id: id) }) {
+        editBindings({ try $0.deleteBinding(id: id) }) { [weak self] in
+            guard let self else { return }
             if self.activeBindingId == id { self.activeBindingId = nil }
             self.showToast(self.t("已断开连线", "Wire disconnected"))
         }
     }
 
     func toggleAgyDisabled(agyId: String, disabled: Bool) {
-        editBindings({ try $0.setConversationDisabled(agyId: agyId, disabled: disabled) }) {
+        if disabled && pairingAgyId == agyId { pairingAgyId = nil }
+        editBindings({ try $0.setConversationDisabled(agyId: agyId, disabled: disabled) }) { [weak self] in
+            guard let self else { return }
             self.showToast(disabled
                 ? self.t("已关闭该会话的 Codex 协作", "Disabled Codex for this session")
                 : self.t("已重新开启 Codex 协作", "Re-enabled Codex for this session"))
@@ -429,9 +626,10 @@ final class GravdexViewModel: ObservableObject {
     }
 
     private func editBindings<T>(_ operation: @escaping (BindingStore) throws -> T, done: @escaping (T) -> Void) {
-        refreshQueue.async { [engine] in
+        refreshQueue.async { [weak self, engine] in
             let result = Result { try operation(engine.bindingStore) }
             DispatchQueue.main.async {
+                guard let self else { return }
                 switch result {
                 case .success(let value):
                     done(value)
@@ -447,19 +645,25 @@ final class GravdexViewModel: ObservableObject {
     func createCodexThread(name: String, cwd: String, connectTo agy: AgySession? = nil) {
         guard !creatingThread else { return }
         creatingThread = true
+        let cleanCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
         showToast(t("正在创建 Codex 会话…", "Creating Codex thread…"))
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
+            guard let self else { return }
             do {
-                let th = try self.engine.createCodexThread(cwd: cwd, name: name)
-                DispatchQueue.main.async {
+                let th = try self.engine.createCodexThread(cwd: cleanCwd, name: name)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
                     self.creatingThread = false
-                    self.refreshTopology(force: true)
+                    self.refreshTopology(force: true, showToast: false)
                     if let agy, self.pairingAgyId == agy.id { self.connectWire(agy: agy, codex: th) }
-                    self.showToast(self.t("已创建 Codex 会话「\(th.name)」", "Created Codex thread \"\(th.name)\""))
+                    else { self.showToast(self.t("已创建 Codex 会话「\(th.name)」", "Created Codex thread \"\(th.name)\"")) }
                 }
             } catch {
-                DispatchQueue.main.async { self.creatingThread = false; self.showToast(self.t("创建失败：\(error.localizedDescription)", "Creation failed: \(error.localizedDescription)")) }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.creatingThread = false
+                    self.showToast(self.t("创建失败：\(error.localizedDescription)", "Creation failed: \(error.localizedDescription)"))
+                }
             }
         }
     }
@@ -468,17 +672,22 @@ final class GravdexViewModel: ObservableObject {
         guard !isSendingMessage else { return }
         isSendingMessage = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
+            guard let self else { return }
             do {
                 _ = try self.engine.sendDirectMessage(bindingId: bindingId, prompt: prompt, sandbox: sandbox)
-                DispatchQueue.main.async {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
                     self.refreshLocalState()
                     self.isSendingMessage = false
                     sent()
                     self.showToast(self.t("消息已发送到 Codex", "Message sent to Codex"))
                 }
             } catch {
-                DispatchQueue.main.async { self.isSendingMessage = false; self.showToast(self.t("发送失败：\(error.localizedDescription)", "Send failed: \(error.localizedDescription)")) }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.isSendingMessage = false
+                    self.showToast(self.t("发送失败：\(error.localizedDescription)", "Send failed: \(error.localizedDescription)"))
+                }
             }
         }
     }
@@ -489,8 +698,9 @@ final class GravdexViewModel: ObservableObject {
         showToast(t("运行日志已清空", "Diagnostic logs cleared"))
     }
 
-    func toggleAppearance() {
-        appearanceMode = (appearanceMode == "light") ? "dark" : "light"
+    func toggleAppearance(currentlyDark: Bool? = nil) {
+        let dark = currentlyDark ?? (appearanceMode != "light")
+        appearanceMode = dark ? "light" : "dark"
         UserDefaults.standard.set(appearanceMode, forKey: GravdexMeta.themePrefKey)
     }
 
@@ -604,7 +814,7 @@ struct GravdexRootView: View {
                 .controlSize(.small)
                 .help(t("切换为 English", "Switch to 简体中文"))
                 Button {
-                    vm.toggleAppearance()
+                    vm.toggleAppearance(currentlyDark: isDark)
                 } label: {
                     Image(systemName: isDark ? "sun.max.fill" : "moon.fill")
                 }
@@ -623,10 +833,7 @@ struct GravdexRootView: View {
                 ForEach(MainTab.allCases) { tab in
                     let selected = vm.activeTab == tab
                     Button {
-                        vm.activeTab = tab
-                        if tab == .topology && vm.codexThreads.isEmpty {
-                            vm.refreshTopology(force: false)
-                        }
+                        vm.selectTab(tab)
                     } label: {
                         HStack(spacing: 6) {
                             Text(tab.title(lang: vm.language))
@@ -700,7 +907,7 @@ struct GravdexRootView: View {
                         .foregroundColor(palette.muted).lineLimit(1).padding(.horizontal, 7).padding(.vertical, 3)
                         .background(Capsule().fill(palette.surfaceSoft)).help(vm.configLabel(wire))
                     Spacer()
-                    Button(t("管理连线 →", "Manage Wires →")) { vm.activeTab = .topology }
+                    Button(t("管理连线 →", "Manage Wires →")) { vm.selectTab(.topology) }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                 } else {
@@ -709,7 +916,7 @@ struct GravdexRootView: View {
                         .font(.system(size: 12.5))
                         .foregroundColor(palette.muted)
                     Spacer()
-                    Button(t("去连线 →", "Wire Now →")) { vm.activeTab = .topology }
+                    Button(t("去连线 →", "Wire Now →")) { vm.selectTab(.topology) }
                         .buttonStyle(.borderedProminent)
                         .tint(palette.accent)
                         .controlSize(.small)
@@ -737,11 +944,14 @@ struct GravdexRootView: View {
                                 color: isRunning ? palette.accent : (heroJob?.status == "completed" ? palette.ok : (heroJob == nil ? palette.muted : palette.err))
                             )
                             Spacer()
-                            Text("\(heroJob?.model ?? vm.runtime.defaultModel) · \(heroJob?.reasoning_effort ?? vm.runtime.defaultEffort) · \(vm.speedLabel(vm.runtime.serviceTier, model: vm.runtime.defaultModel))")
+                            let heroModel = heroJob?.model.nonempty ?? vm.runtime.defaultModel
+                            let heroEffort = heroJob?.reasoning_effort.nonempty ?? vm.runtime.defaultEffort
+                            let heroTier = heroJob?.service_tier?.nonempty ?? vm.runtime.serviceTier
+                            Text("\(heroModel) · \(heroEffort) · \(vm.speedLabel(heroTier, model: heroModel))")
                                 .font(.system(size: 11.5, design: .monospaced))
                                 .foregroundColor(palette.muted)
                         }
-                        Text(GravdexFmt.plainPreview(heroJob?.progress_note ?? t("全进程心跳正常，Antigravity 与 Codex 随时待命协作", "All systems nominal — Antigravity & Codex ready to collaborate")))
+                        Text(PlainPreviewCache.preview(for: heroJob?.progress_note ?? t("全进程心跳正常，Antigravity 与 Codex 随时待命协作", "All systems nominal — Antigravity & Codex ready to collaborate")))
                             .font(.system(size: 12))
                             .foregroundColor(palette.muted)
                             .lineLimit(1)
@@ -798,7 +1008,7 @@ struct GravdexRootView: View {
                     if let jid = heroJob?.job_id {
                         Button(t("查看详情与 Diff →", "Details & Diff →")) {
                             vm.selectedJobId = jid
-                            vm.activeTab = .jobs
+                            vm.selectTab(.jobs)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -888,12 +1098,15 @@ struct GravdexRootView: View {
                     let cxText = vm.runtime.codexState == "running"
                         ? t("Codex 运行中", "Codex Running")
                         : (vm.runtime.codexState == "exited" ? t("Codex 异常", "Codex Exited") : t("Codex 按需待命", "Codex Standby"))
+                    let cxColor = vm.runtime.codexState == "exited"
+                        ? palette.err
+                        : (vm.runtime.codexState == "running" ? palette.ok : palette.accent)
                     Text(cxText)
                         .font(.system(size: 11))
-                        .foregroundColor(palette.ok)
+                        .foregroundColor(cxColor)
                 }
                 .contentShape(Rectangle())
-                .onTapGesture { vm.activeTab = .runtime }
+                .onTapGesture { vm.selectTab(.runtime) }
             }
 
             .fixedSize(horizontal: false, vertical: true)
@@ -915,7 +1128,7 @@ struct GravdexRootView: View {
                                 .font(.system(size: 11))
                                 .foregroundColor(palette.subtle)
                         }
-                        let maxCalls = max(1, vm.stats.byModel.map { $0.calls }.max() ?? 1)
+                        let maxCalls = vm.stats.byModel.reduce(1) { max($0, $1.calls) }
                         if vm.stats.byModel.isEmpty {
                             Text(t("暂无调用统计", "No calls recorded yet")).font(.system(size: 12)).foregroundColor(palette.subtle)
                         } else {
@@ -934,7 +1147,7 @@ struct GravdexRootView: View {
                                         ZStack(alignment: .leading) {
                                             Capsule().fill(palette.surfaceElevated)
                                             Capsule().fill(palette.accent)
-                                                .frame(width: max(8, g.size.width * CGFloat(bucket.calls) / CGFloat(maxCalls)))
+                                                .frame(width: min(g.size.width, max(CGFloat(8), g.size.width * CGFloat(bucket.calls) / CGFloat(maxCalls))))
                                         }
                                     }
                                     .frame(height: 6)
@@ -983,11 +1196,12 @@ struct GravdexRootView: View {
 
     private var runtimeView: some View {
         let rt = vm.runtime
+        let q = FastTextSearch.Query(logSearch)
         let filteredLogs = rt.logs.filter { l in
-            if !logSearch.isEmpty && !l.message.localizedCaseInsensitiveContains(logSearch) && !l.source.localizedCaseInsensitiveContains(logSearch) { return false }
-            if vm.logFilter == "stderr" { return l.source == "codex_stderr" }
-            if vm.logFilter == "lifecycle" { return l.source != "codex_stderr" }
-            return true
+            if vm.logFilter == "stderr" && l.source != "codex_stderr" { return false }
+            if vm.logFilter == "lifecycle" && l.source == "codex_stderr" { return false }
+            guard !q.isEmpty else { return true }
+            return q.matches(l.message) || q.matches(l.source)
         }
 
         return VStack(spacing: 13) {
@@ -1243,7 +1457,10 @@ struct GravdexRootView: View {
                     ZStack(alignment: .leading) {
                         Capsule().fill(palette.surface)
                         if win != nil {
-                            Capsule().fill(fillCol).frame(width: max(4, g.size.width * CGFloat(rem) / 100.0))
+                            let clamped = max(0, min(100, rem))
+                            if clamped > 0 {
+                                Capsule().fill(fillCol).frame(width: min(g.size.width, max(CGFloat(4), g.size.width * CGFloat(clamped) / CGFloat(100))))
+                            }
                         }
                     }
                 }
@@ -1318,17 +1535,17 @@ private struct JobsPane: View, HealthRowProviding {
     private func t(_ zh: String, _ en: String) -> String { vm.t(zh, en) }
 
     var body: some View {
-        let q = jobSearch.trimmingCharacters(in: .whitespaces).lowercased()
+        let q = FastTextSearch.Query(jobSearch)
         let filtered = vm.jobs.filter { j in
             if vm.jobFilter == "running" && j.status != "running" { return false }
             if vm.jobFilter == "completed" && j.status != "completed" { return false }
             if vm.jobFilter == "failed" && (j.status == "running" || j.status == "completed") { return false }
             guard !q.isEmpty else { return true }
-            return j.job_id.lowercased().contains(q)
-                || j.cwd.lowercased().contains(q)
-                || j.model.lowercased().contains(q)
-                || j.prompt_preview.lowercased().contains(q)
-                || j.progress_note.lowercased().contains(q)
+            return q.matches(j.job_id)
+                || q.matches(j.cwd)
+                || q.matches(j.model)
+                || q.matches(j.prompt_preview)
+                || q.matches(j.progress_note)
         }
         let activeJob = filtered.first(where: { $0.job_id == vm.selectedJobId }) ?? filtered.first
 
@@ -1388,7 +1605,7 @@ private struct JobsPane: View, HealthRowProviding {
                                         color: j.status == "running" ? palette.warn : (j.status == "completed" ? palette.ok : palette.err)
                                     )
                                 }
-                                Text(GravdexFmt.plainPreview(j.progress_note.isEmpty ? j.prompt_preview : j.progress_note))
+                                Text(PlainPreviewCache.preview(for: j.progress_note.isEmpty ? j.prompt_preview : j.progress_note))
                                     .font(.system(size: 11))
                                     .foregroundColor(palette.muted)
                                     .lineLimit(1)
@@ -1526,7 +1743,9 @@ private struct JobsPane: View, HealthRowProviding {
                                 let diff = job.diff_stat.isEmpty
                                     ? (job.changed_files.isEmpty ? t("本次任务无文件改动", "No files changed in this task") : t("共改动 \(job.changed_files.count) 个文件", "\(job.changed_files.count) file\(job.changed_files.count == 1 ? "" : "s") changed"))
                                     : job.diff_stat
-                                ForEach(Array(diff.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
+                                let diffLines = DiffLinesCache.lines(jobId: job.job_id, diff: diff)
+                                ForEach(diffLines.indices, id: \.self) { idx in
+                                    let line = diffLines[idx]
                                     Text(line).font(.system(size: 11.5, design: .monospaced))
                                         .foregroundColor(line.hasPrefix("-") ? palette.err : (line.hasPrefix("+") || line.hasPrefix("??") ? palette.ok : palette.muted))
                                         .textSelection(.enabled)
@@ -1632,8 +1851,14 @@ private struct QuotaCards<WindowCard: View>: View {
 
 struct MenuBarPopoverView: View {
     @ObservedObject var vm: GravdexViewModel
+    @Environment(\.colorScheme) private var sysScheme
 
-    private var palette: GravdexPalette { GravdexPalette(isDark: vm.appearanceMode != "light") }
+    private var isDark: Bool {
+        if vm.appearanceMode == "light" { return false }
+        if vm.appearanceMode == "dark" { return true }
+        return sysScheme == .dark
+    }
+    private var palette: GravdexPalette { GravdexPalette(isDark: isDark) }
     private func t(_ zh: String, _ en: String) -> String { vm.t(zh, en) }
 
     var body: some View {
@@ -1694,10 +1919,13 @@ struct MenuBarPopoverView: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     let running = vm.runtime.codexState == "running"
+                    let exited = vm.runtime.codexState == "exited"
                     HStack(spacing: 4) {
-                        Circle().fill(running ? palette.ok : palette.subtle).frame(width: 6, height: 6)
-                        Text(running ? t("Codex 引擎 · 运行中", "Codex · Running") : t("Codex 引擎 · 待命", "Codex · Standby"))
-                            .font(.system(size: 10, weight: .semibold)).foregroundColor(palette.muted)
+                        Circle().fill(exited ? palette.err : (running ? palette.ok : palette.subtle)).frame(width: 6, height: 6)
+                        Text(exited
+                             ? t("Codex 引擎 · 异常", "Codex · Exited")
+                             : (running ? t("Codex 引擎 · 运行中", "Codex · Running") : t("Codex 引擎 · 待命", "Codex · Standby")))
+                            .font(.system(size: 10, weight: .semibold)).foregroundColor(exited ? palette.err : palette.muted)
                     }
                     Text(vm.runtime.defaultModel)
                         .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
@@ -1773,6 +2001,7 @@ struct MenuBarPopoverView: View {
                             UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
                                 if !granted {
                                     DispatchQueue.main.async {
+                                        guard vm.notifyEnabled else { return }
                                         UserDefaults.standard.set(false, forKey: GravdexMeta.notifyPrefKey)
                                         vm.notifyEnabled = false
                                         vm.showToast(t("通知权限未开启", "Notification permission denied"))
@@ -1805,7 +2034,7 @@ struct MenuBarPopoverView: View {
         .frame(width: 356)
         .foregroundColor(palette.text)
         .background(palette.bg.opacity(0.96))
-        .preferredColorScheme(vm.appearanceMode == "light" ? .light : .dark)
+        .preferredColorScheme(isDark ? .dark : .light)
     }
 
     private func miniQuota(_ title: String, _ win: QuotaWindow?) -> some View {
