@@ -2,6 +2,12 @@
 
 All notable changes to **Gravdex** (originally evolved from [`poliucode/antigravity-codex-mcp`](https://github.com/poliucode/antigravity-codex-mcp)) are documented in this file.
 
+## [4.4.0] - 2026-12-12
+
+- Offer a confirmed desktop restart when a new wire encounters an external Codex writer. Keep background waiting as the default. Show the selected pair, affected app and progress.
+- Recheck before requesting a normal quit, claim the original thread first and reopen the desktop even if the claim fails. Preserve successful connections if reopening fails.
+- Allow `--restart-codex` to open the same confirmation for the current conflict only.
+
 ## [4.3.0] - 2026-12-12
 
 - When a Codex thread is busy, locate it by ID, retry, cancel or wait in the background. New wires are saved only after the selected thread is available.

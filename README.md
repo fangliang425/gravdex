@@ -138,8 +138,10 @@ flowchart LR
 
 Gravdex resumes the selected thread before saving a new wire. While Gravdex holds it, a second Codex client using the same local store cannot write to that thread.
 
-- If another app holds the thread, choose **Wait** to retry in the background. Use **Show in Codex** to find the exact thread and close just that one. Other wires remain available. You can also retry manually or cancel. Quitting Gravdex cancels unsaved requests.
-- If a disconnected Gravdex wire still has a turn in progress, **Force takeover** requires confirmation. Gravdex checks the original wire, thread and turn before interrupting that turn, then waits for it to stop. Existing file changes remain. Gravdex cannot evict another app's writer and never terminates a shared Codex process to take over a thread.
+- If another app holds the thread, choose **Wait** to retry in the background. You can locate the thread, retry or cancel. Switching windows may leave the thread open. Other wires remain available. Quitting Gravdex cancels unsaved requests.
+- If the desktop app keeps the thread open, choose **Restart Codex…** and check the thread and application name (sometimes ChatGPT). Save your work first. Closing the entire app can interrupt other tasks. Confirm **Restart and connect** to check again. If the thread is free, Gravdex connects immediately. Otherwise it requests a normal quit, tries to claim the selected thread and attempts to reopen the app even if the claim fails. Gravdex stops if it cannot identify a single app or confirm the quit in time. It never force-quits the app. Another client may still hold the thread.
+- No terminal is needed. The optional `Gravdex --restart-codex` command can only show the same confirmation while Gravdex displays an external conflict. Exit code 0 means the prompt opened.
+- If a disconnected Gravdex wire still has a turn in progress, **Force takeover** requires confirmation. Gravdex checks the original wire, thread and turn before interrupting that turn, then waits for it to stop. Existing file changes remain. This action leaves the desktop app running.
 
 Pausing keeps ownership. Disconnecting unsubscribes immediately or after the current turn finishes. Quitting or crashing releases the thread. On startup Gravdex tries to resume saved wires. “Waiting for Codex” means the wire is saved but ownership has not been recovered yet.
 

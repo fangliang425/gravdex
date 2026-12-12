@@ -95,6 +95,195 @@ struct ThreadOwnershipTests {
         try #require(check(), "Timed out waiting at ThreadOwnershipTests.swift line \(line)")
     }
 
+    @MainActor @Test func desktopRestartRequiresConfirmationAndClaimsBeforeReopening() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let owner = engine(dir, "A", binary: try Self.stub(in: dir))
+        defer { owner.shutdown() }
+        let busy = dir.appendingPathComponent("busy")
+        try Data().write(to: busy)
+        var events: [String] = []
+        let desktop = CodexDesktop(name: "Fixture", requestQuit: {
+            events.append("quit")
+            try? FileManager.default.removeItem(at: busy)
+            return true
+        }, hasQuit: { true }, reopen: {
+            events.append("open")
+            #expect(owner.ownsThread("target"))
+            #expect(owner.bindingStore.loadDocument().bindings.first?.codex_thread_id == "target")
+        })
+        let vm = GravdexViewModel(engine: owner, desktopLookup: { desktop })
+        #expect(!vm.requestDesktopRestart())
+        let id = try propose(vm, dir, "target")
+        try await until { vm.takeovers.first?.phase == .blocked }
+        vm.confirmDesktopRestart(id)
+        #expect(events.isEmpty)
+        #expect(vm.requestDesktopRestart())
+        #expect(vm.takeovers.first?.phase == .confirmRestart)
+        vm.dismissDesktopRestart(id)
+        #expect(events.isEmpty && vm.takeovers.first?.phase == .blocked)
+        #expect(vm.requestDesktopRestart())
+        vm.confirmDesktopRestart("other")
+        #expect(events.isEmpty)
+        vm.confirmDesktopRestart(id)
+        vm.confirmDesktopRestart(id)
+        try await until { vm.takeovers.isEmpty }
+        #expect(events == ["quit", "open"])
+        #expect(owner.bindingStore.loadDocument().bindings.first?.rules.discussionText == "Only target")
+        #expect(!vm.requestDesktopRestart())
+    }
+
+    @MainActor @Test func desktopRestartSkipsQuitAfterReleaseOrInvalidation() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let owner = engine(dir, "A", binary: try Self.stub(in: dir))
+        defer { owner.shutdown() }
+        let busy = dir.appendingPathComponent("busy")
+        try Data().write(to: busy)
+        let vm = GravdexViewModel(engine: owner, desktopLookup: {
+            CodexDesktop(name: "Fixture", requestQuit: { Issue.record("Unexpected quit"); return false },
+                         hasQuit: { false }, reopen: { Issue.record("Unexpected reopen") })
+        })
+        let first = try propose(vm, dir, "target")
+        try await until { vm.takeovers.first?.phase == .blocked }
+        try #require(vm.requestDesktopRestart())
+        try owner.bindingStore.setConversationDisabled(agyId: "a", disabled: true)
+        vm.confirmDesktopRestart(first)
+        try await until { vm.takeovers.isEmpty }
+        #expect(owner.bindingStore.activeIDs.isEmpty)
+        let second = try propose(vm, dir, "target", agyID: "b")
+        try await until { vm.takeovers.first?.phase == .blocked }
+        try #require(vm.requestDesktopRestart())
+        try FileManager.default.removeItem(at: busy)
+        vm.confirmDesktopRestart(second)
+        try await until { vm.takeovers.isEmpty }
+        #expect(owner.ownsThread("target"))
+    }
+
+    @MainActor @Test func desktopRestartHandlesUnknownOrUnresponsiveApp() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let owner = engine(dir, "A", binary: try Self.stub(in: dir))
+        defer { owner.shutdown() }
+        try Data().write(to: dir.appendingPathComponent("busy"))
+        var target: CodexDesktop?
+        let vm = GravdexViewModel(engine: owner, desktopLookup: { target })
+        let id = try propose(vm, dir, "target")
+        try await until { vm.takeovers.first?.phase == .blocked }
+        #expect(!vm.requestDesktopRestart())
+        #expect(vm.takeovers.first?.restartIssue != nil)
+        target = CodexDesktop(name: "Fixture", requestQuit: { false }, hasQuit: { false },
+                              reopen: { Issue.record("Reopened without a confirmed quit") })
+        try #require(vm.requestDesktopRestart())
+        vm.confirmDesktopRestart(id)
+        #expect(vm.isRestartingDesktop)
+        vm.cancelTakeover(id)
+        try await until { vm.takeovers.first?.phase == .blocked }
+        #expect(vm.takeovers.first?.restartIssue != nil)
+        #expect(owner.bindingStore.activeIDs.isEmpty)
+        vm.cancelTakeover(id)
+        let delayed = CodexDesktop(name: "Fixture", requestQuit: { true }, hasQuit: { false }, reopen: {})
+        #expect(await !delayed.quit(timeout: .milliseconds(5)))
+    }
+
+    @MainActor @Test func desktopRestartReopensEvenAfterFailedClaimAndReportsLaunchFailure() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let owner = engine(dir, "A", binary: try Self.stub(in: dir))
+        defer { owner.shutdown() }
+        let busy = dir.appendingPathComponent("busy")
+        try Data().write(to: busy)
+        var launches = 0
+        let vm = GravdexViewModel(engine: owner, desktopLookup: {
+            CodexDesktop(name: "Fixture", requestQuit: {
+                if launches == 0 { try? owner.bindingStore.setConversationDisabled(agyId: "a", disabled: true) }
+                else { try? FileManager.default.removeItem(at: busy) }
+                return true
+            }, hasQuit: { true }, reopen: {
+                launches += 1
+                if launches == 2 { throw CocoaError(.executableLoad) }
+            })
+        })
+        for agy in ["a", "b"] {
+            let id = try propose(vm, dir, "target", agyID: agy)
+            try await until { vm.takeovers.first?.phase == .blocked }
+            try #require(vm.requestDesktopRestart())
+            vm.confirmDesktopRestart(id)
+            try await until { vm.takeovers.isEmpty }
+            if agy == "a" {
+                #expect(launches == 1 && vm.desktopWarning == nil)
+                #expect(owner.bindingStore.activeIDs.isEmpty)
+            }
+        }
+        #expect(launches == 2 && vm.desktopWarning?.contains("Fixture") == true)
+        #expect(owner.ownsThread("target"))
+        #expect(owner.bindingStore.loadDocument().bindings.first?.agy_conversation_id == "b")
+    }
+
+    @MainActor @Test func desktopRestartNeverLoopsIfAnotherWriterRemains() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let owner = engine(dir, "A", binary: try Self.stub(in: dir))
+        defer { owner.shutdown() }
+        let sibling = try connect(owner, "sibling", dir)
+        try Data().write(to: dir.appendingPathComponent("busy-target"))
+        var events: [String] = []
+        let vm = GravdexViewModel(engine: owner, desktopLookup: {
+            CodexDesktop(name: "Fixture", requestQuit: { events.append("quit"); return true },
+                         hasQuit: { true }, reopen: { events.append("open"); throw CocoaError(.executableLoad) })
+        })
+        let id = try propose(vm, dir, "target", agyID: "b")
+        try await until { vm.takeovers.first?.phase == .blocked }
+        try #require(vm.requestDesktopRestart())
+        vm.confirmDesktopRestart(id)
+        try await until { vm.takeovers.first?.phase == .blocked }
+        #expect(events == ["quit", "open"])
+        #expect(vm.takeovers.first?.restartIssue?.contains("Fixture") == true)
+        #expect(owner.bindingStore.activeIDs == [sibling.id])
+        #expect(owner.ownsThread("sibling"))
+        vm.cancelTakeover(id)
+    }
+
+    @MainActor @Test func restartCommandOnlyPresentsTheCurrentConflict() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let owner = engine(dir, "A", binary: try Self.stub(in: dir))
+        defer { owner.shutdown() }
+        let vm = GravdexViewModel(engine: owner, desktopLookup: {
+            CodexDesktop(name: "Test", requestQuit: { Issue.record("CLI cannot approve a quit"); return false },
+                         hasQuit: { false }, reopen: { Issue.record("CLI cannot open the desktop") })
+        })
+        let relay = StdioRelay(engine: owner)
+        try relay.start(promptRestart: { vm.requestDesktopRestart() })
+        defer { relay.stop() }
+        let cli = try builtCLI()
+        let index = owner.bindingStore.bindingsURL.path
+        func run(_ arguments: [String]) async throws -> Int32 {
+            try await Task.detached {
+                let child = Process()
+                child.executableURL = cli
+                child.arguments = arguments
+                child.environment = ["GRAVDEX_CONFIG_DIR": dir.path, "GRAVDEX_BINDINGS_FILE": index, "PATH": "/usr/bin:/bin"]
+                child.standardError = FileHandle.nullDevice
+                child.standardOutput = FileHandle.nullDevice
+                try child.run()
+                child.waitUntilExit()
+                return child.terminationStatus
+            }.value
+        }
+        #expect(try await run(["--restart-codex"]) == 1)
+        try Data().write(to: dir.appendingPathComponent("busy"))
+        let id = try propose(vm, dir, "target")
+        try await until { vm.takeovers.first?.phase == .blocked }
+        #expect(try await run(["--restart-codex", "--yes"]) == 2)
+        #expect(try await run(["--restart-codex"]) == 0)
+        #expect(vm.takeovers.first?.phase == .confirmRestart)
+        #expect(try await run(["--restart-codex"]) == 1)
+        vm.dismissDesktopRestart(id)
+        vm.cancelTakeover(id)
+        #expect(owner.bindingStore.activeIDs.isEmpty)
+    }
+
     @MainActor @Test func busyDesktopWaitsForExactThreadWithoutSavingOrInterrupting() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -160,6 +349,7 @@ struct ThreadOwnershipTests {
         try await until { vm.takeovers.first?.phase == .blocked }
         let request = try #require(vm.takeovers.first)
         let turn = try #require(request.turn)
+        #expect(!vm.requestDesktopRestart())
         let sessions = dir.appendingPathComponent("agy")
         let moved = dir.appendingPathComponent("new-project")
         try FileManager.default.createDirectory(at: moved, withIntermediateDirectories: true)

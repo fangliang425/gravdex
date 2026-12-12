@@ -5,7 +5,7 @@ import GravdexCore
 struct GravdexEntry {
     static func main() {
         Darwin.signal(SIGPIPE, SIG_IGN)
-        // 1. Instant native CLI subcommands (--wait, --hook-sync, --hook-no-poll, --doctor, --mcp-stdio)
+        // 1. Handle CLI subcommands before the GUI single-instance check.
         if let exitCode = CLISubcommands.handleIfNeeded(args: CommandLine.arguments) {
             Darwin.exit(exitCode)
         }

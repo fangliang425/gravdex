@@ -1,5 +1,5 @@
 // Gravdex — Ultra-Fast Pure Swift Native CLI Subcommands (<8ms startup)
-// Handles: --wait <job_id>, --hook-sync, --hook-no-poll, --doctor, --mcp-stdio
+// Handles: --wait <job_id>, --hook-sync, --hook-no-poll, --doctor, --mcp-stdio, --restart-codex
 
 import Darwin
 import Foundation
@@ -27,7 +27,7 @@ public enum CLISubcommands {
 
     /// Returns exit code if handled as a CLI subcommand; returns nil to launch GUI App.
     public static func handleIfNeeded(args: [String]) -> Int32? {
-        let help = "Gravdex [--wait JOB_ID [--timeout SEC] | --hook-no-poll | --hook-sync | --doctor | --mcp-stdio | --version | --help]"
+        let help = "Gravdex [--wait JOB_ID [--timeout SEC] | --hook-no-poll | --hook-sync | --doctor | --mcp-stdio | --restart-codex | --version | --help]"
         let flags = Array(args.dropFirst())
         if flags.isEmpty || flags.allSatisfy({ $0.hasPrefix("-psn_") }) {
             return nil
@@ -44,6 +44,15 @@ public enum CLISubcommands {
         case "--hook-sync" where flags.count == 1: return runHookSync()
         case "--doctor" where flags.count == 1: return runDoctor()
         case "--mcp-stdio" where flags.count == 1: return runMCPStdio()
+        case "--restart-codex" where flags.count == 1:
+            guard StdioRelay(engine: .shared).requestRestartPrompt() else {
+                let reason = GravdexL10n.text("无法显示重启确认。请在 Gravdex 连线遇到外部占用时使用此命令，并确认 Codex 桌面端正在运行。",
+                                              "No restart prompt opened. Use this command at an external wire conflict with the Codex desktop app running.")
+                fputs(reason + "\n", stderr)
+                return 1
+            }
+            print(GravdexL10n.text("请在 Gravdex 确认是否重启。尚未退出 Codex。", "Review the confirmation in Gravdex. Codex has not been closed."))
+            return 0
         default: break
         }
         fputs("Invalid arguments. \(help)\n", stderr)

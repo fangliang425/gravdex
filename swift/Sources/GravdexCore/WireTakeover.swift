@@ -2,7 +2,14 @@ import Foundation
 
 /// One confirmation pins the pair and settings even if the user switches projects.
 struct WireTakeover: Identifiable {
-    enum Phase { case checking, blocked, interrupting, waiting }
+    enum RestartStep: Int { case verifying, quitting, claiming, reopening }
+    enum Phase: Equatable {
+        case checking, blocked, interrupting, waiting, confirmRestart, restarting(RestartStep)
+        var restarting: Bool {
+            if case .restarting = self { return true }
+            return false
+        }
+    }
     enum Outcome { case connected(SessionBinding), occupied(CodexEngine.ThreadConflict) }
 
     let pair: WireProposal
@@ -11,6 +18,7 @@ struct WireTakeover: Identifiable {
     let effort: String
     let tier: String?
     var phase = Phase.checking
+    var restartIssue: String?
     var conflict = CodexEngine.ThreadConflict.external
     var turn: CodexEngine.TakeoverTurn? {
         if case .local(let turn) = conflict { return turn }
@@ -41,6 +49,14 @@ struct WireTakeover: Identifiable {
     private let writes = DispatchGroup()
     func cancel() -> Bool { gate.close() }
     func finishSavingBeforeExit() { writes.wait() }
+
+    func attemptOffMain(using engine: CodexEngine) async -> Result<Outcome, Error> {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: Result { try self.attempt(using: engine) })
+            }
+        }
+    }
 
     func attempt(using engine: CodexEngine) throws -> Outcome {
         let store = engine.bindingStore

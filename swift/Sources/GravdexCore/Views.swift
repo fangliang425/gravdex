@@ -89,6 +89,11 @@ final class GravdexViewModel: ObservableObject {
     private(set) var feedRevision = 0
     @Published var wireEditor: WireEditor?
     @Published private(set) var takeovers: [WireTakeover] = []
+    @Published var desktopWarning: String?
+    private let desktopLookup: @MainActor () -> CodexDesktop?
+    private var restartTarget: CodexDesktop?
+    var restartAppName: String { restartTarget?.name ?? "Codex" }
+    var isRestartingDesktop: Bool { takeovers.contains { $0.phase.restarting } }
     @Published var pendingDisconnect: SessionBinding?
     @Published var conversationVisible = true
     var conversationDrafts: [String: String] = [:]
@@ -163,9 +168,11 @@ final class GravdexViewModel: ObservableObject {
     var onLanguageChanged: ((AppLanguage) -> Void)?
 
     nonisolated private let engine: CodexEngine
-    init(engine: CodexEngine = .shared, language: AppLanguage? = nil) {
+    init(engine: CodexEngine = .shared, language: AppLanguage? = nil,
+         desktopLookup: @escaping @MainActor () -> CodexDesktop? = { CodexDesktop.running() }) {
         self.engine = engine
         self.language = language ?? GravdexL10n.current
+        self.desktopLookup = desktopLookup
     }
 
     private func rebuildJobCaches() {
@@ -639,7 +646,8 @@ final class GravdexViewModel: ObservableObject {
     }
 
     func cancelTakeover(_ id: String) {
-        guard let request = takeovers.first(where: { $0.id == id }), request.phase != .interrupting else { return }
+        guard let request = takeovers.first(where: { $0.id == id }), request.phase != .interrupting,
+              !request.phase.restarting else { return }
         guard request.cancel() else {
             showToast(t("正在保存连线。", "Saving the connection."))
             return
@@ -649,7 +657,7 @@ final class GravdexViewModel: ObservableObject {
 
     private func removeTakeover(_ id: String) {
         takeovers.removeAll { $0.id == id }
-        if wireEditor?.id == id { wireEditor = nil }
+        if wireEditor?.id == id { restartTarget = nil; wireEditor = nil }
     }
 
     func waitForTakeover(_ id: String) {
@@ -666,6 +674,7 @@ final class GravdexViewModel: ObservableObject {
 
     func retryTakeover(_ id: String) {
         guard let index = takeovers.firstIndex(where: { $0.id == id && $0.phase == .blocked }) else { return }
+        takeovers[index].restartIssue = nil
         takeovers[index].phase = .checking
         attemptTakeover(takeovers[index])
     }
@@ -678,10 +687,89 @@ final class GravdexViewModel: ObservableObject {
     }
 
     private func attemptTakeover(_ request: WireTakeover) {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self, engine] in
-            let result = Result { try request.attempt(using: engine) }
-            DispatchQueue.main.async { self?.finishTakeover(request, result) }
+        Task { [weak self, engine] in
+            let result = await request.attemptOffMain(using: engine)
+            self?.finishTakeover(request, result)
         }
+    }
+
+    // Both the button and CLI can only present this confirmation. The user
+    // must confirm in the app for the exact proposal they are looking at.
+    @discardableResult
+    func requestDesktopRestart() -> Bool {
+        guard !isRestartingDesktop, let id = wireEditor?.id,
+              let i = takeovers.firstIndex(where: { $0.id == id && $0.phase == .blocked && $0.conflict == .external }) else { return false }
+        guard let target = desktopLookup() else {
+            takeovers[i].restartIssue = t("无法确认唯一运行的 Codex 桌面端。请检查其他应用，或选择等待接管。",
+                                          "Couldn’t identify a single running Codex desktop app. Check other clients or choose Wait.")
+            return false
+        }
+        restartTarget = target
+        takeovers[i].restartIssue = nil
+        takeovers[i].phase = .confirmRestart
+        return true
+    }
+
+    func dismissDesktopRestart(_ id: String) {
+        guard let i = takeovers.firstIndex(where: { $0.id == id && $0.phase == .confirmRestart }) else { return }
+        restartTarget = nil
+        takeovers[i].phase = .blocked
+    }
+
+    func confirmDesktopRestart(_ id: String) {
+        guard wireEditor?.id == id, let target = restartTarget,
+              let i = takeovers.firstIndex(where: { $0.id == id && $0.phase == .confirmRestart && $0.conflict == .external }) else { return }
+        takeovers[i].phase = .restarting(.verifying)
+        let request = takeovers[i]
+        Task { await restartDesktop(target, for: request) }
+    }
+
+    private func restartDesktop(_ desktop: CodexDesktop, for request: WireTakeover) async {
+        defer { restartTarget = nil }
+        let id = request.id
+        func step(_ phase: WireTakeover.RestartStep) {
+            if let i = takeovers.firstIndex(where: { $0.id == id }) { takeovers[i].phase = .restarting(phase) }
+        }
+        // The owner may already have released this thread during confirmation.
+        let initial = await request.attemptOffMain(using: engine)
+        guard case .success(.occupied(.external)) = initial else {
+            finishTakeover(request, initial)
+            return
+        }
+        guard wireEditor?.id == id else {
+            _ = request.cancel()
+            removeTakeover(id)
+            return
+        }
+        step(.quitting)
+        guard await desktop.quit() else {
+            if let i = takeovers.firstIndex(where: { $0.id == id }) {
+                takeovers[i].restartIssue = t("未确认桌面端退出。请检查是否有未处理的窗口，再重试。", "Quit was not confirmed. Check the desktop for open dialogs and retry.")
+                takeovers[i].phase = .blocked
+            }
+            return
+        }
+        step(.claiming)
+        var result = await request.attemptOffMain(using: engine)
+        for delay in [150, 350, 650, 1100, 1750, 2000] {
+            guard case .success(.occupied(.external)) = result else { break }
+            try? await Task.sleep(for: .milliseconds(delay))
+            result = await request.attemptOffMain(using: engine)
+        }
+        // Once quit succeeds, reopen even after a failed save or a lost race.
+        step(.reopening)
+        var warning: String?
+        do { try await desktop.reopen() }
+        catch {
+            warning = t("未能重新打开 \(desktop.name)，请手动打开。", "Couldn’t reopen \(desktop.name). Please open it manually.")
+        }
+        desktopWarning = warning
+        if case .success(.occupied(.external)) = result, let i = takeovers.firstIndex(where: { $0.id == id }) {
+            let busy = t("会话仍被占用。请检查其他客户端或等待接管。",
+                         "Still in use. Check other clients or choose Wait.")
+            takeovers[i].restartIssue = [warning, busy].compactMap { $0 }.joined(separator: " ")
+        }
+        finishTakeover(request, result)
     }
 
     private func finishTakeover(_ request: WireTakeover, _ result: Result<WireTakeover.Outcome, Error>) {
@@ -929,6 +1017,13 @@ struct GravdexRootView: View {
 
             VStack(spacing: 0) {
                 topBar
+                if let warning = vm.desktopWarning {
+                    HStack {
+                        Label(warning, systemImage: "exclamationmark.triangle").foregroundColor(palette.warn)
+                        Spacer()
+                        Button(t("知道了", "Dismiss")) { vm.desktopWarning = nil }
+                    }.padding(.horizontal, 18).padding(.vertical, 8).background(palette.warn.opacity(0.08))
+                }
                 let waiting = vm.takeovers.filter { $0.phase == .waiting }
                 if !waiting.isEmpty {
                     WaitingWires(vm: vm, requests: waiting, palette: palette)

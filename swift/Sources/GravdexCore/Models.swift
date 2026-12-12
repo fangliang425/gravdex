@@ -30,7 +30,7 @@ final class UnfairLock: @unchecked Sendable {
 public enum GravdexMeta {
     static var supportsUserNotifications: Bool { Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil }
     static let appName = "Gravdex"
-    static let version = "4.3.0"
+    static let version = "4.4.0"
     public static let bundleId: String = {
         if Bundle.main.bundleURL.pathExtension == "app", let id = Bundle.main.bundleIdentifier, !id.isEmpty {
             return id

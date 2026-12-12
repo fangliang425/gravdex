@@ -89,7 +89,13 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         bindRetryTimer = nil
         do {
             try httpServer.start()
-            do { try stdioRelay.start() }
+            do {
+                try stdioRelay.start { [weak self] in
+                    guard let self, !self.didCleanup, !self.quitAlertVisible, self.vm.requestDesktopRestart() else { return false }
+                    self.showMainWindow(tab: nil)
+                    return true
+                }
+            }
             catch { CodexEngine.shared.recordDiag(source: "mcp", level: "warn", message: "Stdio relay: \(error.localizedDescription)") }
             CodexEngine.shared.scheduleOwnershipRecovery(after: 0)
             retryIndex = 0
@@ -133,6 +139,10 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
 
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if confirmedQuit { return .terminateNow }
+        if vm.isRestartingDesktop {
+            showMainWindow(tab: nil)
+            return .terminateCancel
+        }
         if quitAlertVisible {
             NSApp.activate(ignoringOtherApps: true)
             return .terminateCancel
