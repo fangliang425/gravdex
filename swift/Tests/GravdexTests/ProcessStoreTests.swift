@@ -32,7 +32,7 @@ final class ProcessStoreTests: TestCase {
         """#
         try Data(program.utf8).write(to: stub)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stub.path)
-        let store = BindingStore(bindingsURL: dir.appendingPathComponent("gravdex-bindings.json"), agySessionsURL: dir.appendingPathComponent("sessions"), messagesURL: dir.appendingPathComponent("gravdex-messages.jsonl"), runtimeCtxURL: dir.appendingPathComponent("ctx"), projectsDir: dir, databaseURL: dir.appendingPathComponent("agy.db"), annotationsDir: dir.appendingPathComponent("annotations"))
+        let store = BindingStore(bindingsURL: dir.appendingPathComponent("gravdex-bindings.json"), agySessionsURL: dir.appendingPathComponent("sessions"), runtimeCtxURL: dir.appendingPathComponent("ctx"), projectsDir: dir, databaseURL: dir.appendingPathComponent("agy.db"), annotationsDir: dir.appendingPathComponent("annotations"))
         let wire = try store.upsertBinding(agyId: "a", agyTitle: "", codexId: "t", codexTitle: "", cwd: dir.path, model: "", effort: "")
         var children: [(Process, FileHandle)] = []
         for worker in 0..<6 {
@@ -47,7 +47,7 @@ final class ProcessStoreTests: TestCase {
             try task.run()
             children.append((task, output.fileHandleForReading))
             for i in 0..<6 {
-                let data = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": i, "method": "tools/call", "params": ["name": "codex_ask", "arguments": ["cwd": dir.path, "prompt": "fixture \(worker) \(i)"]]])
+                let data = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": i, "method": "tools/call", "params": ["name": "codex_ask", "arguments": try routedArguments(store, wire, "codex_ask", ["prompt": "fixture \(worker) \(i)"])]])
                 try input.fileHandleForWriting.write(contentsOf: data + Data([10]))
             }
             try input.fileHandleForWriting.close()

@@ -26,7 +26,6 @@ struct UIAuditPerfTests {
         let bindings = BindingStore(
             bindingsURL: dir.appendingPathComponent("b"),
             agySessionsURL: dir.appendingPathComponent("a"),
-            messagesURL: dir.appendingPathComponent("m"),
             runtimeCtxURL: dir.appendingPathComponent("r"),
             projectsDir: dir,
             databaseURL: dir.appendingPathComponent("agy.db"),
@@ -304,7 +303,6 @@ struct UIAuditPerfTests {
         let store = BindingStore(
             bindingsURL: dir.appendingPathComponent("b"),
             agySessionsURL: sessionsURL,
-            messagesURL: dir.appendingPathComponent("m"),
             runtimeCtxURL: dir.appendingPathComponent("r"),
             projectsDir: dir.appendingPathComponent("projects"),
             databaseURL: dir.appendingPathComponent("agy.db"),
@@ -401,13 +399,13 @@ struct UIAuditPerfTests {
         let store = BindingStore(
             bindingsURL: dir.appendingPathComponent("b"),
             agySessionsURL: dir.appendingPathComponent("a"),
-            messagesURL: dir.appendingPathComponent("m"),
             runtimeCtxURL: dir.appendingPathComponent("r"),
             projectsDir: dir,
             databaseURL: dir.appendingPathComponent("agy.db"),
             annotationsDir: dir.appendingPathComponent("annotations")
         )
         _ = try store.upsertBinding(agyId: "agy-trim", agyTitle: "T", codexId: "cx-1", codexTitle: "C", cwd: dir.path, model: nil, effort: nil)
+        _ = try store.changedInstructions(conversation: "agy-trim", cwd: dir.path)
         let wireReply = CLISubcommands.handlePreToolAutoWire(
             payload: [
                 "conversationId": "agy-trim\n",
@@ -544,7 +542,9 @@ struct UIAuditPerfTests {
         vm.saveRules(rules, for: proposal)
         for _ in 0..<200 where vm.selectedWire == nil { try await Task.sleep(nanoseconds: 10_000_000) }
         #expect(vm.wireEditor == nil && vm.selectedWire?.rules == rules)
-        #expect(try String(contentsOf: file).contains("只交换意见。"))
+        #expect(try !String(contentsOf: file).contains("只交换意见。"))
+        let selected = try #require(vm.selectedWire)
+        #expect(try wireText(selected).contains("只交换意见。"))
         vm.runtime.activeThreadIds = ["t"]
         #expect(vm.runningThreadIds.contains("t"))
     }
@@ -621,6 +621,12 @@ struct UIAuditPerfTests {
         print("BENCH transcript_1000_restyle ns=\(elapsed)")
         #expect(hasSender("You → Codex"))
         #expect(immediate)
+        let lightText = body.textColor
+        show(.zh, .light)
+        #expect(hasSender("你 → Codex") && body.textColor == lightText)
+        show(.zh, .dark)
+        #expect(hasSender("你 → Codex") && body.textColor != lightText)
+        show(.en, .light)
         #expect(cell()?.subviews.compactMap { $0 as? NSTextView }.first?.selectedRange() == selection)
         #expect(abs(view.contentView.bounds.maxY - table.bounds.height) < 2)
         view.setFrameSize(NSSize(width: 360, height: 320))

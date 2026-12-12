@@ -2,6 +2,13 @@
 
 All notable changes to **Gravdex** (originally evolved from [`poliucode/antigravity-codex-mcp`](https://github.com/poliucode/antigravity-codex-mcp)) are documented in this file.
 
+## [4.5.0] - 2026-12-13
+
+- Show the Codex reply inline in Antigravity through MCP Apps. Text results remain available to the model.
+- Keep private rules under each wire and a single generic project block. Reject unsigned calls, missing identities, stale instructions and foreign job IDs.
+- Use a lightweight same-user hook client for invocations and tools. Refresh the session catalog at session start.
+- Breaking change. Install the new hooks together with the app. Use the returned `wait_command` verbatim. MCP thread management lists only the caller’s thread. Shared message logs and unsigned routes are ignored.
+
 ## [4.4.0] - 2026-12-12
 
 - Offer a confirmed desktop restart when a new wire encounters an external Codex writer. Keep background waiting as the default. Show the selected pair, affected app and progress.

@@ -10,26 +10,18 @@ enum GeminiSync {
     static let end = "<!-- GRAVDEX:AUTO-WIRE:END -->"
     private static let separatorNote = "<!-- GRAVDEX:APPENDED -->"
 
-    private static func block(_ wires: [SessionBinding], appended: Bool, newline: String) -> String {
-        func field(_ s: String?) -> String {
-            let value = (s ?? "").split(whereSeparator: \.isNewline).joined(separator: " ")
-            return value.isEmpty ? "默认" : value.replacingOccurrences(of: "<", with: "&lt;")
-                .replacingOccurrences(of: ">", with: "&gt;").replacingOccurrences(of: "@", with: "&#64;")
-        }
-        var sections = [start + (appended ? "\n" + separatorNote : ""),
-                        "## Gravdex 项目连线",
-                        "仅使用与当前 Antigravity 会话 ID 匹配的小节和本项目目录。不要借用其他会话的权限或规则。未连线或遭到拦截时停止调用 Codex，由 Antigravity 自行处理或提示用户连线。"]
-        for wire in wires.sorted(by: { $0.id < $1.id }) {
-            sections.append("### Antigravity \(field(wire.agy_title)) ↔ Codex \(field(wire.codex_title))")
-            sections.append("""
-            - Antigravity ID: \(field(wire.agy_conversation_id))
-            - Codex ID: \(field(wire.codex_thread_id))
-            - model=\(field(wire.model)) · reasoning_effort=\(field(wire.reasoning_effort)) · service_tier=\(field(wire.service_tier))
-            """)
-            sections.append(wire.rules.markdown)
-        }
-        return (sections + [end]).joined(separator: "\n\n")
-            .replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\n", with: newline)
+    static let instructions = """
+    ## Gravdex 项目协作
+
+    仅按 Gravdex 为当前 Antigravity 会话最新注入的有效连线和规则协作。
+    缺少会话 ID、未连线、连线已暂停或调用被拒绝时，停止调用 Codex，不要猜测或借用其他会话的连线。
+    不要读取或引用其他连线的规则、对话和任务记录。
+    """
+
+    private static func block(appended: Bool, newline: String) -> String {
+        let marker = appended ? start + "\n" + separatorNote : start
+        return [marker, instructions, end].joined(separator: "\n\n")
+            .replacingOccurrences(of: "\n", with: newline)
     }
 
     private static func markerRange(in text: String) -> Range<String.Index>? {
@@ -85,7 +77,7 @@ enum GeminiSync {
         guard !active.isEmpty, lstat(file.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, let text = try? String(contentsOf: file, encoding: .utf8),
               let range = markerRange(in: text) else { return false }
         let existing = text[range]
-        return existing == block(active, appended: hasAppendedMarker(existing), newline: existing.contains("\r\n") ? "\r\n" : "\n")
+        return existing == block(appended: hasAppendedMarker(existing), newline: existing.contains("\r\n") ? "\r\n" : "\n")
     }
 
     static func syncProject(cwd: String, bindings: [SessionBinding], disabledConversations: Set<String>) -> GeminiSyncOutcome {
@@ -131,7 +123,7 @@ enum GeminiSync {
                 if appended { prefix += newline + newline }
                 suffix = newline
             }
-            let output = prefix + block(wires, appended: appended, newline: newline) + suffix
+            let output = prefix + block(appended: appended, newline: newline) + suffix
             try excludeIfUntracked(project: project, file: url)
             // Git discovery can overlap an edit or symlink swap in another application.
             guard FileStamp(linkPath: url.path) == stamp else { return .skipped }

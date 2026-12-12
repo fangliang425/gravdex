@@ -30,7 +30,7 @@ final class UnfairLock: @unchecked Sendable {
 public enum GravdexMeta {
     static var supportsUserNotifications: Bool { Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil }
     static let appName = "Gravdex"
-    static let version = "4.4.0"
+    static let version = "4.5.0"
     public static let bundleId: String = {
         if Bundle.main.bundleURL.pathExtension == "app", let id = Bundle.main.bundleIdentifier, !id.isEmpty {
             return id
@@ -1097,7 +1097,6 @@ struct SessionBinding: Codable, Equatable, Identifiable {
     var last_activity_at: String?
     var message_count: Int?
     var collaboration: WireRules? = nil
-    var last_hook_at: Double? = nil
     var historyHash: Data? = nil
 
     func sameConnection(as other: Self) -> Bool {
@@ -1267,8 +1266,7 @@ extension JobRecord {
         turn_id = try fields.decodeIfPresent(String.self, forKey: .turn_id)
         prompt_preview = try fields.decodeIfPresent(String.self, forKey: .prompt_preview) ?? ""
         progress_note = try fields.decodeIfPresent(String.self, forKey: .progress_note) ?? ""
-        struct Legacy: Decodable { struct Result: Decodable { let text: String? }; let result: Result? }
-        summary_text = try fields.decodeIfPresent(String.self, forKey: .summary_text) ?? (try? Legacy(from: decoder))?.result?.text ?? ""
+        summary_text = try fields.decodeIfPresent(String.self, forKey: .summary_text) ?? ""
         started_at_ts = try fields.decodeIfPresent(Double.self, forKey: .started_at_ts) ?? 0
         started_at_iso = try fields.decodeIfPresent(String.self, forKey: .started_at_iso) ?? ""
         updated_at_ts = try fields.decodeIfPresent(Double.self, forKey: .updated_at_ts) ?? 0
@@ -1316,7 +1314,6 @@ extension SessionBinding {
         last_activity_at = try fields.decodeIfPresent(String.self, forKey: .last_activity_at)
         message_count = try fields.decodeIfPresent(Int.self, forKey: .message_count)
         collaboration = try fields.decodeIfPresent(WireRules.self, forKey: .collaboration)
-        last_hook_at = try fields.decodeIfPresent(Double.self, forKey: .last_hook_at)
         historyHash = try fields.decodeIfPresent(Data.self, forKey: .historyHash)
     }
 }

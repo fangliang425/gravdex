@@ -42,7 +42,7 @@ final class CoreTests: TestCase {
     @Test
     #endif
     func testModels() throws {
-        let data = Data(#"{"job_id":"legacy","status":"completed","result":{"text":"answer"}}"#.utf8)
+        let data = Data(#"{"job_id":"current","status":"completed","summary_text":"answer"}"#.utf8)
         let job = try JSONDecoder().decode(JobRecord.self, from: data)
         try check(job.summary_text == "answer" && job.steps.isEmpty)
         try check(!JobFileStore.validID("../other") && !JobFileStore.validID("a\n") && JobFileStore.validID("job_1-A"))
@@ -64,7 +64,7 @@ final class CoreTests: TestCase {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let file = dir.appendingPathComponent("bindings")
-        let store = BindingStore(bindingsURL: file, agySessionsURL: dir.appendingPathComponent("sessions"), messagesURL: dir.appendingPathComponent("messages"), runtimeCtxURL: dir.appendingPathComponent("runtime"), projectsDir: dir, databaseURL: dir.appendingPathComponent("agy.db"), annotationsDir: dir.appendingPathComponent("annotations"))
+        let store = BindingStore(bindingsURL: file, agySessionsURL: dir.appendingPathComponent("sessions"), runtimeCtxURL: dir.appendingPathComponent("runtime"), projectsDir: dir, databaseURL: dir.appendingPathComponent("agy.db"), annotationsDir: dir.appendingPathComponent("annotations"))
         func bind(_ id: String) throws {
             _ = try store.upsertBinding(agyId: id, agyTitle: "", codexId: id, codexTitle: "", cwd: dir.path, model: "", effort: "")
         }
@@ -72,7 +72,7 @@ final class CoreTests: TestCase {
         try check(try store.resolveBinding(agyId: "one", cwd: dir.path)?.model == nil)
         try check(try store.resolveBinding(agyId: "one", cwd: "/", requireWire: false) == nil)
         try check(try store.resolveBinding(agyId: "two", cwd: dir.path, requireWire: false) == nil)
-        try check(try store.resolveBinding(cwd: dir.path)?.codex_thread_id == "one")
+        try check(try store.resolveBinding(cwd: dir.path, requireWire: false) == nil)
         try store.setConversationDisabled(agyId: "one", disabled: true)
         do { _ = try store.resolveBinding(agyId: "one", cwd: "/"); throw TestFailure("disabled binding accepted") }
         catch let error as NSError where error.code == 403 {}
@@ -88,20 +88,21 @@ final class CoreTests: TestCase {
     func testMessageCompactionAndCacheInvalidation() throws {
         let root = try tempDir()
         defer { try? FileManager.default.removeItem(at: root) }
-        let file = root.appendingPathComponent("messages")
         func store() -> BindingStore {
             BindingStore(bindingsURL: root.appendingPathComponent("wires"), agySessionsURL: root.appendingPathComponent("sessions"),
-                         messagesURL: file, runtimeCtxURL: root.appendingPathComponent("ctx"), projectsDir: root, databaseURL: root.appendingPathComponent("agy.db"), annotationsDir: root.appendingPathComponent("annotations"))
+                         runtimeCtxURL: root.appendingPathComponent("ctx"), projectsDir: root, databaseURL: root.appendingPathComponent("agy.db"), annotationsDir: root.appendingPathComponent("annotations"))
         }
         let first = store(), other = store()
+        let wire = try first.upsertBinding(agyId: "a", agyTitle: "A", codexId: "t", codexTitle: "T", cwd: root.path, model: nil, effort: nil)
+        let file = root.appendingPathComponent("gravdex/\(wire.id)/messages.jsonl")
         for i in 0...1000 {
-            _ = try first.appendMessage(bindingId: nil, agyId: nil, codexId: nil, direction: "test", content: String(i))
-            if i == 300 { try check(other.listMessages(limit: 1000).count == 301) }
+            _ = try first.appendMessage(bindingId: wire.id, agyId: "a", codexId: "t", direction: "test", content: String(i))
+            if i == 300 { try check(other.listMessages(bindingId: wire.id, limit: 1000).count == 301) }
         }
-        let kept = other.listMessages(limit: 1001)
+        let kept = other.listMessages(bindingId: wire.id, limit: 1000)
         try check(kept.count == 1000 && kept.first?.content == "1" && kept.last?.content == "1000")
         try GravdexPaths.atomicWrite(Data(), to: file)
-        try check(other.listMessages().isEmpty)
+        try check(other.listMessages(bindingId: wire.id).isEmpty)
         let toml = root.appendingPathComponent("config.toml")
         try Data("model = \"m#1\" # comment\r\nservice_tier = 'fast'\r\n".utf8).write(to: toml)
         let defaults = CodexDiscovery.readCodexDefaults(url: toml)
@@ -109,7 +110,7 @@ final class CoreTests: TestCase {
         let rows = [["id": "a", "codex_thread_id": "a", "cwd": root.path, "updated_at": "2025-01-01"],
                     ["id": "b", "codex_thread_id": "b", "cwd": root.path, "last_activity_at": "2026-01-01"]]
         try JSONSerialization.data(withJSONObject: ["bindings": rows]).write(to: root.appendingPathComponent("wires"))
-        try check(try first.resolveBinding(cwd: root.path)?.id == "b")
+        try check(try first.resolveBinding(cwd: root.path, requireWire: false) == nil)
     }
 
     #if !canImport(XCTest)

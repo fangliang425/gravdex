@@ -68,7 +68,7 @@ final class HTTPTests: TestCase {
     func testProtocol() throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let bindings = BindingStore(bindingsURL: dir.appendingPathComponent("b"), agySessionsURL: dir.appendingPathComponent("a"), messagesURL: dir.appendingPathComponent("m"), runtimeCtxURL: dir.appendingPathComponent("r"), projectsDir: dir, databaseURL: dir.appendingPathComponent("agy.db"), annotationsDir: dir.appendingPathComponent("annotations"))
+        let bindings = BindingStore(bindingsURL: dir.appendingPathComponent("b"), agySessionsURL: dir.appendingPathComponent("a"), runtimeCtxURL: dir.appendingPathComponent("r"), projectsDir: dir, databaseURL: dir.appendingPathComponent("agy.db"), annotationsDir: dir.appendingPathComponent("annotations"))
         let engine = CodexEngine(jobStore: JobFileStore(dir: dir.appendingPathComponent("jobs")), telemetryStore: TelemetryStore(fileURL: dir.appendingPathComponent("t")), bindingStore: bindings, quotaURL: dir.appendingPathComponent("q"), configURL: dir.appendingPathComponent("defaults"))
         let server = LocalMCPHTTPServer(engine: engine, port: 0)
         try server.start()
@@ -93,8 +93,9 @@ final class HTTPTests: TestCase {
         try check(try client.response().1.contains("-32600"))
         let rejection = try client.response().0
         try check(rejection.contains("405") && rejection.contains("Allow: POST, DELETE"))
+        let wire = try bindings.upsertBinding(agyId: "a", agyTitle: "A", codexId: "t", codexTitle: "C", cwd: dir.path, model: nil, effort: nil)
         for tool in ["codex_open_monitor", "codex_open_status", "codex_list_jobs"] {
-            let data = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": ["name": tool, "arguments": ["limit": -3]]])
+            let data = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": ["name": tool, "arguments": try routedArguments(bindings, wire, tool, ["limit": -3])]])
             try client.send("POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: \(data.count)\r\n\r\n" + String(decoding: data, as: UTF8.self))
             let body = try client.response().1
             try check(body.contains("structuredContent"))

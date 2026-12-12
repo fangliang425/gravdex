@@ -22,7 +22,6 @@ import Testing
         BindingStore(
             bindingsURL: dir.appendingPathComponent("bindings.json"),
             agySessionsURL: dir.appendingPathComponent("sessions.json"),
-            messagesURL: dir.appendingPathComponent("messages.jsonl"),
             runtimeCtxURL: dir.appendingPathComponent("runtime-ctx.json"),
             projectsDir: dir.appendingPathComponent("projects"),
             databaseURL: dir.appendingPathComponent("agy.db"),
@@ -429,7 +428,7 @@ import Testing
         #expect(throws: Error.self) { try engine.startTask(prompt: "test", cwd: dir.path, agyId: "a") }
         #expect(engine.listActiveJobs().isEmpty)
         #expect(engine.buildRuntimeSnapshot().activeWriters.isEmpty)
-        #expect(store.listMessages().isEmpty)
+        #expect(store.listMessages(bindingId: wire.id).isEmpty)
     }
 
     @Test func runningJobSurvivesHistoryLimitAndExternalUpdates() throws {
@@ -599,13 +598,13 @@ import Testing
         try FileManager.default.removeItem(at: store.bindingsURL)
         #expect(store.loadDocument().bindings.isEmpty)
 
-        // Empty last_activity_at must not shadow a valid updated_at when choosing the latest wire.
+        // Activity timestamps never establish a conversation identity.
         let rows: [[String: Any]] = [
             ["id": "w1", "agy_conversation_id": "a1", "codex_thread_id": "t1", "cwd": realProj.path, "last_activity_at": "", "updated_at": "2026-05-01T00:00:00Z"],
             ["id": "w2", "agy_conversation_id": "a2", "codex_thread_id": "t2", "cwd": realProj.path, "updated_at": "2026-01-01T00:00:00Z"],
         ]
         try JSONSerialization.data(withJSONObject: ["bindings": rows]).write(to: store.bindingsURL)
-        #expect(try store.resolveBinding(cwd: realProj.path)?.id == "w1")
+        #expect(try store.resolveBinding(cwd: realProj.path, requireWire: false) == nil)
         _ = wire
     }
 

@@ -37,12 +37,6 @@ enum GravdexPaths {
         }
         return configDir.appendingPathComponent("gravdex-agy-sessions.json")
     }
-    static var messagesFile: URL {
-        if let env = ProcessInfo.processInfo.environment["GRAVDEX_MESSAGES_FILE"], !env.isEmpty {
-            return URL(fileURLWithPath: env)
-        }
-        return configDir.appendingPathComponent("gravdex-messages.jsonl")
-    }
     static var runtimeCtxFile: URL {
         if let env = ProcessInfo.processInfo.environment["GRAVDEX_RUNTIME_CTX_FILE"], !env.isEmpty {
             return URL(fileURLWithPath: env)
@@ -683,7 +677,7 @@ enum GitAudit {
     }
 }
 
-// MARK: - Job File Store (compatible with --wait <job_id>)
+// MARK: - Job File Store
 
 final class JobFileStore {
     let dir: URL
@@ -1791,12 +1785,10 @@ final class BindingStore {
     private let lock = NSLock()
     let bindingsURL: URL
     let agySessionsURL: URL
-    let messagesURL: URL
     let runtimeCtxURL: URL
     let projectsDir: URL
     private let bindingsPath: String
     private let sessionsPath: String
-    private let runtimeCtxPath: String
     private let catalog: AgyCatalog
     private let syncEnabled: Bool
     private let languageProvider: () -> AppLanguage
@@ -1808,7 +1800,6 @@ final class BindingStore {
     init(
         bindingsURL: URL = GravdexPaths.bindingsFile,
         agySessionsURL: URL = GravdexPaths.agySessionsFile,
-        messagesURL: URL = GravdexPaths.messagesFile,
         runtimeCtxURL: URL = GravdexPaths.runtimeCtxFile,
         projectsDir: URL = GravdexPaths.projectsDir,
         databaseURL: URL = GravdexPaths.agyDatabase,
@@ -1820,27 +1811,13 @@ final class BindingStore {
         self.bindingsPath = bindingsURL.path
         self.agySessionsURL = agySessionsURL
         sessionsPath = agySessionsURL.path
-        self.messagesURL = messagesURL
         self.runtimeCtxURL = runtimeCtxURL
-        self.runtimeCtxPath = runtimeCtxURL.path
         self.projectsDir = projectsDir
         self.syncEnabled = syncEnabled
         self.languageProvider = languageProvider
         projectIndex = StampedDirectory(projectsDir, extension: "json")
         catalog = AgyCatalog(database: databaseURL, annotations: annotationsDir)
         let initial = loadDocument()
-        if !initial.bindings.isEmpty, FileStamp(messagesURL) != nil {
-            do {
-                try GravdexPaths.withFileLock(url: bindingsURL) {
-                    let doc = try loadDocLocked()
-                    try history.migrateMessages(from: messagesURL, wires: doc.bindings)
-                    try GravdexPaths.atomicWriteJSON(history.index(doc), to: bindingsURL)
-                    cachedDoc = nil
-                }
-            } catch {
-                NSLog("Gravdex: could not migrate older wire messages: %@", error.localizedDescription)
-            }
-        }
         if initial.pendingRemoval != nil || initial.deferredRemovals != nil {
             do {
                 try GravdexPaths.withFileLock(url: bindingsURL) {
@@ -1887,7 +1864,6 @@ final class BindingStore {
         try lock.withLock {
             try GravdexPaths.withFileLock(url: bindingsURL) {
                 guard let wire = try loadDocLocked().bindings.first(where: { $0.id == id }) else { throw POSIXError(.ENOENT) }
-                try history.ensureDirectory(wire)
                 guard let files = try history.files(wire) else { throw POSIXError(.ENOENT) }
                 return try body(files)
             }
@@ -2131,7 +2107,7 @@ final class BindingStore {
                     created_at: now,
                     updated_at: now,
                     last_activity_at: nil,
-                    message_count: 0, collaboration: rules
+                    message_count: 0, collaboration: rules ?? WireRules()
                 )
                 doc.bindings.insert(result, at: 0)
             }
@@ -2226,6 +2202,7 @@ final class BindingStore {
                 let doc = try loadDocLocked()
                 guard let wire = doc.bindings.first(where: { $0.id == id }) else { throw Self.denied(t("连线已断开。", "Wire is disconnected.")) }
                 guard syncEnabled, wire.enabled, !doc.disabled_conversations.contains(wire.agy_conversation_id) else { return .skipped }
+                try history.syncRules(wire)
                 return GeminiSync.syncProject(cwd: wire.cwd, bindings: doc.bindings, disabledConversations: Set(doc.disabled_conversations))
             }
         }
@@ -2251,100 +2228,138 @@ final class BindingStore {
         NSError(domain: "GravdexBinding", code: 403, userInfo: [NSLocalizedDescriptionKey: "Gravdex: " + reason])
     }
 
-    func recordHook(for wire: SessionBinding) throws {
-        try lock.withLock {
-            try editDocument { doc in
-                guard let i = doc.bindings.firstIndex(where: { $0.sameConnection(as: wire) && $0.enabled })
-                else { throw POSIXError(.ENOENT) }
-                doc.bindings[i].last_hook_at = Date().timeIntervalSince1970
-            }
-        }
-        // An explicit match supersedes a previous deny for the workspace.
-        if FileStamp(path: runtimeCtxPath) != nil { updateDeniedHooks(cwd: wire.cwd, deny: false) }
-    }
-
-    // Only a negative routing decision lives outside a wire. Do not retain
-    // conversation IDs or route an unwired caller to a sibling by accident.
-    func recordDeniedHook(cwd: String) { updateDeniedHooks(cwd: cwd, deny: true) }
-
-    private func updateDeniedHooks(cwd: String, deny: Bool) {
-        try? GravdexPaths.withFileLock(url: runtimeCtxURL) {
-            let now = Date().timeIntervalSince1970
-            var byCwd: [String: Any] = [:]
-            if let data = try? Data(contentsOf: runtimeCtxURL),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let old = obj["by_cwd"] as? [String: Any] {
-                byCwd = old.filter { now - (($0.value as? [String: Any])?["updated_at_ts"] as? Double ?? 0) <= 300 }
-            }
-            if deny { byCwd[cwd] = ["updated_at_ts": now] } else { byCwd.removeValue(forKey: cwd) }
-            if byCwd.isEmpty {
-                try? FileManager.default.removeItem(at: runtimeCtxURL)
-            } else {
-                try GravdexPaths.atomicWrite(JSONSerialization.data(withJSONObject: ["by_cwd": byCwd]), to: runtimeCtxURL, mode: 0o600)
-            }
-        }
-    }
-
-    private func inferRecentAgyId(forCwd normCwd: String, bindings: [SessionBinding]) throws -> String? {
-        guard !normCwd.isEmpty else { return nil }
-        let now = Date().timeIntervalSince1970
-        if let data = try? Data(contentsOf: runtimeCtxURL),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let contexts = obj["by_cwd"] as? [String: Any],
-           let entry = contexts[normCwd] as? [String: Any],
-           let ts = entry["updated_at_ts"] as? Double, now - ts <= 300 {
-            if let legacy = entry["conversation_id"] as? String { return legacy }
-            throw Self.denied(t("请指定已连线的会话。", "Please specify a wired session."))
-        }
-        return bindings.filter { $0.cwd == normCwd && now - ($0.last_hook_at ?? 0) <= 300 }
-            .max { ($0.last_hook_at ?? 0) < ($1.last_hook_at ?? 0) }?.agy_conversation_id
-    }
-
     func resolveBinding(agyId: String? = nil, cwd: String? = nil, requireWire: Bool = true) throws -> SessionBinding? {
         let doc = try lock.withLock { try readSnapshotLocked() }
-        let norm = GravdexFmt.normPath(cwd ?? "")
-        if !norm.isEmpty && doc.disabled_workspaces.map(GravdexFmt.normPath).contains(norm) {
-            throw Self.denied(t("工作区 '\(norm)' 已关闭 Codex 协作。", "Codex collaboration is disabled for workspace '\(norm)'."))
+        return try resolveBinding(in: doc, agyId: agyId, cwd: cwd, requireWire: requireWire)
+    }
+
+    // Never infer identity from the working directory, a tool argument or recent activity.
+    private func resolveBinding(in doc: BindingsDocument, agyId: String?, cwd: String?, requireWire: Bool = true) throws -> SessionBinding? {
+        guard let cid = agyId?.trimmingCharacters(in: .whitespacesAndNewlines), !cid.isEmpty else {
+            if !requireWire { return nil }
+            throw Self.denied(t("缺少 Antigravity 会话 ID，已拒绝调用。", "Antigravity conversation ID is required."))
         }
-        let disabledSet = Set(doc.disabled_conversations)
-        let effAgy = try agyId?.nonempty ?? inferRecentAgyId(forCwd: norm, bindings: doc.bindings)
-        if let cid = effAgy {
-            if disabledSet.contains(cid) {
-                throw Self.denied(t("此 Antigravity 会话已关闭 Codex 协作，如需恢复请在 Gravdex 中开启。", "Codex collaboration is disabled for this Antigravity session. Re-enable it in Gravdex."))
-            }
-            if let wire = doc.bindings.first(where: { $0.agy_conversation_id == cid }) {
-                if !wire.enabled {
-                    throw Self.denied(t("会话连线「\(wire.agy_title) → \(wire.codex_title)」已暂停。", "Wire \"\(wire.agy_title) → \(wire.codex_title)\" is paused."))
+        let matches = doc.bindings.filter { $0.agy_conversation_id == cid }
+        guard matches.count == 1, let wire = matches.first, !wire.id.isEmpty, !wire.codex_thread_id.isEmpty,
+              doc.bindings.filter({ $0.codex_thread_id == wire.codex_thread_id || $0.id == wire.id }).count == 1,
+              wire.enabled, !doc.disabled_conversations.contains(cid),
+              GravdexFmt.isProjectDirectory(wire.cwd),
+              !doc.disabled_workspaces.map(GravdexFmt.normPath).contains(GravdexFmt.normPath(wire.cwd)),
+              cwd.map({ GravdexFmt.normPath($0) == GravdexFmt.normPath(wire.cwd) }) ?? true else {
+            if !requireWire { return nil }
+            throw Self.denied(t("当前会话没有唯一且启用的同项目连线，请检查 Gravdex。",
+                                "This conversation needs exactly one active wire in this project."))
+        }
+        return wire
+    }
+
+    // Run once when the desktop starts, including upgrades from shared rule
+    // sections. Do not perform Git discovery on every model invocation.
+    func syncProjectRules() {
+        guard syncEnabled else { return }
+        do {
+            try lock.withLock {
+                try GravdexPaths.withFileLock(url: bindingsURL) {
+                    let doc = try loadDocLocked()
+                    for wire in doc.bindings where wire.historyHash == nil {
+                        do {
+                            try history.syncRules(wire)
+                        } catch { NSLog("Gravdex: unable to sync private rules: %@", error.localizedDescription) }
+                    }
+                    for cwd in Set(doc.bindings.map(\.cwd)) {
+                        if GeminiSync.syncProject(cwd: cwd, bindings: doc.bindings,
+                                                  disabledConversations: Set(doc.disabled_conversations)) == .skipped {
+                            NSLog("Gravdex: project instructions require attention")
+                        }
+                    }
                 }
-                guard GravdexFmt.isProjectDirectory(wire.cwd), !wire.codex_thread_id.isEmpty,
-                      norm.isEmpty || GravdexFmt.normPath(wire.cwd) == norm else {
-                    if requireWire { throw Self.denied(t("禁止跨项目调用 Codex，或连线项目目录已失效。", "Cross-project Codex call denied, or wired project directory no longer exists.")) }
-                    return nil
+            }
+        } catch { NSLog("Gravdex: project migration failed: %@", error.localizedDescription) }
+    }
+
+    private var receiptCache: (FileStamp, [String: String])?
+
+    private func instructionReceipts() throws -> [String: String] {
+        guard let stamp = FileStamp(linkPath: runtimeCtxURL.path) else { receiptCache = nil; return [:] }
+        if let (previous, sent) = receiptCache, previous == stamp { return sent }
+        guard try WireHistory.check(runtimeCtxURL, directory: false) else { return [:] }
+        let data = try Data(contentsOf: runtimeCtxURL)
+        let sent = (try? JSONDecoder().decode([String: String].self, from: data)) ?? [:]
+        receiptCache = (stamp, sent)
+        return sent
+    }
+
+    // A new session can resume after a previous hook lost its output.
+    // Wait until PreInvocation to issue the current instructions.
+    func beginSession(_ conversation: String) throws {
+        try lock.withLock {
+            try GravdexPaths.withFileLock(url: bindingsURL) {
+                var sent = try instructionReceipts()
+                let key = WireAccess.digest(conversation)
+                guard sent[key] != nil else { return }
+                sent[key] = "pending"
+                try GravdexPaths.atomicWriteJSON(sent, to: runtimeCtxURL)
+            }
+        }
+    }
+
+    private func currentProjectBlock(_ wire: SessionBinding) -> Bool {
+        guard syncEnabled else { return true }
+        let file = URL(fileURLWithPath: wire.cwd).appendingPathComponent("GEMINI.md")
+        let stamp = FileStamp(linkPath: file.path)
+        if let entry = syncCache[wire.cwd], entry.0 == stamp { return entry.2 }
+        let valid = GeminiSync.isCurrent(file: file, active: [wire])
+        syncCache[wire.cwd] = (stamp, [wire], valid)
+        return valid
+    }
+
+    // A model may have started thinking before a wire was edited or replaced.
+    // Never re-target that pending call to a new wire.
+    func preparedWire(conversation: String, cwd: String) throws -> SessionBinding {
+        try lock.withLock {
+            let doc = try readSnapshotLocked()
+            guard let wire = try resolveBinding(in: doc, agyId: conversation, cwd: cwd),
+                  currentProjectBlock(wire),
+                  try instructionReceipts()[WireAccess.digest(conversation)] == WireAccess.digest(wire.instructions) else {
+                throw Self.denied(t("连线或规则已变化，请在当前会话重新获取规则后再试。",
+                                    "Wire or rules changed. Refresh this conversation's instructions and retry."))
+            }
+            return wire
+        }
+    }
+
+    // Serialize change detection with edits and disconnects. The receipt has
+    // no route, titles, prompts, IDs or rules. After deletion it exists only
+    // until this conversation receives a one-time revocation.
+    func changedInstructions(conversation: String, cwd: String) throws -> String? {
+        guard !conversation.isEmpty, !cwd.isEmpty else { return nil }
+        return try lock.withLock {
+            try GravdexPaths.withFileLock(url: bindingsURL) {
+                let doc = try loadDocLocked()
+                let wire = try resolveBinding(in: doc, agyId: conversation, cwd: cwd, requireWire: false)
+                let key = WireAccess.digest(conversation)
+                var sent = try instructionReceipts()
+                let message: String
+                if let wire {
+                    if !currentProjectBlock(wire) {
+                        guard GeminiSync.syncProject(cwd: wire.cwd, bindings: doc.bindings,
+                                                     disabledConversations: Set(doc.disabled_conversations)) != .skipped,
+                              currentProjectBlock(wire) else { throw POSIXError(.EACCES) }
+                    }
+                    try history.syncRules(wire)
+                    message = wire.instructions
+                    let revision = WireAccess.digest(message)
+                    guard sent[key] != revision else { return nil }
+                    sent[key] = revision
+                } else {
+                    guard sent.removeValue(forKey: key) != nil else { return nil }
+                    message = "Gravdex 已撤销本会话之前的全部连线和协作规则。当前无有效连线，停止调用 Codex，不要沿用历史授权。"
                 }
-                if doc.disabled_workspaces.map(GravdexFmt.normPath).contains(GravdexFmt.normPath(wire.cwd)) {
-                    throw Self.denied(t("该项目已停用。", "This project is disabled."))
-                }
-                return wire
+                if sent.isEmpty { try FileManager.default.removeItem(at: runtimeCtxURL) }
+                else { try GravdexPaths.atomicWriteJSON(sent, to: runtimeCtxURL) }
+                return message
             }
-            if requireWire {
-                throw Self.denied(t("当前 Antigravity 会话尚未建立连线，严禁调用 Codex。请先在 Gravdex 连线画布中连接该项目的会话。", "This Antigravity conversation is not wired to a Codex thread. Connect it in Gravdex Wiring Studio first."))
-            }
-            return nil
         }
-        if GravdexFmt.isProjectDirectory(norm) {
-            let matches = doc.bindings.filter { $0.enabled && !$0.codex_thread_id.isEmpty && !disabledSet.contains($0.agy_conversation_id) && GravdexFmt.normPath($0.cwd) == norm }
-            let latest = matches.max {
-                let lhs = $0.last_activity_at?.nonempty ?? $0.updated_at?.nonempty ?? ""
-                let rhs = $1.last_activity_at?.nonempty ?? $1.updated_at?.nonempty ?? ""
-                if let a = GravdexFmt.parseISO(lhs), let b = GravdexFmt.parseISO(rhs) { return a < b }
-                return lhs < rhs
-            }
-            if let latest { return latest }
-        }
-        if requireWire {
-            throw Self.denied(t("项目「\(norm)」尚未建立活跃连线，严禁调用 Codex。", "Project \"\(norm)\" has no active wire; Codex calls are denied by default."))
-        }
-        return nil
     }
 
     private let projectIndex: StampedDirectory
@@ -2592,9 +2607,9 @@ final class BindingStore {
     }
 
     func appendMessage(
-        bindingId: String?,
-        agyId: String?,
-        codexId: String?,
+        bindingId: String,
+        agyId: String,
+        codexId: String,
         direction: String,
         content: String,
         status: String = "completed",
@@ -2623,24 +2638,16 @@ final class BindingStore {
         lock.lock()
         defer { lock.unlock() }
         do {
-            if let bid = bindingId {
-                try editDocument { doc in
-                    // Recheck while holding the same lock as disconnect. Late
-                    // replies must never recreate a removed project directory.
-                    guard let idx = doc.bindings.firstIndex(where: { $0.id == bid }) else {
-                        throw POSIXError(.ENOENT)
-                    }
-                    let wire = doc.bindings[idx]
-                    guard (agyId == nil || agyId == wire.agy_conversation_id),
-                          (codexId == nil || codexId == wire.codex_thread_id) else { throw POSIXError(.EINVAL) }
-                    try history.ensureDirectory(wire)
-                    try history.append(msg, to: wire)
-                    doc.bindings[idx].last_activity_at = msg.ts
-                    let count = max(0, wire.message_count ?? 0)
-                    doc.bindings[idx].message_count = count == Int.max ? count : count + 1
-                }
-            } else {
-                try messages.append(JSONEncoder().encode(msg), to: messagesURL, maximum: 1000)
+            try editDocument { doc in
+                // Match both endpoints under the same lock as disconnect.
+                guard let idx = doc.bindings.firstIndex(where: { $0.id == bindingId }) else { throw POSIXError(.ENOENT) }
+                let wire = doc.bindings[idx]
+                guard !agyId.isEmpty, !codexId.isEmpty, agyId == wire.agy_conversation_id,
+                      codexId == wire.codex_thread_id else { throw POSIXError(.EINVAL) }
+                try history.append(msg, to: wire)
+                doc.bindings[idx].last_activity_at = msg.ts
+                let count = max(0, wire.message_count ?? 0)
+                doc.bindings[idx].message_count = count == Int.max ? count : count + 1
             }
         } catch {
             NSLog("Gravdex: message not saved: %@", error.localizedDescription)
@@ -2649,19 +2656,14 @@ final class BindingStore {
         return msg
     }
 
-    func listMessages(bindingId: String? = nil, limit: Int = 100) -> [BridgeMessage] {
+    func listMessages(bindingId: String, limit: Int = 100) -> [BridgeMessage] {
         guard limit > 0 else { return [] }
         return lock.withLock {
             do {
                 return try GravdexPaths.withFileLock(url: bindingsURL) {
                     let doc = try loadDocLocked()
-                    if let bindingId {
-                        guard let wire = doc.bindings.first(where: { $0.id == bindingId }) else { return [] }
-                        return try history.read(wire, limit: limit)
-                    }
-                    var all = try messages.read(messagesURL)
-                    for wire in doc.bindings { all += try history.read(wire, limit: limit) }
-                    return Array(all.sorted { $0.ts_ms < $1.ts_ms }.suffix(limit))
+                    guard let wire = doc.bindings.first(where: { $0.id == bindingId }) else { return [] }
+                    return try history.read(wire, limit: limit)
                 }
             } catch {
                 NSLog("Gravdex: cannot load messages: %@", error.localizedDescription)
@@ -2669,6 +2671,4 @@ final class BindingStore {
             }
         }
     }
-
-    private let messages = LineCache<BridgeMessage> { try? JSONDecoder().decode(BridgeMessage.self, from: $0) }
 }

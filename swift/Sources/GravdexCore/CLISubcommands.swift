@@ -5,7 +5,7 @@ import Darwin
 import Foundation
 
 public enum CLISubcommands {
-    private static let maxHookInputBytes = 1_048_576
+    private static let maxHookInputBytes = RelaySocket.maxInput
     static let maxStdioLineBytes = 8 * 1_048_576
 
     private static let taskHexRegex = try! NSRegularExpression(pattern: "任务\\s*[0-9a-f]{8,}")
@@ -27,7 +27,7 @@ public enum CLISubcommands {
 
     /// Returns exit code if handled as a CLI subcommand; returns nil to launch GUI App.
     public static func handleIfNeeded(args: [String]) -> Int32? {
-        let help = "Gravdex [--wait JOB_ID [--timeout SEC] | --hook-no-poll | --hook-sync | --doctor | --mcp-stdio | --restart-codex | --version | --help]"
+        let help = "Gravdex [--wait JOB_ID --conversation-id ID --binding-id ID [--timeout SEC] | --hook-no-poll | --hook-sync | --doctor | --mcp-stdio | --restart-codex | --version | --help]"
         let flags = Array(args.dropFirst())
         if flags.isEmpty || flags.allSatisfy({ $0.hasPrefix("-psn_") }) {
             return nil
@@ -36,10 +36,14 @@ public enum CLISubcommands {
         case "--help" where flags.count == 1, "-h" where flags.count == 1: print(help); return 0
         case "--version" where flags.count == 1: print(GravdexMeta.version); return 0
         case "--wait":
-            if flags.count == 2 { return runWait(jobId: flags[1], timeout: 7200) }
-            if flags.count == 4, flags[2] == "--timeout", let timeout = Double(flags[3]), timeout.isFinite, timeout >= 0 {
-                return runWait(jobId: flags[1], timeout: timeout)
+            guard (flags.count == 6 || flags.count == 8), flags[2] == "--conversation-id", flags[4] == "--binding-id",
+                  let conversation = flags[3].nonempty, let binding = flags[5].nonempty else { break }
+            var timeout = 7200.0
+            if flags.count == 8 {
+                guard flags[6] == "--timeout", let value = Double(flags[7]), value.isFinite, value >= 0 else { break }
+                timeout = value
             }
+            return runWait(jobId: flags[1], timeout: timeout, conversation: conversation, binding: binding)
         case "--hook-no-poll" where flags.count == 1: return runHookNoPoll()
         case "--hook-sync" where flags.count == 1: return runHookSync()
         case "--doctor" where flags.count == 1: return runDoctor()
@@ -63,8 +67,13 @@ public enum CLISubcommands {
         jobId: String,
         timeout: Double,
         store: JobFileStore = JobFileStore(bindings: BindingStore()),
+        conversation: String? = nil, binding: String? = nil,
         notFoundTimeout: Double = 10,
-        output: (String) -> Void = { print($0) }
+        output: (String) -> Void = { line in
+            // The parent wakes on stdout, without waiting for app framework teardown.
+            print(line)
+            fflush(stdout)
+        }
     ) -> Int32 {
         func report(_ status: String, _ error: String, _ code: Int32) -> Int32 {
             let data = try? JSONSerialization.data(withJSONObject: ["job_id": jobId, "status": status, "error": error])
@@ -72,29 +81,36 @@ public enum CLISubcommands {
             return code
         }
         guard JobFileStore.validID(jobId) else { return report("invalid", "Invalid job_id", 2) }
-        var watched = store.storeForJob(jobId).dir
-        if watched == store.dir {
-            do { try FileManager.default.createDirectory(at: store.dir, withIntermediateDirectories: true) }
-            catch { return report("failed", error.localizedDescription, 1) }
-        }
-        var watcher: JobDirectoryWatcher
-        do { watcher = try JobDirectoryWatcher(dir: watched) }
-        catch { return report("failed", error.localizedDescription, 1) }
+        let files: JobFileStore
+        if let bindings = store.bindings {
+            guard let binding, let conversation,
+                  let wire = try? bindings.resolveBinding(agyId: conversation), wire.id == binding,
+                  let jobs = try? bindings.withHistory(binding, { $0.jobs }) else {
+                return report("denied", "Missing or mismatched conversation", 2)
+            }
+            files = jobs
+        } else { files = store }
+        let watcher: JobDirectoryWatcher
+        do {
+            if store.bindings == nil { try FileManager.default.createDirectory(at: files.dir, withIntermediateDirectories: true) }
+            watcher = try JobDirectoryWatcher(dir: files.dir)
+        } catch { return report("failed", error.localizedDescription, 1) }
         let start = ProcessInfo.processInfo.systemUptime
         while true {
             let elapsed = ProcessInfo.processInfo.systemUptime - start
             var found = false
             let record: JobRecord?
-            do { record = try store.readValidatedJob(jobId) }
+            do { record = try files.readValidatedJob(jobId) }
             catch { return report("failed", "Invalid job record", 1) }
             if let job = record {
-                found = true
-                let actual = store.storeForJob(jobId).dir
-                if actual != watched, let next = try? JobDirectoryWatcher(dir: actual) {
-                    watcher = next
-                    watched = actual
-                    continue
+                if job.binding_id != nil || binding != nil {
+                    guard let binding, binding == job.binding_id, let conversation, let bindings = store.bindings,
+                          let wire = try? bindings.resolveBinding(agyId: conversation, cwd: job.cwd),
+                          wire.id == binding, wire.codex_thread_id == job.thread_id else {
+                        return report("denied", "Missing or mismatched conversation", 2)
+                    }
                 }
+                found = true
                 if job.isTerminal {
                     let dict = job.toDict()
                     guard JSONSerialization.isValidJSONObject(dict),
@@ -179,28 +195,46 @@ public enum CLISubcommands {
     // MARK: - Global Lifecycle Hook: Sync Antigravity Sessions & Auto-Wire Codex (`Gravdex --hook-sync`)
 
     private static func runHookSync() -> Int32 {
-        let stdinData = hookInput()
-        guard let payload = try? JSONSerialization.jsonObject(with: stdinData) as? [String: Any] else {
-            print("{}")
-            return 0
-        }
-        let event = (payload["hookEventName"] as? String) ?? ""
-        if event == "SessionStart" || event == "PreInvocation" {
-            syncAgySessions(payload: payload, force: event == "SessionStart")
-            print("{}")
-            return 0
-        }
-        if event == "PreToolUse" {
-            let reply = handlePreToolAutoWire(payload: payload)
-            if let data = try? JSONSerialization.data(withJSONObject: reply), let s = String(data: data, encoding: .utf8) {
-                print(s)
-            } else {
-                print("{\"decision\":\"allow\"}")
-            }
-            return 0
-        }
-        print("{}")
+        let data = hookReply(hookInput(), store: BindingStore(), sessionStart: true)
+        print(String(decoding: data, as: UTF8.self))
         return 0
+    }
+
+    static func hookReply(_ input: Data, store: BindingStore, sessionStart: Bool = false) -> Data {
+        let denied = Data(#"{"decision":"deny","reason":"Invalid Gravdex hook input"}"#.utf8)
+        guard input.count <= maxHookInputBytes,
+              let payload = try? JSONSerialization.jsonObject(with: input) as? [String: Any] else { return denied }
+        let reply: [String: Any]
+        switch payload["hookEventName"] as? String {
+        case "SessionStart" where sessionStart:
+            if let id = caller(payload)?.id { try? store.beginSession(id) }
+            syncAgySessions(payload: payload, force: true, store: store)
+            reply = [:]
+        case "PreInvocation":
+            reply = invocationInstructions(payload: payload, store: store)
+        case "PreToolUse":
+            reply = handlePreToolAutoWire(payload: payload, store: store)
+        default: return denied
+        }
+        return (try? JSONSerialization.data(withJSONObject: reply)) ?? denied
+    }
+
+    private static func caller(_ payload: [String: Any]) -> (id: String, cwd: String)? {
+        guard let id = (payload["conversationId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nonempty else { return nil }
+        let paths = payload["workspacePaths"] as? [String] ?? []
+        guard let cwd = (payload["cwd"] as? String)?.nonempty ?? (paths.count == 1 ? paths.first?.nonempty : nil),
+              cwd.hasPrefix("/") else { return nil }
+        return (id, GravdexFmt.normPath(cwd))
+    }
+
+    static func invocationInstructions(payload: [String: Any], store: BindingStore) -> [String: Any] {
+        guard let caller = caller(payload) else { return [:] }
+        do {
+            guard let message = try store.changedInstructions(conversation: caller.id, cwd: caller.cwd) else { return [:] }
+            return ["injectSteps": [["systemMessage": ["systemMessage": message]]]]
+        } catch {
+            return ["injectSteps": [["systemMessage": ["systemMessage": "Gravdex 无法确认当前连线。旧规则失效，请暂停调用 Codex。"]]]]
+        }
     }
 
     static func syncAgySessions(
@@ -304,40 +338,57 @@ public enum CLISubcommands {
     }
 
     static func handlePreToolAutoWire(payload: [String: Any], store: BindingStore = BindingStore()) -> [String: Any] {
-        guard let tc = payload["toolCall"] as? [String: Any],
-              (tc["name"] as? String) == "call_mcp_tool",
-              let args = tc["args"] as? [String: Any],
-              (args["ServerName"] as? String) == "codex",
-              let toolName = args["ToolName"] as? String,
-              ["codex_start_task", "codex_run_task", "codex_ask"].contains(toolName) else {
-            return ["decision": "allow"]
+        let allow: [String: Any] = ["decision": "allow"]
+        func deny(_ reason: String) -> [String: Any] { ["decision": "deny", "reason": reason] }
+        guard let tc = payload["toolCall"] as? [String: Any], let name = tc["name"] as? String else {
+            return deny("Missing tool identity")
         }
-
-        var inner = (args["Arguments"] as? [String: Any]) ?? [:]
-        let cid = ((payload["conversationId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let cwd = [inner["cwd"], payload["cwd"]].compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty } ?? ""
-        let norm = GravdexFmt.normPath(cwd)
-
+        let args = tc["args"] as? [String: Any] ?? [:]
+        let wrapped = name == "call_mcp_tool"
+        let tool: String
+        var inner: [String: Any]
+        if wrapped {
+            guard args["ServerName"] as? String == "codex" else { return allow }
+            guard let target = args["ToolName"] as? String else { return deny("Missing Codex tool") }
+            tool = target
+            inner = args["Arguments"] as? [String: Any] ?? [:]
+        } else if name.hasPrefix("mcp_codex_") {
+            tool = String(name.dropFirst("mcp_codex_".count))
+            inner = args
+        } else { return allow }
+        guard WireAccess.scoped.contains(tool) else { return deny("Unknown Gravdex tool") }
+        guard let caller = caller(payload) else {
+            return deny(GravdexL10n.text("缺少当前会话 ID 或项目目录，已拒绝调用。", "Missing conversation ID or workspace."))
+        }
         do {
-            if let wire = try store.resolveBinding(agyId: cid.nonempty, cwd: norm.nonempty, requireWire: true) {
-                if !cid.isEmpty && !norm.isEmpty { try store.recordHook(for: wire) }
-                if wire.rules.discussionOnly && toolName != "codex_ask" {
-                    return ["decision": "deny", "reason": WireRules.discussionRestriction]
+            let wire = try store.preparedWire(conversation: caller.id, cwd: caller.cwd)
+            for (field, expected) in [("agy_conversation_id", caller.id), ("thread_id", wire.codex_thread_id), ("binding_id", wire.id)] {
+                if let supplied = inner[field], supplied as? String != expected {
+                    return deny("Conflicting Codex or Antigravity session identity")
                 }
-                inner["cwd"] = wire.cwd
-                inner["agy_conversation_id"] = wire.agy_conversation_id
-                inner["thread_id"] = wire.codex_thread_id
-                inner["binding_id"] = wire.id
+            }
+            if let requested = (inner["cwd"] as? String)?.nonempty, GravdexFmt.normPath(requested) != caller.cwd {
+                return deny("Cross-project Codex call denied")
+            }
+            if wire.rules.discussionOnly && WireAccess.turns.contains(tool) && tool != "codex_ask" {
+                return deny(WireRules.discussionRestriction)
+            }
+            if tool == "codex_manage_threads", inner["action"] as? String != "list" {
+                return deny("Manage thread ownership from Gravdex")
+            }
+            inner["cwd"] = wire.cwd
+            inner["agy_conversation_id"] = wire.agy_conversation_id
+            inner["thread_id"] = wire.codex_thread_id
+            inner["binding_id"] = wire.id
+            if WireAccess.turns.contains(tool) {
                 if let model = wire.model?.nonempty { inner["model"] = model }
                 if let effort = wire.reasoning_effort?.nonempty { inner["reasoning_effort"] = effort }
                 if let tier = wire.service_tier?.nonempty { inner["service_tier"] = tier }
-                return ["decision": "allow", "overwrite": ["Arguments": inner]]
             }
-        } catch {
-            if !cid.isEmpty && !norm.isEmpty { store.recordDeniedHook(cwd: norm) }
-            return ["decision": "deny", "reason": error.localizedDescription]
-        }
-        return ["decision": "allow"]
+            inner["wire_proof"] = try WireAccess.proof(tool: tool, args: inner, wire: wire, store: store)
+            let replacement: [String: Any] = wrapped ? ["Arguments": inner] : inner
+            return ["decision": "allow", "overwrite": replacement]
+        } catch { return deny(error.localizedDescription) }
     }
 
     // MARK: - `--doctor`

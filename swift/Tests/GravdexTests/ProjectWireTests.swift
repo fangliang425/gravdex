@@ -6,7 +6,7 @@ import Testing
 @Suite struct ProjectWireTests {
     private func store(_ dir: URL, language: AppLanguage = .zh) -> BindingStore {
         BindingStore(bindingsURL: dir.appendingPathComponent("bindings.json"), agySessionsURL: dir.appendingPathComponent("sessions.json"),
-                     messagesURL: dir.appendingPathComponent("messages"), runtimeCtxURL: dir.appendingPathComponent("ctx"),
+                     runtimeCtxURL: dir.appendingPathComponent("ctx"),
                      projectsDir: dir.appendingPathComponent("projects"), databaseURL: dir.appendingPathComponent("sessions.db"),
                      annotationsDir: dir.appendingPathComponent("annotations"), languageProvider: { language })
     }
@@ -160,7 +160,7 @@ import Testing
         #expect(fm.fileExists(atPath: metadata.path) && fm.fileExists(atPath: log.path))
         _ = try store.appendMessage(bindingId: first.id, agyId: "a", codexId: "t", direction: "agy_to_codex", content: "question")
         _ = try store.appendMessage(bindingId: first.id, agyId: "a", codexId: "t", direction: "codex_to_agy", content: "answer")
-        #expect(!fm.fileExists(atPath: store.messagesURL.path))
+        #expect(!fm.fileExists(atPath: dir.appendingPathComponent("gravdex-messages.jsonl").path))
         try store.setConversationDisabled(agyId: "a", disabled: true)
         let snapshot = try JSONDecoder().decode(SessionBinding.self, from: Data(contentsOf: metadata))
         #expect(snapshot.id == first.id && !snapshot.enabled && snapshot.message_count == 2)
@@ -213,6 +213,7 @@ import Testing
         let store = store(dir)
         let old = try bind(store, dir)
         let args: [String: Any] = ["ServerName": "codex", "ToolName": "codex_ask", "Arguments": ["prompt": "old"]]
+        _ = try store.changedInstructions(conversation: "a", cwd: dir.path)
         let hook = CLISubcommands.handlePreToolAutoWire(payload: ["conversationId": "a", "cwd": dir.path,
             "toolCall": ["name": "call_mcp_tool", "args": args]], store: store)
         let params = try #require((hook["overwrite"] as? [String: Any])?["Arguments"] as? [String: String])
@@ -250,7 +251,7 @@ import Testing
         #expect(recovered.loadDocument().bindings.first?.enabled == false)
     }
 
-    @Test func legacyMessagesMoveToTheirWireWithoutLosingUnrelatedLines() throws {
+    @Test func unsignedRoutesAndSharedMessagesCannotRecreateAWire() throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = store(dir)
@@ -258,19 +259,16 @@ import Testing
         let folder = dir.appendingPathComponent("gravdex/\(wire.id)")
         try FileManager.default.removeItem(at: folder)
         try GravdexPaths.atomicWriteJSON(BindingsDocument(bindings: [wire]), to: store.bindingsURL)
+        let shared = dir.appendingPathComponent("gravdex-messages.jsonl")
         let msg = BridgeMessage(id: "old", ts: "old", ts_ms: 1, binding_id: wire.id, agy_conversation_id: "a",
                                 codex_thread_id: "t", direction: "agy_to_codex", status: "sent", content: "history")
-        var unrelated = msg
-        unrelated.id = "keep"
-        unrelated.binding_id = nil
-        try GravdexPaths.appendJSONLine(JSONEncoder().encode(msg), to: store.messagesURL)
-        try GravdexPaths.appendJSONLine(JSONEncoder().encode(unrelated), to: store.messagesURL)
+        try GravdexPaths.appendJSONLine(JSONEncoder().encode(msg), to: shared)
         let fresh = self.store(dir)
-        #expect(fresh.listMessages(bindingId: wire.id) == [msg])
-        #expect(try Data(contentsOf: folder.appendingPathComponent("messages.jsonl")).split(separator: 10).count == 1)
-        try fresh.deleteBinding(id: wire.id)
-        #expect(fresh.listMessages() == [unrelated])
+        #expect(fresh.listMessages(bindingId: wire.id).isEmpty)
+        #expect(try fresh.resolveBinding(agyId: "a", cwd: dir.path, requireWire: false) == nil)
         #expect(!FileManager.default.fileExists(atPath: folder.path))
+        let second = try bind(fresh, dir)
+        #expect(second.id != wire.id && fresh.listMessages(bindingId: second.id).isEmpty)
     }
 
     @Test func restartFinishesOnlyTheInterruptedDisconnect() throws {
@@ -465,14 +463,72 @@ import Testing
         #expect(engine.listModelOptions().isEmpty)
     }
 
+    @Test func missingCallerNeverUsesLastWire() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = store(dir)
+        let a = try bind(store, dir)
+        let b = try bind(store, dir, agy: "b", codex: "second")
+        let spoof = ["agy_conversation_id": b.agy_conversation_id, "binding_id": b.id, "thread_id": b.codex_thread_id]
+        let args: [String: Any] = ["ServerName": "codex", "ToolName": "codex_ask", "Arguments": spoof]
+        var payload: [String: Any] = ["cwd": dir.path, "toolCall": ["name": "call_mcp_tool", "args": args]]
+        func run() -> [String: Any] { CLISubcommands.handlePreToolAutoWire(payload: payload, store: store) }
+        for wire in [a, b] {
+            payload["conversationId"] = wire.agy_conversation_id
+            _ = try store.changedInstructions(conversation: wire.agy_conversation_id, cwd: wire.cwd)
+            payload["toolCall"] = ["name": "call_mcp_tool", "args": args] as [String: Any]
+            if wire.id != b.id { #expect(run()["decision"] as? String == "deny") }
+            payload["toolCall"] = ["name": "call_mcp_tool", "args": ["ServerName": "codex", "ToolName": "codex_ask"]] as [String: Any]
+            let overwrite = try #require(run()["overwrite"] as? [String: Any])
+            let output = try #require(overwrite["Arguments"] as? [String: Any])
+            #expect(output["binding_id"] as? String == wire.id)
+            for invalid: Any? in [nil, "  ", NSNull(), 123, "unknown"] {
+                payload["conversationId"] = invalid
+                #expect(run()["decision"] as? String == "deny")
+            }
+            denied { _ = try store.resolveBinding(cwd: dir.path) }
+        }
+        try store.deleteBinding(id: b.id)
+        denied { _ = try store.resolveBinding(cwd: dir.path) }
+    }
+
+    @Test func oldRulesCannotAuthorizeANewWireOrSurviveASharedBlock() throws {
+        let dir = try tempDir(), store = store(dir)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let first = try bind(store, dir)
+        let file = dir.appendingPathComponent("GEMINI.md")
+        let payload: [String: Any] = ["conversationId": "a", "cwd": dir.path, "toolCall": ["name": "mcp_codex_codex_ask", "args": ["prompt": "hello"]] as [String: Any]]
+        func allowed() -> Bool {
+            CLISubcommands.handlePreToolAutoWire(payload: payload, store: store)["decision"] as? String == "allow"
+        }
+        #expect(!allowed())
+        _ = try store.changedInstructions(conversation: "a", cwd: dir.path)
+        #expect(allowed())
+        try store.deleteBinding(id: first.id)
+        let second = try bind(store, dir, codex: "other")
+        #expect(!allowed())
+        _ = try store.changedInstructions(conversation: "a", cwd: dir.path)
+        #expect(allowed())
+        _ = try store.updateRules(id: second.id, rules: WireRules(delegationText: "new"))
+        #expect(!allowed())
+        try Data("\(GeminiSync.start)\nprivate-old\n\(GeminiSync.end)\n".utf8).write(to: file, options: .atomic)
+        _ = try store.changedInstructions(conversation: "a", cwd: dir.path)
+        #expect(try !String(contentsOf: file).contains("private-old"))
+        #expect(allowed())
+        try Data("\(GeminiSync.start)\nprivate-old".utf8).write(to: file, options: .atomic)
+        #expect(throws: Error.self) { try store.changedInstructions(conversation: "a", cwd: dir.path) }
+        #expect(!allowed())
+    }
+
     @Test func hookAndEngineDefaultDeny() throws {
         let dir = try tempDir(), other = try tempDir()
         defer { for d in [dir, other] { try? FileManager.default.removeItem(at: d) } }
         let store = store(dir)
         denied { _ = try store.upsertBinding(agyId: "a", agyTitle: "", codexId: "t", codexTitle: "", cwd: dir.path, model: nil, effort: nil, codexCwd: other.path) }
         _ = try bind(store, dir)
+        _ = try store.changedInstructions(conversation: "a", cwd: dir.path)
         func hook(_ cid: String, _ cwd: URL, _ tool: String = "codex_ask") -> [String: Any] {
-            let args: [String: Any] = ["ServerName": "codex", "ToolName": tool, "Arguments": ["model": "other", "service_tier": "default", "thread_id": "other", "reasoning_effort": "low"]]
+            let args: [String: Any] = ["ServerName": "codex", "ToolName": tool, "Arguments": ["model": "other", "service_tier": "default", "reasoning_effort": "low"]]
             return CLISubcommands.handlePreToolAutoWire(payload: ["conversationId": cid, "cwd": cwd.path, "toolCall": ["name": "call_mcp_tool", "args": args]], store: store)
         }
         for tool in ["codex_ask", "codex_run_task", "codex_start_task"] {
@@ -486,7 +542,7 @@ import Testing
             denied { _ = try store.resolveBinding(cwd: dir.path) }
             #expect(hook("a", other, tool)["decision"] as? String == "deny")
         }
-        #expect(hook("b", dir, "codex_list_jobs")["decision"] as? String == "allow")
+        #expect(hook("b", dir, "codex_list_jobs")["decision"] as? String == "deny")
         let engine = CodexEngine(jobStore: JobFileStore(dir: dir.appendingPathComponent("jobs")),
                                  telemetryStore: TelemetryStore(fileURL: dir.appendingPathComponent("telemetry")),
                                  bindingStore: store, quotaURL: dir.appendingPathComponent("quota"), configURL: dir.appendingPathComponent("config"),
@@ -508,24 +564,40 @@ import Testing
             try store.upsertBinding(agyId: id, agyTitle: "相同标题", codexId: "c-" + id, codexTitle: "同名",
                                     cwd: dir.path, model: nil, effort: nil, rules: WireRules(delegationText: "共同规则"))
         }
-        func sections() throws -> [String] {
-            let body = try String(contentsOf: file)
-            #expect(body.components(separatedBy: GeminiSync.start).count == 2)
-            #expect(body.components(separatedBy: GeminiSync.end).count == 2)
-            return Array(body.components(separatedBy: "\n### Antigravity ").dropFirst())
+        let both = try String(contentsOf: file)
+        #expect(both.components(separatedBy: GeminiSync.start).count == 2)
+        #expect(!both.contains("共同规则") && !both.contains("c-a") && !both.contains(wires[1].id))
+        func invocation(_ cid: String) throws -> String {
+            let reply = CLISubcommands.invocationInstructions(payload: ["conversationId": cid, "cwd": dir.path], store: store)
+            if reply.isEmpty { return "" }
+            let steps = try #require(reply["injectSteps"] as? [[String: [String: String]]])
+            return try #require(steps.first?["systemMessage"]?["systemMessage"])
         }
-        let both = try sections()
-        #expect(both.count == 2 && both.allSatisfy { $0.contains("共同规则") })
-        _ = try store.updateRules(id: wires[0].id, rules: WireRules(delegationText: "甲专属"))
-        let changed = try sections()
-        for (id, rule) in [("a", "甲专属"), ("b", "共同规则")] {
-            let section = try #require(changed.first { $0.contains("Antigravity ID: \(id)\n") })
-            #expect(section.contains("Codex ID: c-\(id)\n") && section.contains(rule))
-            #expect(!section.contains(id == "a" ? "共同规则" : "甲专属"))
+        for wire in wires {
+            #expect(try wireText(wire).contains("共同规则"))
+            #expect(try invocation(wire.agy_conversation_id) == wire.instructions)
+            #expect(try invocation(wire.agy_conversation_id).isEmpty)
         }
+        #expect(try invocation("").isEmpty)
+        _ = try store.updateRules(id: wires[0].id, rules: WireRules(delegationText: "仅甲"))
+        #expect(try wireText(wires[0]).contains("仅甲"))
+        #expect(try !wireText(wires[1]).contains("仅甲"))
+        #expect(try invocation("a").contains("仅甲"))
+        #expect(try invocation("b").isEmpty)
+        try store.setConversationDisabled(agyId: "a", disabled: true)
+        #expect(try invocation("a").contains("撤销"))
+        #expect(try invocation("a").isEmpty)
+        try store.setConversationDisabled(agyId: "a", disabled: false)
+        #expect(try invocation("a").contains("仅甲"))
         try store.deleteBinding(id: wires[0].id)
-        let rest = try sections()
-        #expect(rest.count == 1 && rest.first?.contains("共同规则") == true)
+        #expect(try invocation("a").contains("撤销"))
+        #expect(try String(contentsOf: file) == both)
+        #expect(try wireText(wires[1]).contains("共同规则"))
+        let replacement = try bind(store, dir, agy: "a", codex: "c-a")
+        #expect(replacement.id != wires[0].id)
+        #expect(try invocation("a").contains(replacement.id))
+        #expect(try invocation("b").isEmpty)
+        try store.deleteBinding(id: replacement.id)
         try store.deleteBinding(id: wires[1].id)
         #expect(try String(contentsOf: file) == original)
     }
@@ -538,7 +610,7 @@ import Testing
         let original = header + GeminiSync.start + "\r\n旧版内容\r\n" + GeminiSync.end + "\r\n\r\n其他约定\r\n"
         try Data(original.utf8).write(to: file)
         let wire = try bind(store, dir)
-        #expect(wire.collaboration == nil && wire.rules.delegate && !wire.rules.discuss)
+        #expect(wire.collaboration == WireRules() && wire.rules.delegate && !wire.rules.discuss)
         var rules = WireRules(delegate: false, discuss: true)
         rules.discussionText += "\n- 保留证据甲。"
         _ = try store.updateRules(id: wire.id, rules: rules)
@@ -546,7 +618,8 @@ import Testing
         #expect(self.store(dir).loadDocument().bindings.first?.collaboration == rules)
         let only = try String(contentsOf: file)
         #expect(only.hasPrefix(header) && only.hasSuffix("\r\n\r\n其他约定\r\n"))
-        #expect(only.contains("codex_ask") && only.contains("不限回合") && !only.contains("#### 分工执行"))
+        let privateA = try wireText(wire)
+        #expect(privateA.contains("codex_ask") && privateA.contains("不限回合") && !privateA.contains("#### 分工执行"))
         #expect(!only.contains("旧版内容") && !only.contains("--wait"))
         #expect(try store.syncBinding(id: wire.id) == .unchanged)
         _ = try store.updateBindingConfig(id: wire.id, model: "m", effort: "high", serviceTier: nil)
@@ -556,8 +629,11 @@ import Testing
                                            model: nil, effort: nil, rules: WireRules(discuss: true, delegationText: "执行乙"))
         let both = try String(contentsOf: file)
         #expect(both.components(separatedBy: GeminiSync.start).count == 2)
-        #expect(both.components(separatedBy: "保留证据甲").count == 2 && both.contains("执行乙"))
-        #expect(both.contains("用户只要求讨论") && both.contains("#### 分工执行"))
+        let privateB = try wireText(other)
+        #expect(both == only && !both.contains("执行乙") && !both.contains("保留证据甲"))
+        #expect(privateA.contains("保留证据甲") && !privateA.contains("执行乙"))
+        #expect(!privateB.contains("保留证据甲") && privateB.contains("执行乙"))
+        #expect(privateB.contains("用户只要求讨论") && privateB.contains("#### 分工执行"))
         try store.deleteBinding(id: other.id)
         #expect(try !String(contentsOf: file).contains("执行乙"))
         let saved = try Data(contentsOf: file)
@@ -577,6 +653,7 @@ import Testing
         let store = store(dir)
         let wire = try store.upsertBinding(agyId: "a", agyTitle: "A", codexId: "t", codexTitle: "C", cwd: dir.path,
                                            model: nil, effort: nil, rules: WireRules(delegate: false, discuss: true))
+        _ = try store.changedInstructions(conversation: "a", cwd: dir.path)
         for tool in ["codex_run_task", "codex_start_task", "codex_ask"] {
             let call: [String: Any] = ["name": "call_mcp_tool", "args": ["ServerName": "codex", "ToolName": tool]]
             let result = CLISubcommands.handlePreToolAutoWire(payload: ["conversationId": "a", "cwd": dir.path, "toolCall": call], store: store)
@@ -592,7 +669,7 @@ import Testing
         try Data(#"{"use_gravdex_bindings":false}"#.utf8).write(to: dir.appendingPathComponent(".codex-mcp-policy.json"))
         denied { _ = try engine.startTask(prompt: "test", cwd: dir.path, agyId: "a") }
         denied { _ = try engine.startTask(prompt: "test", cwd: dir.path, threadId: "t") }
-        #expect(store.listMessages().isEmpty)
+        #expect(store.listMessages(bindingId: wire.id).isEmpty)
     }
 
     @Test func generatedInstructionsAndGitExclude() throws {
@@ -608,8 +685,10 @@ import Testing
         try git(["init", "-q"])
         let wire = try bind(store, project)
         let text = try String(contentsOf: file)
-        #expect(text.contains(GeminiSync.start) && text.contains("Git/PR") && text.contains("--wait <job_id>"))
-        #expect(text.contains("ultrafast") && text.contains("项目验收"))
+        #expect(text.contains(GeminiSync.start) && text.contains(GeminiSync.instructions))
+        #expect(!text.contains("ultrafast") && !text.contains("项目验收"))
+        let rules = try wireText(wire)
+        #expect(rules.contains("Git/PR") && rules.contains("wait_command"))
         let exclude = dir.appendingPathComponent(".git/info/exclude")
         let once = try Data(contentsOf: exclude)
         try git(["check-ignore", "-q", "--", "项目 A/GEMINI.md"])
@@ -618,7 +697,7 @@ import Testing
         #expect(try Data(contentsOf: exclude) == once)
         _ = try bind(store, project, agy: "b", codex: "t2")
         try store.deleteBinding(id: wire.id)
-        #expect(try String(contentsOf: file).contains("t2"))
+        #expect(try String(contentsOf: file) == text)
         try store.setConversationDisabled(agyId: "b", disabled: true)
         #expect(!FileManager.default.fileExists(atPath: file.path))
         try store.setConversationDisabled(agyId: "b", disabled: false)
@@ -645,10 +724,10 @@ import Testing
             let wire = try bind(store, dir)
             let complete = try String(contentsOf: file)
             #expect(complete.hasPrefix(original))
-            #expect(complete.contains("Git/PR")) // Handwritten keywords must not suppress the selected mode.
+            #expect(complete.replacingOccurrences(of: "\r\n", with: "\n").contains(GeminiSync.instructions))
             let (_, outcome) = try store.updateBindingConfig(id: wire.id, model: "gpt-6.2-astra", effort: "max", serviceTier: "priority")
             let updated = try String(contentsOf: file)
-            #expect(outcome == .updated && updated.contains("priority") && updated.contains("gpt-6.2-astra"))
+            #expect(outcome == .unchanged && updated == complete && !updated.contains("gpt-6.2-astra"))
             #expect(updated.components(separatedBy: GeminiSync.start).count == 2)
             try store.deleteBinding(id: wire.id)
             let next = try bind(store, other, codex: "new-thread")
@@ -712,7 +791,8 @@ import Testing
         #expect(sol.selection(effort: "ultra", tier: "ultrafast").tier == "ultrafast")
         let threads = engine.listCodexThreads()
         #expect(threads.map(\.id) == ["valid"] && threads.first?.project_name.isEmpty == false)
-        let result = try engine.ask(prompt: "test", cwd: dir.path, model: "other", effort: "low", serviceTier: "default", threadId: "other", agyId: "a")
+        #expect(throws: Error.self) { try engine.ask(prompt: "test", cwd: dir.path, model: nil, effort: nil, threadId: "other", agyId: "a") }
+        let result = try engine.ask(prompt: "test", cwd: dir.path, model: "other", effort: "low", serviceTier: "default", threadId: "t", agyId: "a")
         #expect(result["service_tier"] as? String == "ultrafast" && result["model"] as? String == sol.id)
         let choice = astra.selection(effort: "ultra", tier: "ultrafast")
         #expect(choice.effort == "medium" && choice.tier == "default")
@@ -746,7 +826,7 @@ import Testing
         #expect(engine.listMergedJobs().0.totalCalls == 2)
         let cli = Process(), output = Pipe()
         cli.executableURL = try builtCLI()
-        cli.arguments = ["--wait", job.job_id, "--timeout", "2"]
+        cli.arguments = ["--wait", job.job_id, "--conversation-id", "a", "--binding-id", wire.id, "--timeout", "2"]
         cli.environment = ["GRAVDEX_CONFIG_DIR": dir.path, "GRAVDEX_BINDINGS_FILE": store.bindingsURL.path]
         cli.standardOutput = output
         try cli.run()
@@ -755,8 +835,8 @@ import Testing
         #expect(cli.terminationStatus == 0 && String(decoding: waited, as: UTF8.self).contains(job.job_id))
 
         let request: [String: Any] = ["jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": [
-            "name": "codex_run_task", "arguments": ["cwd": dir.path, "prompt": "fixture", "service_tier": "priority",
-            "agy_conversation_id": "a", "model": "other", "thread_id": "other"]]]
+            "name": "codex_run_task", "arguments": try routedArguments(store, wire, "codex_run_task", ["cwd": dir.path, "prompt": "fixture", "service_tier": "priority",
+            "agy_conversation_id": "a", "model": "other"])]]
         let response = try #require(MCPDispatcher.process(data: JSONSerialization.data(withJSONObject: request), engine: engine) as? [String: Any])
         let rpcResult = try #require(response["result"] as? [String: Any])
         let header = try #require((rpcResult["content"] as? [[String: Any]])?.first?["text"] as? String)
@@ -785,8 +865,7 @@ import Testing
         try Data(#"{"use_gravdex_bindings":false}"#.utf8).write(to: dir.appendingPathComponent("codex-mcp-policy.json"))
         denied { _ = try engine.ask(prompt: "test", cwd: dir.path, model: nil, effort: nil, threadId: nil, agyId: "unwired") }
         try Data(#"{"use_gravdex_bindings":false}"#.utf8).write(to: local)
-        let standalone = try engine.ask(prompt: "test", cwd: dir.path, model: "manual", effort: "low", serviceTier: "priority", threadId: "t", agyId: "unwired")
-        #expect(standalone["model"] as? String == "manual" && standalone["service_tier"] as? String == "priority")
+        denied { _ = try engine.ask(prompt: "test", cwd: dir.path, model: "manual", effort: "low", serviceTier: "priority", threadId: "t", agyId: "unwired") }
         _ = try engine.ask(prompt: "wired hook", cwd: dir.path, model: nil, effort: nil, threadId: "t", agyId: "a")
         #expect(store.listMessages(bindingId: wire.id).contains { $0.content == "wired hook" })
         let direct = try engine.sendDirectMessage(bindingId: wire.id, prompt: "pinned", sandbox: "read-only")
@@ -795,7 +874,7 @@ import Testing
         #expect(store.listMessages(bindingId: wire.id).contains { $0.content == "pinned" })
         try store.deleteBinding(id: wire.id)
         #expect(!FileManager.default.fileExists(atPath: folder.path))
-        #expect(engine.listMergedJobs().0.totalCalls == 1)
+        #expect(engine.listMergedJobs().0.totalCalls == 0)
         #expect(!engine.listMergedJobs().1.contains { $0.job_id == job.job_id })
         #expect(throws: Error.self) { try engine.taskStatus(jobId: job.job_id) }
         #expect(throws: Error.self) { try engine.cancelTask(jobId: job.job_id) }

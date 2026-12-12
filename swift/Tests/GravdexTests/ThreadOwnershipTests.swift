@@ -58,7 +58,7 @@ struct ThreadOwnershipTests {
 
     private func engine(_ dir: URL, _ name: String, binary: String) -> CodexEngine {
         let store = BindingStore(bindingsURL: dir.appendingPathComponent(name + "-bindings"),
-                                 agySessionsURL: dir.appendingPathComponent("agy"), messagesURL: dir.appendingPathComponent("msg"),
+                                 agySessionsURL: dir.appendingPathComponent("agy"),
                                  runtimeCtxURL: dir.appendingPathComponent("ctx"), projectsDir: dir.appendingPathComponent("projects"),
                                  databaseURL: dir.appendingPathComponent("db"), annotationsDir: dir.appendingPathComponent("notes"), syncEnabled: false)
         return CodexEngine(jobStore: JobFileStore(dir: dir.appendingPathComponent("jobs")),
@@ -618,7 +618,7 @@ struct ThreadOwnershipTests {
         child.standardOutput = output
         child.standardError = FileHandle.nullDevice
         try child.run()
-        let args = ["cwd": dir.path, "agy_conversation_id": "a", "prompt": "fixture", "thread_id": "t", "binding_id": wire.id]
+        let args = try routedArguments(owner.bindingStore, wire, "codex_ask", ["prompt": "fixture"])
         var request = try JSONSerialization.data(withJSONObject: ["jsonrpc":"2.0","id":1,"method":"tools/call",
             "params":["name":"codex_ask","arguments":args] as [String:Any]])
         request.append(10)

@@ -26,7 +26,6 @@ import Testing
         BindingStore(
             bindingsURL: dir.appendingPathComponent("bindings.json"),
             agySessionsURL: dir.appendingPathComponent("sessions.json"),
-            messagesURL: dir.appendingPathComponent("messages"),
             runtimeCtxURL: dir.appendingPathComponent("ctx"),
             projectsDir: dir.appendingPathComponent("projects"),
             databaseURL: dir.appendingPathComponent("sessions.db"),

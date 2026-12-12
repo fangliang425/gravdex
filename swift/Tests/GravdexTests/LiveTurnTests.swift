@@ -86,7 +86,7 @@ struct LiveTurnTests {
         try Data(script.utf8).write(to: exe)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: exe.path)
         let bindings = BindingStore(bindingsURL: dir.appendingPathComponent("b"), agySessionsURL: dir.appendingPathComponent("a"),
-                                    messagesURL: dir.appendingPathComponent("messages"), runtimeCtxURL: dir.appendingPathComponent("r"),
+                                    runtimeCtxURL: dir.appendingPathComponent("r"),
                                     projectsDir: dir.appendingPathComponent("projects"), databaseURL: dir.appendingPathComponent("db"),
                                     annotationsDir: dir.appendingPathComponent("annotations"), syncEnabled: false)
         let wire = try bindings.upsertBinding(agyId: "a", agyTitle: "A", codexId: "t", codexTitle: "T",
@@ -102,10 +102,9 @@ struct LiveTurnTests {
         let port = server.boundPort
         let finish = dir.appendingPathComponent("finish")
         defer { try? Data().write(to: finish) }
+        let arguments = try routedArguments(bindings, wire, tool, ["prompt": scenario])
         let call = Task.detached {
-            try await Self.request(port: port, tool: tool, arguments: [
-                "cwd": dir.path, "agy_conversation_id": "a", "prompt": scenario, "thread_id": "t"
-            ])
+            try await Self.request(port: port, tool: tool, arguments: arguments)
         }
         for _ in 0..<500 where !FileManager.default.fileExists(atPath: dir.appendingPathComponent("started").path) {
             try await Task.sleep(nanoseconds: 10_000_000)
@@ -123,10 +122,10 @@ struct LiveTurnTests {
         defer { observer.shutdown() }
         #expect(initial.count == 1 && initial.first?.orbPhase == .thinking)
         #expect(engine.listActiveJobs().count == 1)
-        let status = try Self.result(await Self.request(port: port, tool: "codex_open_status"))["structuredContent"] as? [String: Any]
+        let status = try Self.result(await Self.request(port: port, tool: "codex_open_status", arguments: routedArguments(bindings, wire, "codex_open_status")))["structuredContent"] as? [String: Any]
         let tasks = status?["active_tasks"] as? [[String: Any]]
         #expect(tasks?.count == 1 && tasks?.first?["job_id"] as? String == initial.first?.job_id)
-        let jobs = try Self.result(await Self.request(port: port, tool: "codex_list_jobs"))["structuredContent"] as? [String: Any]
+        let jobs = try Self.result(await Self.request(port: port, tool: "codex_list_jobs", arguments: routedArguments(bindings, wire, "codex_list_jobs")))["structuredContent"] as? [String: Any]
         #expect(jobs?["running_count"] as? Int == 1)
         try await Task.sleep(nanoseconds: longRun ? 605_000_000_000 : 120_000_000)
         let later = engine.listMergedJobs().1
@@ -186,7 +185,7 @@ struct LiveTurnTests {
             let id = try #require(initial.first?.job_id)
             let files = JobFileStore(dir: dir.appendingPathComponent("jobs"), bindings: bindings)
             var reply = ""
-            let code = CLISubcommands.runWait(jobId: id, timeout: 1.5, store: files, output: { reply = $0 })
+            let code = CLISubcommands.runWait(jobId: id, timeout: 1.5, store: files, conversation: "a", binding: wire.id, output: { reply = $0 })
             #expect(code == 0 && reply.contains("最终答复 ✓"))
         }
         #expect(observer.listActiveJobs().isEmpty)

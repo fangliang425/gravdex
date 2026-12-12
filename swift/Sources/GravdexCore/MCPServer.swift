@@ -15,7 +15,23 @@ enum MCPDispatcher {
         "type": "number", "minimum": TurnTimeout.minimumSeconds, "maximum": TurnTimeout.maximumSeconds,
         "default": TurnTimeout.defaultSeconds, "description": "Seconds without Codex turn activity. Progress resets the idle timer."
     ]
-    static let toolsSchema: [[String: Any]] = [
+    static let toolsSchema: [[String: Any]] = definitions.map { definition in
+        guard let name = definition["name"] as? String, WireAccess.scoped.contains(name),
+              var input = definition["inputSchema"] as? [String: Any],
+              var properties = input["properties"] as? [String: Any] else { return definition }
+        var result = definition
+        for key in ["cwd", "thread_id", "agy_conversation_id", "binding_id", "wire_proof"] where properties[key] == nil {
+            properties[key] = ["type": "string", "description": "Supplied automatically by the Gravdex hook."]
+        }
+        input["properties"] = properties
+        if ReplyCard.tools.contains(name) {
+            result["_meta"] = ["ui": ["resourceUri": ReplyCard.uri]]
+        }
+        result["inputSchema"] = input
+        return result
+    }
+
+    private static let definitions: [[String: Any]] = [
         [
             "name": "codex_list_models",
             "description": "List available local OpenAI Codex models and configured defaults.",
@@ -64,7 +80,7 @@ enum MCPDispatcher {
         ],
         [
             "name": "codex_start_task",
-            "description": "Start a long-running local Codex task asynchronously. Returns job_id and a zero-polling native Swift wait_command (`Gravdex --wait <job_id>`).",
+            "description": "Start an asynchronous task. Use codex_wait_task for its reply card, or run the returned wait_command unchanged in the background and call codex_task_status once on completion.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -127,11 +143,11 @@ enum MCPDispatcher {
         ],
         [
             "name": "codex_manage_threads",
-            "description": "List, close, or reset persistent Codex threads (reset reloads ~/.codex/config.toml).",
+            "description": "List the persistent Codex thread for this connection. Manage ownership in Gravdex.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
-                    "action": ["type": "string", "enum": ["list", "close", "reset"]],
+                    "action": ["type": "string", "enum": ["list"]],
                     "thread_id": ["type": "string"],
                 ],
                 "required": ["action"],
@@ -241,7 +257,10 @@ enum MCPDispatcher {
         case "tools/list":
             return ok(["tools": toolsSchema])
         case "resources/list":
-            return ok(["resources": []])
+            return ok(["resources": [["uri": ReplyCard.uri, "mimeType": ReplyCard.mime, "name": "Codex reply"]]])
+        case "resources/read":
+            guard params["uri"] as? String == ReplyCard.uri else { return err(-32002, "Resource not found") }
+            return ok(["contents": [["uri": ReplyCard.uri, "mimeType": ReplyCard.mime, "text": ReplyCard.html]]])
         case "tools/call":
             let name = (params["name"] as? String) ?? ""
             let args = (params["arguments"] as? [String: Any]) ?? [:]
@@ -291,6 +310,20 @@ enum MCPDispatcher {
         for key in ["sandbox", "agy_conversation_id", "thread_id", "cwd", "binding_id"] where args[key] != nil {
             _ = try reqStr(key)
         }
+        let scope = try WireAccess.verified(tool: name, args: args, store: engine.bindingStore)
+        func currentWire() throws -> SessionBinding {
+            guard let current = try engine.bindingStore.resolveBinding(agyId: scope.agy_conversation_id, cwd: scope.cwd),
+                  scope.sameConnection(as: current), scope.rules == current.rules else { throw POSIXError(.EACCES) }
+            return scope
+        }
+        func owned(_ job: JobRecord) throws -> JobRecord {
+            let wire = try currentWire()
+            guard wire.owns(job) else { throw POSIXError(.EACCES) }
+            return job
+        }
+        if name == "codex_wait_task" || name == "codex_cancel_task" {
+            _ = try owned(engine.taskStatus(jobId: reqStr("job_id")))
+        }
         switch name {
         case "codex_list_models":
             let res = try engine.listModels()
@@ -307,6 +340,7 @@ enum MCPDispatcher {
                 agyId: args["agy_conversation_id"] as? String,
                 timeoutSec: turnTimeout(), expectedWire: args["binding_id"] as? String
             )
+            guard try currentWire().codex_thread_id == res["thread_id"] as? String else { throw POSIXError(.EACCES) }
             return ("\(formatHeader(res))\n\((res["text"] as? String) ?? "")", res)
 
         case "codex_run_task":
@@ -321,6 +355,7 @@ enum MCPDispatcher {
                 timeoutSec: turnTimeout(),
                 agyId: args["agy_conversation_id"] as? String, expectedWire: args["binding_id"] as? String
             )
+            guard try currentWire().codex_thread_id == res.dict["thread_id"] as? String else { throw POSIXError(.EACCES) }
             return ("\(formatHeader(res.dict))\n\(res.text)", res.dict)
 
         case "codex_start_task":
@@ -339,21 +374,21 @@ enum MCPDispatcher {
             return ("\(formatHeader(d))\n\(jsonText(d))", d)
 
         case "codex_task_status":
-            let job = try engine.taskStatus(jobId: try reqStr("job_id"))
+            let job = try owned(engine.taskStatus(jobId: reqStr("job_id")))
             let d = job.toDict()
             return ("\(formatHeader(d))\n\(jsonText(d))", d)
 
         case "codex_wait_task":
-            let job = try engine.waitTask(
+            let job = try owned(engine.waitTask(
                 jobId: try reqStr("job_id"),
                 maxWaitSec: clampedTimeout("max_wait_sec", fallback: 120, min: 1, max: 300)
-            )
+            ))
             let d = job.toDict()
             return ("\(formatHeader(d))\n\(jsonText(d))", d)
 
         case "codex_list_jobs":
             let limit = max(1, min(100, (args["limit"] as? Int) ?? 20))
-            let (_, jobs) = engine.listMergedJobs(limit: limit)
+            let (_, jobs) = try engine.scopedJobs(for: currentWire(), limit: limit)
             let running = jobs.filter { $0.status == "running" }.count
             let out: [String: Any] = [
                 "count": jobs.count,
@@ -364,16 +399,20 @@ enum MCPDispatcher {
             return ("[Gravdex Jobs | Total: \(jobs.count) | Running: \(running)]\n\(jsonText(out))", out)
 
         case "codex_cancel_task":
-            let job = try engine.cancelTask(jobId: try reqStr("job_id"))
+            let job = try owned(engine.cancelTask(jobId: reqStr("job_id"), expectedWire: currentWire().id))
             let d = job.toDict()
             return ("[Gravdex Cancelled | Job: \(job.job_id)]\n\(jsonText(d))", d)
 
         case "codex_manage_threads":
-            let res = try engine.manageThreads(action: try reqStr("action"), threadId: args["thread_id"] as? String)
+            let wire = try currentWire()
+            guard try reqStr("action") == "list" else { throw POSIXError(.EACCES) }
+            let all = try engine.manageThreads(action: "list")["threads"] as? [[String: Any]] ?? []
+            let threads = all.filter { $0["thread_id"] as? String == wire.codex_thread_id }
+            let res: [String: Any] = ["action": "list", "count": threads.count, "threads": threads]
             return ("[Gravdex Threads]\n\(jsonText(res))", res)
 
         case "codex_open_monitor":
-            let (stats, jobs) = engine.listMergedJobs(limit: max(1, min(100, (args["limit"] as? Int) ?? 20)))
+            let (stats, jobs) = try engine.scopedJobs(for: currentWire(), limit: max(1, min(100, (args["limit"] as? Int) ?? 20)))
             let counters: [String: Any] = [
                 "today_calls": stats.todayCalls, "total_calls": stats.totalCalls, "success_count": stats.successCount,
                 "failed_count": stats.failedCount, "avg_duration_ms": stats.avgDurationMs, "p95_duration_ms": stats.p95DurationMs,
@@ -388,15 +427,17 @@ enum MCPDispatcher {
             return (jsonText(out), out)
         case "codex_open_status":
             let rt = engine.buildRuntimeSnapshot()
-            let bindings = try JSONEncoder().encode(engine.bindingStore.loadDocument().bindings)
+            let wire = try currentWire()
+            let bindings = try JSONEncoder().encode([wire])
+            let tasks = engine.listActiveJobs().filter(wire.owns)
+            let owners = Set(tasks.map(\.job_id))
             let out: [String: Any] = ["codex_state": rt.codexState, "pid": rt.appPid,
-                "active_writers": rt.activeWriters.map { ["cwd": $0.cwd, "owner_id": $0.ownerId] },
-                "active_tasks": engine.listActiveJobs().map { $0.toDict() },
+                "active_writers": rt.activeWriters.filter { owners.contains($0.ownerId) }.map { ["cwd": $0.cwd, "owner_id": $0.ownerId] },
+                "active_tasks": tasks.map { $0.toDict() },
                 "bindings": try JSONSerialization.jsonObject(with: bindings)]
             return (jsonText(out), out)
         case "codex_open_live_app":
             DispatchQueue.main.async { onBringWindowToFront?() }
-            let (_, jobs) = engine.listMergedJobs(limit: 20)
             let rt = engine.buildRuntimeSnapshot()
             let out: [String: Any] = [
                 "app": GravdexMeta.appName,
@@ -404,8 +445,6 @@ enum MCPDispatcher {
                 "mcp_endpoint": rt.mcpEndpoint,
                 "pid": rt.appPid,
                 "rss_mb": rt.appRssMb,
-                "running_count": jobs.filter { $0.status == "running" }.count,
-                "total_jobs": jobs.count,
             ]
             return ("[Gravdex Native App | MCP: \(rt.mcpEndpoint) | PID: \(rt.appPid)]\n\(jsonText(out))", out)
 

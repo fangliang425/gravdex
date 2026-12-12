@@ -40,11 +40,11 @@
 
 ## 核心特性
 
-- **100% 纯 Swift 原生单进程（约 5 MB）** — 零 Python、零 Node.js、零 Electron / WebView、零第三方依赖。单一 `Gravdex.app` 集成了 SwiftUI + Metal 控制台、顶部菜单栏弹窗、内置 MCP Streamable HTTP 服务端（`http://127.0.0.1:18923/mcp`）以及 `<8 ms` 极速原生 CLI 子命令。
+- **原生 Swift 应用**。`Gravdex.app` 包含常驻的 SwiftUI、Metal、MCP 服务和轻量的 `GravdexHook`，无需额外的 Python、Node 或 Electron 运行环境。
 - **可视化 1 对 1 同项目连线与默认拒绝护栏** — 左侧直接只读扫描本机 Antigravity SQLite（WAL 安全）项目会话，右侧拉取官方 Codex `thread/list` 线程。选好两端后，确认协作方式即可连线。跨进程 `flock` 强保证双向 1 对 1 唯一性，未连线或跨项目的会话默认拒绝（Fail-Closed）调用 Codex。
 - **项目级 `GEMINI.md` 幂等自动同步** — 建立连线后自动在目标项目维护 `<!-- GRAVDEX:AUTO-WIRE:START -->` 标记块（100% 保留手写规则，自动将未跟踪的 `GEMINI.md` 写入 `.git/info/exclude`，兼容普通仓库与 Git worktree），断开最后一条连线时自动干净清理。
 - **单连线热切换模型、思考强度与速度档位** — 动态读取官方 Codex `model/list`（`serviceTiers` + `supportedReasoningEfforts`），每条连线独立选择模型、思考强度（`low`–`ultra`）与速度档位（`标准` / `Fast` / `Ultrafast`），无需重启 `codex app-server` 即刻生效。
-- **零轮询内核级 `kqueue` 任务唤醒** — 异步任务（`codex_start_task`）返回原生阻塞命令 `Gravdex --wait <job_id>`，基于 macOS 内核 `kqueue`（`EVFILT_VNODE`）监听磁盘状态，任务完成 `~0.11 ms` 触发唤醒（CLI 端到端 `1.7 ms`），彻底告别定时轮询与主模型 Token 浪费。
+- **免轮询等待**。`codex_wait_task` 直接返回结果。需要后台等待时，原样执行 `codex_start_task` 返回的 `wait_command`，通过 macOS `kqueue` 等待本连线的任务文件。
 - **实时中英文双语切换（`EN / 中文`）** — 首次启动自动跟随 macOS 系统语言，支持在主窗口顶栏、菜单栏弹窗或应用菜单一键实时切换简体中文 / English，同步刷新全部标签页、配额文案、菜单栏、退出弹窗与系统通知，无需重启。
 - **纯官方协议直连 · 本地安全加固** — 100% 通过本机官方 `codex app-server --stdio` 通信，零逆向、零 Cookie 抓取、零第三方反代；HTTP 服务端仅监听 `127.0.0.1`，内置 `Host` / `Origin` DNS 重绑定防护与敏感密钥自动脱敏。
 
@@ -104,10 +104,10 @@ flowchart LR
     subgraph AGY["Google Antigravity"]
         ORCH["Planner / Executor<br/>读取 GEMINI.md 与 Rule"]
         HOOK["生命周期 Hook<br/>--hook-sync · --hook-no-poll"]
-        WAIT["后台阻塞唤醒器<br/>Gravdex --wait &lt;job_id&gt;"]
+        WAIT["后台等待器<br/>wait_command"]
     end
 
-    subgraph GRAVDEX["Gravdex.app（纯 Swift 单二进制 · ~5 MB）"]
+    subgraph GRAVDEX["Gravdex.app（原生 Swift 服务和 Hook）"]
         UI["SwiftUI + Metal 桌面控制台<br/>菜单栏 · 4 标签页 · 3D 粒子球"]
         MCP["内置 MCP Streamable HTTP<br/>127.0.0.1:18923/mcp"]
         CORE["GravdexCore 引擎<br/>SQLite WAL · kqueue · flock · GitAudit"]
@@ -154,7 +154,7 @@ flowchart LR
 
 暂停会保留记录。点击断开后，弹窗会显示将删除的目录。取消会保留连线和数据。确认后永久删除整个编号目录，包括手动放进去的文件。正在执行的任务不会自动停止。重连会生成新编号。Codex 和 Antigravity 的原始会话不受影响。
 
-本机 `~/.gemini/config/` 保存跨项目路由索引、会话列表缓存和全局偏好。索引中仅保留活动连线的路径、编号、两端 ID、启用状态和校验值。断开后移除对应条目。项目的 `GEMINI.md` 按现有机制同步协作规则。未使用连线的独立任务仍使用全局任务和统计目录。
+本机 `~/.gemini/config/` 保存路由索引、会话列表缓存、全局偏好、Hook 签名密钥以及用于避免重复注入的摘要。路由索引只记录连线、项目、端点、启用状态和校验值。每条连线的 `rules.md` 是规则的可读副本。请在 Gravdex 编辑，服务按校验通过的 `binding.json` 执行。
 
 ---
 
@@ -188,16 +188,16 @@ open /Applications/Gravdex.app
 {
   "mcpServers": {
     "codex": {
-      "url": "http://127.0.0.1:18923/mcp",
+      "serverUrl": "http://127.0.0.1:18923/mcp",
       "enabled": true
     }
   }
 }
 ```
 
-> **Stdio 兼容模式**：如果你的 MCP 客户端暂不支持 Streamable HTTP，可将命令指向 `"/Applications/Gravdex.app/Contents/MacOS/Gravdex"` 并传入参数 `["--mcp-stdio"]`。
+> **Stdio 传输**：如果你的 MCP 客户端暂不支持 Streamable HTTP，可将命令指向 `"/Applications/Gravdex.app/Contents/MacOS/Gravdex"` 并传入参数 `["--mcp-stdio"]`。
 
-### 4. 配置生命周期 Hook 与编排规范（推荐）
+### 4. 配置必需的生命周期 Hook 和可选的编排规则
 
 将仓库内置的模板复制或合并到 `~/.gemini/config/`：
 
@@ -218,7 +218,15 @@ open /Applications/Gravdex.app
 - **对抗式讨论**仅在问题复杂或用户明确要求时使用 `codex_ask`。双方针对关键假设交换反例和证据，不限回合。遇到僵局时确定验证条件或询问缺失的决策。单选时禁止派工，直发也只读。
 - **双选**时，必要的讨论先达成共识，再按用户授权派工。用户只要求讨论时，交付方案即止。
 
-在画布底部或右侧对话顶部可重新编辑规则。旧连线沿用分工执行。每个项目的 `GEMINI.md` 只维护一个由 `<!-- GRAVDEX:AUTO-WIRE:START -->` 和 `<!-- GRAVDEX:AUTO-WIRE:END -->` 包围的区块。每条启用的连线各占一个小节，包含双方 ID、模型设置和本条连线自己的规则。即使两条规则相同，也各自保留一份。修改或断开其中一条不影响另一条。标记损坏时停止同步，修好后点击画布底部的 GEMINI.md 按钮重试。
+在画布底部或对话顶部编辑规则。每个项目的 `GEMINI.md` 只保留一个公共说明区块，不列出连线、会话 ID 或各自的规则。保留用户手写内容。自动标记损坏时暂停调用，修复后点击画布底部的 GEMINI.md 按钮。
+
+用 [hooks.json](./examples/hooks.json) 配置 `SessionStart`、`PreInvocation` 和 `PreToolUse`。每次模型调用前，按 Antigravity 提供的 `conversationId` 和项目匹配连线，只注入本会话的新规则。工具调用前检查规则版本并签名，MCP 再核对签名、工具参数、双方 ID 和任务归属。缺少 ID、身份冲突、暂停或中途换线时拒绝调用。HTTP 和 stdio 共用这些检查。旧的无身份等待命令和全局消息记录不再使用。
+
+### 在 Antigravity 里看 Codex 回复
+
+支持 [MCP Apps](https://antigravity.google/docs/mcp-apps/) 的 Antigravity App 2.34.0 及以上版本，可以在当前对话中显示 `codex_ask`、`codex_run_task`、`codex_wait_task` 和 `codex_task_status` 的回复卡片。卡片只渲染本次工具结果。后台任务用等待工具接回结果，或在 `wait_command` 完成后调用一次状态工具。不要定时轮询。CLI 和 IDE 通过文本工具结果接收回复。
+
+Gravdex 无法代替 Codex 在空闲的 Antigravity 会话中主动发言。断开会删除 Gravdex 连线目录，已写进客户端会话的历史仍由客户端管理。共享项目内具有本机文件读取权限的进程可以读取文件，连线校验只约束 Gravdex 的路由和工具。
 
 点击右上角「对话」或按 ⇧⌘D 展开或收起右栏。上翻时不会因收到回复而跳走，点「回到最新」恢复跟随。
 
@@ -231,8 +239,8 @@ open /Applications/Gravdex.app
 | 命令 | 说明 |
 | :--- | :--- |
 | `Gravdex`（无参数） | 启动桌面控制台 + 顶部菜单栏 + 内置 MCP HTTP 服务端（单实例防重） |
-| `Gravdex --wait <job_id> [--timeout SEC]` | 零轮询 `kqueue` 阻塞等待器，任务结束立即输出最终 JSON 并退出 |
-| `Gravdex --hook-sync` | Antigravity `SessionStart` / `PreInvocation` / `PreToolUse` 自动连线与默认拒绝 Hook |
+| `Gravdex --wait <job_id> --conversation-id ID --binding-id ID [--timeout SEC]` | 等待当前连线的任务，完成后输出 JSON |
+| `GravdexHook` 和 `Gravdex --hook-sync` | 前者处理每轮规则和调用校验，后者在会话启动时同步列表 |
 | `Gravdex --hook-no-poll` | Antigravity `PreToolUse` 护栏，物理拦截针对 Codex 任务的 `schedule` 轮询 |
 | `Gravdex --doctor` | 检查本机 Codex 二进制、认证模式、配置目录与常驻服务健康状态 |
 | `Gravdex --mcp-stdio` | 可选的 MCP JSON-RPC 2.0 Stdio 模式 |
@@ -247,12 +255,12 @@ open /Applications/Gravdex.app
 | `codex_list_models` | 列出本机官方 Codex 可用模型、推理等级与速度档位 |
 | `codex_ask` | 只读技术咨询、架构二审、根因分析与代码评审 |
 | `codex_run_task` | 在指定 `cwd` 同步执行编码/评审任务，返回 `changed_files` 与 `diff_stat` |
-| `codex_start_task` | 后台启动长耗时异步任务，返回 `job_id` 与原生 `Gravdex --wait <job_id>` |
+| `codex_start_task` | 后台启动任务，返回 `job_id` 和 `wait_command` |
 | `codex_task_status` | 查询异步任务的实时阶段、步骤、耗时与最终结果 |
 | `codex_wait_task` | 进程内阻塞等待异步任务完成（零轮询） |
 | `codex_list_jobs` | 列出运行中及近期持久化的 Codex 任务 |
 | `codex_cancel_task` | 中断运行中的异步任务并释放工作区写锁 |
-| `codex_manage_threads` | 查看、关闭或重置常驻 `codex app-server` 线程 |
+| `codex_manage_threads` | 仅列出当前连线的常驻线程。断开和释放在 Gravdex 中处理 |
 | `codex_open_live_app` | 将 Gravdex 原生窗口前置显示并返回运行状态 |
 | `codex_open_monitor` | 返回遥测统计、近 7 天趋势、模型分布与官方额度缓存 |
 | `codex_open_status` | 返回当前 Codex 引擎状态、工作区写锁、在途任务与活跃连线 |

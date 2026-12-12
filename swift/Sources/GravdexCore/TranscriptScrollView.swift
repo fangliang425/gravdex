@@ -108,15 +108,17 @@ final class TranscriptScrollView: NSScrollView, NSTableViewDataSource, NSTableVi
                    jump: Int, position: @escaping (Bool) -> Void, copied: @escaping () -> Void) {
         onPosition = position
         self.copied = copied
-        let restyle = self.palette != palette || self.language != language
+        let themeChanged = self.palette != palette
+        let languageChanged = self.language != language
         self.palette = palette
         self.language = language
-        if restyle {
+        if themeChanged || languageChanged {
             // Neither color nor the localized header affects body layout.
             // Keep the current selection and let recycled cells pick up the new theme.
             table.enumerateAvailableRowViews { rowView, index in
                 guard self.rows.indices.contains(index), let cell = rowView.view(atColumn: 0) as? MessageCell else { return }
-                cell.restyle(self.rows[index], palette: palette, language: language)
+                cell.restyle(self.rows[index], palette: palette, language: language,
+                             themeChanged: themeChanged, languageChanged: languageChanged)
             }
         }
         if self.revision != revision {
@@ -178,6 +180,9 @@ final class TranscriptScrollView: NSScrollView, NSTableViewDataSource, NSTableVi
             let cache = Dictionary(grouping: old, by: { $0.message.id })
             var ready: [TranscriptRow] = []
             ready.reserveCapacity(items.count)
+            // Keep time to the first screen short, then double the batch.
+            // Copying every prefix at a fixed interval is quadratic on long histories.
+            var nextUpdate = 5
             for (index, message) in items.reversed().enumerated() {
                 guard !Task.isCancelled else { return }
                 if let hit = cache[message.id], hit.first?.message == message {
@@ -188,8 +193,9 @@ final class TranscriptScrollView: NSScrollView, NSTableViewDataSource, NSTableVi
                 }
                 // Present the newest screen first. Backfill long histories without
                 // making the user wait for the first message in the archive.
-                if old.isEmpty && (index == 4 || (index + 1).isMultiple(of: 80)) && index + 1 < items.count {
+                if old.isEmpty && index + 1 == nextUpdate && nextUpdate < items.count {
                     await self?.present(Array(ready.reversed()), partial: true)
+                    nextUpdate = max(80, nextUpdate * 2)
                 }
             }
             await self?.present(Array(ready.reversed()), partial: false)
@@ -333,34 +339,48 @@ private final class MessageCell: NSTableCellView {
         body.setSelectedRange(NSRange(location: 0, length: 0))
         content = row.message.content
         self.copied = copied
-        restyle(row, palette: palette, language: language)
-    }
-
-    func restyle(_ row: TranscriptRow, palette: GravdexPalette, language: AppLanguage) {
-        let msg = row.message
         for item in [marker, sender, copyButton, detail] { item.isHidden = row.start != 0 }
         line.isHidden = !row.last
-        func t(_ zh: String, _ en: String) -> String { GravdexL10n.text(zh, en, lang: language) }
+        restyle(row, palette: palette, language: language)
+        needsLayout = true
+    }
+
+    func restyle(_ row: TranscriptRow, palette: GravdexPalette, language: AppLanguage,
+                 themeChanged: Bool = true, languageChanged: Bool = true) {
+        let msg = row.message
         let direct = msg.direction == "user_to_codex", reply = msg.direction == "codex_to_agy"
-        let tint = NSColor(direct ? palette.purple : (reply ? palette.ok : palette.accent))
-        sender.stringValue = direct ? t("你 → Codex", "You → Codex") : (reply ? "Codex" : "Antigravity")
-        sender.textColor = tint
-        marker.layer?.backgroundColor = tint.cgColor
-        line.layer?.backgroundColor = NSColor(palette.border).cgColor
+        if themeChanged {
+            body.textColor = NSColor(palette.text)
+            if row.last { line.layer?.backgroundColor = NSColor(palette.border).cgColor }
+            if row.start == 0 {
+                let tint = NSColor(direct ? palette.purple : (reply ? palette.ok : palette.accent))
+                sender.textColor = tint
+                marker.layer?.backgroundColor = tint.cgColor
+                detail.textColor = NSColor(msg.status == "failed" ? palette.err : (msg.status == "needs_input" ? palette.warn : palette.subtle))
+                copyButton.contentTintColor = NSColor(palette.muted)
+            }
+        }
+        guard languageChanged, row.start == 0 else { return }
+        func t(_ zh: String, _ en: String) -> String { GravdexL10n.text(zh, en, lang: language) }
+        let label = direct ? t("你 → Codex", "You → Codex") : (reply ? "Codex" : "Antigravity")
+        if sender.stringValue != label {
+            sender.stringValue = label
+            needsLayout = true
+        }
         var metadata: [String] = []
         if msg.status == "needs_input" { metadata.append(t("待确认", "Needs input")) }
         if msg.status == "failed" { metadata.append(t("失败", "Failed")) }
         if let files = msg.changed_files_count, files > 0 { metadata.append(t("\(files) 个文件", "\(files) files")) }
         if let ms = msg.duration_ms, ms > 0 { metadata.append(GravdexFmt.duration(ms)) }
         metadata.append(GravdexFmt.clockTime(msg.ts))
-        detail.stringValue = metadata.joined(separator: "  ·  ")
-        detail.toolTip = detail.stringValue
-        detail.textColor = NSColor(msg.status == "failed" ? palette.err : (msg.status == "needs_input" ? palette.warn : palette.subtle))
-        copyButton.contentTintColor = NSColor(palette.muted)
-        copyButton.toolTip = t("复制消息", "Copy message")
-        copyButton.setAccessibilityLabel(t("复制消息", "Copy message"))
-        body.textColor = NSColor(palette.text)
-        needsLayout = true
+        let value = metadata.joined(separator: "  ·  ")
+        if detail.stringValue != value {
+            detail.stringValue = value
+            detail.toolTip = value
+        }
+        let title = t("复制消息", "Copy message")
+        copyButton.toolTip = title
+        copyButton.setAccessibilityLabel(title)
     }
 
     @objc private func copyText() {

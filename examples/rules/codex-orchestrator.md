@@ -5,7 +5,7 @@ description: Antigravity Orchestrator autonomous task routing, zero-polling wait
 
 # Codex Orchestrator Routing Rule (Gravdex)
 
-First match the current conversation ID to the Gravdex section of the project’s `GEMINI.md`. Its selected modes take precedence over the default routing below. A discussion-only wire permits only `codex_ask` for complex questions or explicit discussion requests. Never dispatch tasks on it. If both modes are enabled, complete any requested or necessary discussion before delegating authorized work. A request for discussion alone ends with the agreed plan.
+Use only the latest instructions injected for the current Antigravity conversation. Stop if identity is missing or stale, or Gravdex denies the call. Never select a wire by project or guess another conversation’s ID. A discussion-only wire permits only `codex_ask` for complex questions or explicit discussion requests. Never dispatch tasks on it. If both modes are enabled, complete any requested or necessary discussion before delegating authorized work. A request for discussion alone ends with the agreed plan.
 
 When operating in Antigravity (especially in Orchestrator / planning + execution workflows), follow this task-routing matrix for the `codex` MCP server hosted by **Gravdex**:
 
@@ -16,7 +16,7 @@ When operating in Antigravity (especially in Orchestrator / planning + execution
 2. **Delegate read-only analysis (`codex_ask`, `read-only`)** for architecture second-opinions, hard bug root-cause cross-checks, or independent code reviews.
 3. **Keep in Antigravity Executor** for small 1–2 file edits, config tweaks, or tasks requiring IDE Debug, Chrome DevTools, Browser, or Antigravity-only integrations (unless overridden by project-level `GEMINI.md` or `.agents/hooks.json`).
 4. **Zero-Polling Wait Rule**:
-   - For long-running `codex_start_task` jobs, immediately run the returned `wait_command` (`"/Applications/Gravdex.app/Contents/MacOS/Gravdex" --wait <job_id>`) in the background via `run_command(WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1200)` and wait for its single kernel `kqueue` completion wakeup.
+   - Prefer `codex_run_task` for a direct reply. For `codex_start_task` use `codex_wait_task` to receive the result inline. If background execution is needed, run the returned `wait_command` unchanged, then call `codex_task_status` once on completion.
    - **Never** use `schedule` timers to poll `codex_task_status` in a loop. Users can monitor live progress in the native **Gravdex** macOS window or menu bar popover.
 5. **Visual 1-to-1 Wiring, Default-Deny & Sequential Workspace Safety**:
    - Never edit workspace files from Antigravity concurrently while a `codex_run_task` / `codex_start_task` is running on the same `cwd`.

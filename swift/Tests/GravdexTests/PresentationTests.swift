@@ -210,7 +210,7 @@ import Testing
         defer { try? FileManager.default.removeItem(at: dir) }
         let sessions = dir.appendingPathComponent("sessions.json")
         let store = BindingStore(bindingsURL: dir.appendingPathComponent("bindings.json"), agySessionsURL: sessions,
-                                 messagesURL: dir.appendingPathComponent("messages"), runtimeCtxURL: dir.appendingPathComponent("ctx"),
+                                 runtimeCtxURL: dir.appendingPathComponent("ctx"),
                                  projectsDir: dir.appendingPathComponent("projects"), databaseURL: dir.appendingPathComponent("agy.db"), annotationsDir: dir.appendingPathComponent("annotations"))
         let project = "sample-workspace"
         let rows = [("project", project), ("blank", ""), ("custom", "独立会话"), ("unwired", project)]
@@ -254,7 +254,7 @@ import Testing
     }
 
     @MainActor private func isolatedModel(in dir: URL, language: AppLanguage = .zh) -> (GravdexViewModel, BindingStore) {
-        let bindings = BindingStore(bindingsURL: dir.appendingPathComponent("b"), agySessionsURL: dir.appendingPathComponent("a"), messagesURL: dir.appendingPathComponent("m"), runtimeCtxURL: dir.appendingPathComponent("r"), projectsDir: dir, databaseURL: dir.appendingPathComponent("agy.db"), annotationsDir: dir.appendingPathComponent("annotations"), languageProvider: { language })
+        let bindings = BindingStore(bindingsURL: dir.appendingPathComponent("b"), agySessionsURL: dir.appendingPathComponent("a"), runtimeCtxURL: dir.appendingPathComponent("r"), projectsDir: dir, databaseURL: dir.appendingPathComponent("agy.db"), annotationsDir: dir.appendingPathComponent("annotations"), languageProvider: { language })
         let engine = CodexEngine(jobStore: JobFileStore(dir: dir), telemetryStore: TelemetryStore(fileURL: dir.appendingPathComponent("t")), bindingStore: bindings, quotaURL: dir.appendingPathComponent("q"), configURL: dir.appendingPathComponent("c"), binaryLookup: { nil })
         return (GravdexViewModel(engine: engine, language: language), bindings)
     }

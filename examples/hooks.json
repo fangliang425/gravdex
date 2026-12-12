@@ -10,17 +10,17 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "\"/Applications/Gravdex.app/Contents/MacOS/Gravdex\" --hook-sync",
+        "command": "\"/Applications/Gravdex.app/Contents/MacOS/GravdexHook\"",
         "timeout": 5
       }
     ],
     "PreToolUse": [
       {
-        "matcher": "call_mcp_tool",
+        "matcher": "call_mcp_tool|mcp_codex_.*",
         "hooks": [
           {
             "type": "command",
-            "command": "\"/Applications/Gravdex.app/Contents/MacOS/Gravdex\" --hook-sync",
+            "command": "\"/Applications/Gravdex.app/Contents/MacOS/GravdexHook\"",
             "timeout": 5
           }
         ]

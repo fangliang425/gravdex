@@ -51,7 +51,7 @@ final class LifecycleTests: TestCase {
         """#
         try Data(program.utf8).write(to: stub)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stub.path)
-        let bindings = BindingStore(bindingsURL: dir.appendingPathComponent("b"), agySessionsURL: dir.appendingPathComponent("a"), messagesURL: dir.appendingPathComponent("m"), runtimeCtxURL: dir.appendingPathComponent("r"), projectsDir: dir, databaseURL: dir.appendingPathComponent("agy.db"), annotationsDir: dir.appendingPathComponent("annotations"))
+        let bindings = BindingStore(bindingsURL: dir.appendingPathComponent("b"), agySessionsURL: dir.appendingPathComponent("a"), runtimeCtxURL: dir.appendingPathComponent("r"), projectsDir: dir, databaseURL: dir.appendingPathComponent("agy.db"), annotationsDir: dir.appendingPathComponent("annotations"))
         _ = try bindings.upsertBinding(agyId: "a", agyTitle: "", codexId: "thread", codexTitle: "", cwd: dir.path, model: nil, effort: nil)
         let jobs = JobFileStore(dir: dir.appendingPathComponent("jobs"))
         let engine = CodexEngine(jobStore: jobs, telemetryStore: TelemetryStore(fileURL: dir.appendingPathComponent("t")), bindingStore: bindings, quotaURL: dir.appendingPathComponent("q"), configURL: dir.appendingPathComponent("defaults"), binaryLookup: { stub.path })
@@ -64,7 +64,7 @@ final class LifecycleTests: TestCase {
             }
         }
         func start() throws -> JobRecord {
-            let job = try engine.startTask(prompt: "fixture", cwd: dir.path, model: nil, effort: nil, threadId: nil)
+            let job = try engine.startTask(prompt: "fixture", cwd: dir.path, model: nil, effort: nil, threadId: nil, agyId: "a")
             try until { try engine.taskStatus(jobId: job.job_id).turn_id != nil }
             return job
         }
@@ -75,7 +75,7 @@ final class LifecycleTests: TestCase {
                                 binaryLookup: { nil })
         defer { other.shutdown() }
         do {
-            _ = try other.startTask(prompt: "second writer", cwd: dir.path)
+            _ = try other.startTask(prompt: "second writer", cwd: dir.path, agyId: "a")
             try check(false, "another engine acquired the workspace")
         } catch {
             try check((error as NSError).code == 409, "the workspace writer lock must span processes")
@@ -85,7 +85,7 @@ final class LifecycleTests: TestCase {
         try until { engine.buildRuntimeSnapshot().activeWriters.isEmpty }
         try check(try engine.cancelTask(jobId: first.job_id).status == "cancelled")
         // Cancellation can also win while the server is still assigning a turn ID.
-        let early = try engine.startTask(prompt: "early", cwd: dir.path)
+        let early = try engine.startTask(prompt: "early", cwd: dir.path, agyId: "a")
         try until { FileManager.default.fileExists(atPath: dir.appendingPathComponent("starting").path) }
         try check(try engine.cancelTask(jobId: early.job_id).status == "cancelled")
         try Data().write(to: dir.appendingPathComponent("resume"))
@@ -93,11 +93,11 @@ final class LifecycleTests: TestCase {
         try check(FileManager.default.fileExists(atPath: dir.appendingPathComponent("early.stopped").path),
                   "writer released before Codex finished stopping the cancelled turn")
         let live = try engine.runTask(prompt: "progress", cwd: dir.path, model: nil, effort: nil,
-                                      threadId: nil, timeoutSec: 0.5)
+                                      threadId: nil, timeoutSec: 0.5, agyId: "a")
         try check(live.text == "done" && live.durationMs >= 600)
         do {
             _ = try engine.runTask(prompt: "idle", cwd: dir.path, model: nil, effort: nil,
-                                   threadId: nil, timeoutSec: 0.35)
+                                   threadId: nil, timeoutSec: 0.35, agyId: "a")
             try check(false, "an idle turn must time out")
         } catch {
             try check((error as NSError).code == 504)
@@ -154,17 +154,29 @@ final class LifecycleTests: TestCase {
                 "toolCall": ["name": "call_mcp_tool", "args": ["ServerName": "codex", "ToolName": "codex_ask", "Arguments": ["cwd": ""]]]]
             hooks.append(try launch(["--hook-sync"], input: JSONSerialization.data(withJSONObject: payload)))
         }
-        for hook in hooks { try check(try finish(hook).0 == 0) }
+        for hook in hooks {
+            let result = try finish(hook)
+            let reply = try JSONSerialization.jsonObject(with: result.1) as? [String: Any]
+            try check(result.0 == 0 && reply?["decision"] as? String == "deny")
+        }
         let contexts = try JSONSerialization.jsonObject(with: Data(contentsOf: ctx)) as? [String: [String: Any]]
-        try check(contexts?["by_cwd"]?.count == 12 && contexts?["by_cwd"]?["/old"] == nil)
+        try check(contexts?["by_cwd"]?.count == 1 && contexts?["by_cwd"]?["/old"] != nil)
         let session = #"{"hookEventName":"SessionStart","conversationId":"new-session","workspacePaths":["/example"]}"#
         _ = try finish(launch(["--hook-sync"], input: Data(session.utf8)))
         let sessions = try Data(contentsOf: dir.appendingPathComponent("gravdex-agy-sessions.json"))
         try check(String(decoding: sessions, as: UTF8.self).contains("new-session"))
-        let wait = try launch(["--wait", "sample", "--timeout", "3"])
+        try check(try finish(launch(["--wait", "sample"])).0 == 2)
+        let store = BindingStore(bindingsURL: dir.appendingPathComponent("gravdex-bindings.json"), agySessionsURL: dir.appendingPathComponent("a"),
+                                 runtimeCtxURL: ctx, projectsDir: dir,
+                                 databaseURL: dir.appendingPathComponent("agy.db"), annotationsDir: dir.appendingPathComponent("annotations"))
+        let wire = try store.upsertBinding(agyId: "a", agyTitle: "", codexId: "t", codexTitle: "", cwd: dir.path, model: nil, effort: nil)
+        let jobs = try store.withHistory(wire.id) { $0.jobs.dir }
+        try FileManager.default.createDirectory(at: jobs, withIntermediateDirectories: true)
+        let wait = try launch(["--wait", "sample", "--conversation-id", "a", "--binding-id", wire.id, "--timeout", "3"])
         Thread.sleep(forTimeInterval: 0.15)
         let start = DispatchTime.now().uptimeNanoseconds
-        try GravdexPaths.atomicWrite(Data(#"{"job_id":"sample","status":"completed"}"#.utf8), to: dir.appendingPathComponent("sample.json"))
+        let job = ["binding_id": wire.id, "job_id": "sample", "thread_id": "t", "cwd": dir.path, "status": "completed"]
+        try GravdexPaths.atomicWriteJSON(job, to: jobs.appendingPathComponent("sample.json"))
         let bytes = try wait.1.read(upToCount: 8192) ?? Data()
         let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         print("BENCH --wait event_to_stdout ms=\(elapsed)")

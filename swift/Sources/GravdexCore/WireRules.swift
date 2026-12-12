@@ -1,6 +1,6 @@
 import Foundation
 
-/// Stored on each wire. An absent value in an older bindings file means delegation only.
+/// Per-wire collaboration rules.
 struct WireRules: Codable, Equatable {
     var delegate = true
     var discuss = false
@@ -9,7 +9,7 @@ struct WireRules: Codable, Equatable {
 
     static let defaultDelegation = """
     - Antigravity 澄清目标，拆分任务，说明允许修改的范围、约束和验收标准。将已获授权的源码修改、测试执行和 Git/PR 操作交给 Codex。
-    - 使用 `codex_start_task` 派发，在后台运行 `"/Applications/Gravdex.app/Contents/MacOS/Gravdex" --wait <job_id>` 等待完成。不要用 `schedule` 轮询。
+    - 在当前对话优先使用 `codex_run_task` 获取 Codex 的直接回复。长任务用 `codex_start_task` 派发，再用 `codex_wait_task` 等待结果。若客户端限制等待时长，在后台运行返回的 `wait_command`，完成后用 `codex_task_status` 取回原文。不要用 `schedule` 轮询。
     - Codex 返回改动、验证结果和未解决的问题。Antigravity 对照验收标准独立复核，向用户说明结论和风险，并报告实际的 model、reasoning_effort、service_tier、thread_id。
     """
 

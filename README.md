@@ -40,11 +40,11 @@
 
 ## Highlights
 
-- **100% Pure Swift Native Single-Binary (~5 MB)** — Zero Python, zero Node.js, zero Electron/WebView, and zero third-party packages. One self-contained macOS app (`Gravdex.app`) simultaneously runs the SwiftUI + Metal control center, the menu bar popover, the built-in MCP Streamable HTTP server (`http://127.0.0.1:18923/mcp`), and ultra-fast (`<8 ms`) native CLI subcommands.
+- **Native Swift app**. `Gravdex.app` includes the SwiftUI and Metal interface, the resident MCP server and a lightweight `GravdexHook` client. No additional Python, Node or Electron runtime is required.
 - **Visual 1-to-1 Session Wiring & Default-Deny Guard** — Reads local Antigravity project sessions directly from SQLite (`WAL`-safe read-only) on the left and live official Codex `thread/list` threads on the right. Choose a mode for each same-project pair. Cross-process `flock` enforces strict bidirectional uniqueness, and unwired or cross-project conversations fail closed (default-deny).
 - **Automatic Idempotent `GEMINI.md` Sync** — Wiring a project automatically maintains a marked `<!-- GRAVDEX:AUTO-WIRE:START -->` block in `<project>/GEMINI.md` (preserving handwritten rules and registering untracked files in `.git/info/exclude`, including linked Git worktrees) and cleanly removes it when disconnected.
 - **Per-Wire Live Model, Effort & Speed Controls** — Dynamically reads Codex's live `model/list` (`serviceTiers` + `supportedReasoningEfforts`). Switch Model, Reasoning Effort (`low`–`ultra`), and Speed (`Standard` / `Fast` / `Ultrafast`) independently per wire without restarting `codex app-server`.
-- **Zero-Polling Kernel `kqueue` Task Wakeup** — Async jobs (`codex_start_task`) return a native `Gravdex --wait <job_id>` command powered by macOS `kqueue` (`EVFILT_VNODE`), waking Antigravity in `~0.11 ms` (`1.7 ms` end-to-end CLI stdout) with zero LLM tokens spent polling.
+- **Event-driven completion**. `codex_wait_task` returns results in chat. For background waiting, run the exact `wait_command` from `codex_start_task`. It watches the job on this wire using macOS `kqueue`.
 - **Live Bilingual UI (`EN / 中文`)** — Auto-detects macOS locale on first launch and switches instantaneously between English and Simplified Chinese from the topbar, menu bar popover, or app menu — updating all four tabs, quota labels, menu bar items, quit alerts, and notifications in real time without restarting.
 - **Official Protocol Only · Localhost Hardened** — Talks exclusively to your locally installed official OpenAI Codex via `codex app-server --stdio`. Never touches cookies, never proxies traffic, binds strictly to `127.0.0.1` with fail-closed `Host` / `Origin` DNS-rebinding protection, and redacts sensitive secrets from logs and steps.
 
@@ -104,10 +104,10 @@ flowchart LR
     subgraph AGY["Google Antigravity"]
         ORCH["Planner / Executor<br/>Reads GEMINI.md + Rules"]
         HOOK["Lifecycle Hooks<br/>--hook-sync · --hook-no-poll"]
-        WAIT["Background Waiter<br/>Gravdex --wait &lt;job_id&gt;"]
+        WAIT["Background waiter<br/>wait_command"]
     end
 
-    subgraph GRAVDEX["Gravdex.app (Single Pure Swift Binary · ~5 MB)"]
+    subgraph GRAVDEX["Gravdex.app (Native Swift service and hook)"]
         UI["SwiftUI + Metal Studio<br/>Menu Bar · 4 Tabs · 3D Orb"]
         MCP["Local MCP HTTP Server<br/>127.0.0.1:18923/mcp"]
         CORE["GravdexCore<br/>SQLite WAL · kqueue · flock · GitAudit"]
@@ -154,7 +154,7 @@ Each connection creates `gravdex/<wire-id>/` in the shared project root. It cont
 
 Pausing keeps the history. Disconnecting shows the exact folder to be deleted. Cancel keeps the connection and data. Confirm permanently removes that entire folder, including files you added yourself. Running tasks may continue. Reconnecting allocates a new ID. The original Codex and Antigravity sessions are preserved.
 
-The global directory `~/.gemini/config/` holds the routing index, session catalog cache and global preferences. Active routes contain the path, wire and endpoint IDs, enabled state and a checksum. Disconnecting removes the corresponding entry. The project’s `GEMINI.md` continues to reflect active collaboration rules. Standalone tasks keep their own global job and statistics paths.
+`~/.gemini/config/` stores the routing index, session catalog, preferences, hook signing key and hashes for deduplicating instructions. The index holds wire IDs, project paths, endpoints, enabled flags and checksums. Each wire has a readable `rules.md`. Edit rules in Gravdex. The verified `binding.json` supplies the actual instructions.
 
 ---
 
@@ -188,16 +188,16 @@ Add the `codex` server to `~/.gemini/config/mcp_config.json` (full template in [
 {
   "mcpServers": {
     "codex": {
-      "url": "http://127.0.0.1:18923/mcp",
+      "serverUrl": "http://127.0.0.1:18923/mcp",
       "enabled": true
     }
   }
 }
 ```
 
-> **Stdio fallback**: If your MCP client does not support Streamable HTTP, point it to `"/Applications/Gravdex.app/Contents/MacOS/Gravdex"` with `args: ["--mcp-stdio"]`.
+> **Stdio transport**: If your MCP client does not support Streamable HTTP, point it to `"/Applications/Gravdex.app/Contents/MacOS/Gravdex"` with `args: ["--mcp-stdio"]`.
 
-### 4. Enable Lifecycle Hooks & Orchestrator Rules (Recommended)
+### 4. Install the required hooks and optional orchestrator rules
 
 Copy or merge the bundled templates into `~/.gemini/config/`:
 
@@ -218,7 +218,15 @@ In **Wiring**, pick an Antigravity session and a Codex thread from the same proj
 - **Challenge the plan** invites Codex through `codex_ask` only for complex decisions or an explicit request. Exchange evidence and counterexamples until both parties agree. Resolve deadlocks with a testable condition or a missing user decision. With this mode alone, task dispatch is blocked and direct messages are read-only.
 - With both enabled, finish any necessary discussion before delegating authorized work. A request for discussion alone ends with the plan.
 
-Reopen the editor below the canvas or in the conversation header. Gravdex uses plain Markdown and its own HTML comments, `<!-- GRAVDEX:AUTO-WIRE:START -->` and `<!-- GRAVDEX:AUTO-WIRE:END -->`, around one project section. Each enabled wire has its own subsection containing both IDs, model settings and its own instructions, even when two wires use identical rules. Editing or disconnecting one leaves the other intact. If the markers are damaged, fix them and retry with the GEMINI.md button.
+Edit a wire below the canvas or from the conversation header. `GEMINI.md` contains one generic block with no individual IDs or rules. Handwritten text stays intact. Repair damaged markers and retry with the GEMINI.md button.
+
+Configure `SessionStart`, `PreInvocation` and `PreToolUse` with [hooks.json](./examples/hooks.json). Before model invocation, Gravdex matches the host-provided `conversationId` and project to one wire, injecting only changed instructions for that conversation. The tool hook checks the rule revision and signs the call. Both HTTP and stdio verify the signature, arguments, endpoints and job ownership. Missing identity, conflicting IDs, paused wires and stale calls are rejected. Unscoped wait commands and shared message logs are no longer used.
+
+### See Codex replies in Antigravity
+
+Antigravity App 2.34.0+ with [MCP Apps](https://antigravity.google/docs/mcp-apps/) can render `codex_ask`, `codex_run_task`, `codex_wait_task` and `codex_task_status` replies inline. Each card receives only its own tool result. For a background task use the wait tool or request status once after `wait_command` completes. Avoid scheduled polling. CLI and IDE clients receive text results.
+
+Gravdex cannot initiate a new assistant message in an idle Antigravity conversation. Disconnecting removes the Gravdex wire directory. Existing client history remains under the client’s control. Wire validation governs Gravdex tools and routing. Processes with local filesystem access can read project files.
 
 Use **Chat** or ⇧⌘D to toggle the right panel. Scrolling up pauses automatic following until you return to the bottom.
 
@@ -231,8 +239,8 @@ Use **Chat** or ⇧⌘D to toggle the right panel. Scrolling up pauses automatic
 | Command | Description |
 | :--- | :--- |
 | `Gravdex` (no args) | Launch GUI app + menu bar + built-in MCP HTTP server (single-instance safe) |
-| `Gravdex --wait <job_id> [--timeout SEC]` | Zero-polling `kqueue` blocker that exits with final job JSON on completion |
-| `Gravdex --hook-sync` | Antigravity `SessionStart` / `PreInvocation` / `PreToolUse` auto-wire & default-deny hook |
+| `Gravdex --wait <job_id> --conversation-id ID --binding-id ID [--timeout SEC]` | Wait for the selected wire’s job and print its final JSON |
+| `GravdexHook` and `Gravdex --hook-sync` | Validate invocations and tool calls via the helper. Sync the catalog at session start via the CLI |
 | `Gravdex --hook-no-poll` | Antigravity `PreToolUse` guard that blocks `schedule` polling loops on Codex jobs |
 | `Gravdex --doctor` | Inspect local Codex binary, auth mode, config paths, and resident Gravdex health |
 | `Gravdex --mcp-stdio` | Optional MCP JSON-RPC 2.0 server over stdio |
@@ -247,12 +255,12 @@ Use **Chat** or ⇧⌘D to toggle the right panel. Scrolling up pauses automatic
 | `codex_list_models` | List available local official Codex models, reasoning efforts, and service tiers |
 | `codex_ask` | Read-only Q&A, architecture second-opinion, root-cause analysis, or code review |
 | `codex_run_task` | Synchronous coding/review task in `cwd` returning `changed_files` and `diff_stat` |
-| `codex_start_task` | Start an async background task; returns `job_id` and native `Gravdex --wait <job_id>` |
+| `codex_start_task` | Start a background job and return `job_id` and `wait_command` |
 | `codex_task_status` | Inspect live phase, steps, elapsed time, and final result of an async job |
 | `codex_wait_task` | Block in-process until an async job completes (zero polling) |
 | `codex_list_jobs` | List running and recent persisted Codex jobs |
 | `codex_cancel_task` | Interrupt a running async job and release its workspace write lock |
-| `codex_manage_threads` | List, close, or reset persistent `codex app-server` threads |
+| `codex_manage_threads` | List the current wire’s thread. Disconnect or release it in Gravdex |
 | `codex_open_live_app` | Bring the native Gravdex window to the foreground and return runtime status |
 | `codex_open_monitor` | Return telemetry statistics, 7-day trends, model breakdown, and cached quota |
 | `codex_open_status` | Return active Codex engine state, write locks, active jobs, and session wires |

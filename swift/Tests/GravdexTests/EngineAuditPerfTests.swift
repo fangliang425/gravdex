@@ -240,7 +240,6 @@ private final class RawHTTPClient {
         let bindings = BindingStore(
             bindingsURL: dir.appendingPathComponent("b"),
             agySessionsURL: dir.appendingPathComponent("a"),
-            messagesURL: dir.appendingPathComponent("m"),
             runtimeCtxURL: dir.appendingPathComponent("r"),
             projectsDir: dir,
             databaseURL: dir.appendingPathComponent("agy.db"),
@@ -434,7 +433,6 @@ private final class RawHTTPClient {
         let bindings = BindingStore(
             bindingsURL: dir.appendingPathComponent("b.json"),
             agySessionsURL: dir.appendingPathComponent("a.json"),
-            messagesURL: dir.appendingPathComponent("m.jsonl"),
             runtimeCtxURL: dir.appendingPathComponent("r.json"),
             projectsDir: dir.appendingPathComponent("projects"),
             databaseURL: dir.appendingPathComponent("agy.db"),
@@ -586,7 +584,6 @@ private final class RawHTTPClient {
         let bindings = BindingStore(
             bindingsURL: dir.appendingPathComponent("b"),
             agySessionsURL: dir.appendingPathComponent("a"),
-            messagesURL: dir.appendingPathComponent("m"),
             runtimeCtxURL: dir.appendingPathComponent("r"),
             projectsDir: dir,
             databaseURL: dir.appendingPathComponent("agy.db"),
@@ -636,7 +633,6 @@ private final class RawHTTPClient {
         let bindings = BindingStore(
             bindingsURL: dir.appendingPathComponent("b"),
             agySessionsURL: dir.appendingPathComponent("a"),
-            messagesURL: dir.appendingPathComponent("m"),
             runtimeCtxURL: dir.appendingPathComponent("r"),
             projectsDir: dir,
             databaseURL: dir.appendingPathComponent("agy.db"),
@@ -775,7 +771,6 @@ private final class RawHTTPClient {
         let bindings = BindingStore(
             bindingsURL: dir.appendingPathComponent("b"),
             agySessionsURL: dir.appendingPathComponent("a"),
-            messagesURL: dir.appendingPathComponent("m"),
             runtimeCtxURL: dir.appendingPathComponent("r"),
             projectsDir: dir,
             databaseURL: dir.appendingPathComponent("agy.db"),

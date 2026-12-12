@@ -96,7 +96,7 @@ struct WireRulesSheet: View {
                 .fixedSize(horizontal: false, vertical: true)
             Divider()
             HStack(spacing: 10) {
-                Text(t("只更新 GEMINI.md 中的 Gravdex 区块。", "Only the Gravdex section in GEMINI.md changes."))
+                Text(t("规则独立保存在当前连线中，下一次思考时生效。", "These rules apply only to this wire, starting with the next model call."))
                     .font(.system(size: 11.5)).foregroundColor(palette.subtle)
                 Spacer()
                 Button(t("取消", "Cancel")) { dismiss() }.keyboardShortcut(.cancelAction)

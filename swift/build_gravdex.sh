@@ -38,7 +38,7 @@ for sz in 16 32 128 256 512; do
 done
 iconutil -c icns "$BUILD_DIR/Gravdex.iconset" -o "$BUILD_DIR/Gravdex.icns"
 
-echo "==> Compiling 100% Pure Swift single binary (${APP_NAME} v${VERSION})..."
+echo "==> Compiling native Swift app and hook (${APP_NAME} v${VERSION})..."
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
 swiftc -O -parse-as-library -emit-library -static -emit-module -module-name GravdexCore \
@@ -47,6 +47,11 @@ swiftc -O -parse-as-library -emit-library -static -emit-module -module-name Grav
 swiftc -O -parse-as-library -target "$(uname -m)-apple-macos13.0" -I "$BUILD_DIR" -L "$BUILD_DIR" -lGravdexCore -lsqlite3 \
   "$ROOT/swift/Sources/Gravdex/AppMain.swift" \
   -o "$APP_BUNDLE/Contents/MacOS/${APP_NAME}"
+
+swiftc -O -parse-as-library -target "$(uname -m)-apple-macos13.0" \
+  "$ROOT/swift/Sources/GravdexCore/RelaySocket.swift" "$ROOT/swift/GravdexHook.swift" \
+  -o "$APP_BUNDLE/Contents/MacOS/GravdexHook"
+codesign --force --sign "$CODESIGN_IDENTITY" "$APP_BUNDLE/Contents/MacOS/GravdexHook"
 
 cp "$BUILD_DIR/Gravdex.icns" "$APP_BUNDLE/Contents/Resources/Gravdex.icns"
 

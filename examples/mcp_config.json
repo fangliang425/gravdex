@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "codex": {
-      "url": "http://127.0.0.1:18923/mcp",
+      "serverUrl": "http://127.0.0.1:18923/mcp",
       "enabled": true,
       "tools": {
         "codex_list_models": { "approval_mode": "approve" },

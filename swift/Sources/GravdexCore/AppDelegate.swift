@@ -1,4 +1,4 @@
-// Gravdex — Pure Swift Single-Binary Entry Point, Menu Bar, Main Window & Exit Confirmation Guard
+// Gravdex — Native Swift Entry Point, Menu Bar, Main Window & Exit Confirmation Guard
 
 import AppKit
 import Foundation
@@ -89,6 +89,7 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         bindRetryTimer = nil
         do {
             try httpServer.start()
+            DispatchQueue.global(qos: .utility).async { CodexEngine.shared.bindingStore.syncProjectRules() }
             do {
                 try stdioRelay.start { [weak self] in
                     guard let self, !self.didCleanup, !self.quitAlertVisible, self.vm.requestDesktopRestart() else { return false }

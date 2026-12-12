@@ -13,29 +13,7 @@ final class StdioRelay {
     init(engine: CodexEngine) {
         self.engine = engine
         let registry = engine.bindingStore.bindingsURL.standardizedFileURL.path
-        path = "/tmp/gravdex-\(geteuid())-\(GravdexFmt.stableID(Data(registry.utf8))).sock"
-    }
-
-    private func address(_ operation: (UnsafePointer<sockaddr>, socklen_t) -> Int32) -> Int32 {
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
-        let bytes = Array(path.utf8) + [UInt8(0)]
-        guard bytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else { return -1 }
-        withUnsafeMutableBytes(of: &addr.sun_path) { $0.copyBytes(from: bytes) }
-        return withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                operation($0, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-    }
-
-    private func verified(_ fd: Int32) -> Bool {
-        var user: uid_t = 0, group: gid_t = 0
-        guard getpeereid(fd, &user, &group) == 0, user == geteuid() else { return false }
-        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
-        var yes: Int32 = 1
-        return setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size)) == 0
+        path = RelaySocket.path(for: registry)
     }
 
     // This frame includes an embedded line break so it cannot be forwarded
@@ -48,7 +26,7 @@ final class StdioRelay {
         defer { close(fd) }
         var timeout = timeval(tv_sec: 3, tv_usec: 0)
         guard setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0,
-              address({ connect(fd, $0, $1) }) == 0, verified(fd) else { return false }
+              RelaySocket.address(path, { connect(fd, $0, $1) }) == 0, RelaySocket.verified(fd) else { return false }
         do {
             try GravdexPaths.writeAll(Self.restartPrompt, to: fd)
             shutdown(fd, SHUT_WR)
@@ -65,11 +43,11 @@ final class StdioRelay {
         if lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFSOCK, info.st_uid == geteuid() {
             let test = socket(AF_UNIX, SOCK_STREAM, 0)
             if test >= 0 {
-                if address({ connect(test, $0, $1) }) != 0 && errno == ECONNREFUSED { unlink(path) }
+                if RelaySocket.address(path, { connect(test, $0, $1) }) != 0 && errno == ECONNREFUSED { unlink(path) }
                 close(test)
             }
         }
-        guard address({ bind(fd, $0, $1) }) == 0 else { close(fd); throw POSIXError(.EADDRINUSE) }
+        guard RelaySocket.address(path, { bind(fd, $0, $1) }) == 0 else { close(fd); throw POSIXError(.EADDRINUSE) }
         guard chmod(path, 0o600) == 0, listen(fd, 16) == 0, fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else {
             close(fd)
             unlink(path)
@@ -80,13 +58,19 @@ final class StdioRelay {
             guard let self else { return }
             let client = accept(fd, nil, nil)
             guard client >= 0 else { return }
-            guard self.verified(client), self.slots.wait(timeout: .now()) == .success else { close(client); return }
+            guard RelaySocket.verified(client), self.slots.wait(timeout: .now()) == .success else { close(client); return }
             _ = fcntl(client, F_SETFL, 0)
             Thread.detachNewThread {
                 defer { close(client); self.slots.signal() }
                 var timeout = timeval(tv_sec: 10, tv_usec: 0)
                 setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
                 guard let data = try? Self.read(client, maximum: CLISubcommands.maxStdioLineBytes), !data.isEmpty else { return }
+                if data.starts(with: RelaySocket.hookFrame) {
+                    let input = data.dropFirst(RelaySocket.hookFrame.count)
+                    let reply = CLISubcommands.hookReply(input, store: self.engine.bindingStore)
+                    try? GravdexPaths.writeAll(reply, to: client)
+                    return
+                }
                 if data == Self.restartPrompt {
                     let shown = DispatchQueue.main.sync { promptRestart?() == true }
                     try? GravdexPaths.writeAll(Data([shown ? 1 : 0]), to: client)
@@ -126,11 +110,11 @@ final class StdioRelay {
     func dispatch(_ data: Data) -> Any? {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         defer { if fd >= 0 { close(fd) } }
-        guard fd >= 0, address({ connect(fd, $0, $1) }) == 0 else {
+        guard fd >= 0, RelaySocket.address(path, { connect(fd, $0, $1) }) == 0 else {
             return MCPDispatcher.process(data: data, engine: engine)
         }
         do {
-            guard verified(fd) else { throw POSIXError(.EACCES) }
+            guard RelaySocket.verified(fd) else { throw POSIXError(.EACCES) }
             try GravdexPaths.writeAll(data, to: fd)
             shutdown(fd, SHUT_WR)
             let bytes = try Self.read(fd, maximum: 128 * 1_048_576)
