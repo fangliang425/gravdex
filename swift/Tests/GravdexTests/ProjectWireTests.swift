@@ -63,7 +63,7 @@ import Testing
         denied { _ = try bind(store, project, agy: "archived") }
         _ = try bind(store, project, agy: "wired-only")
         let sessions = store.listAgySessions()
-        #expect(Set(sessions.map(\.id)) == ["primary", "fallback", "legacy", "wired-only"])
+        #expect(Set(sessions.map(\.id)) == ["primary", "fallback", "wired-only"])
         let first = try #require(sessions.first)
         #expect(first.id == "primary" && first.pinned && first.title == "项目「中文」\"A\"")
         #expect(GravdexFmt.normPath(first.workspace_path) == GravdexFmt.normPath(project.path))
@@ -89,6 +89,60 @@ import Testing
                     FileManager.default.homeDirectoryForCurrentUser.path, probe.path, dir.appendingPathComponent("missing").path] {
             #expect(!GravdexFmt.isProjectDirectory(bad))
         }
+    }
+
+    @Test func projectListUsesMainConversationsAndNeverMergesStaleHookRows() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let project = dir.appendingPathComponent("Project")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        let store = store(dir)
+        let cache = ["old", "review", "self", "nested", "parent", "first"].map {
+            ["id": $0, "title": "same", "workspace_path": project.path]
+        }
+        let bytes = try JSONSerialization.data(withJSONObject: ["conversations": cache])
+        try bytes.write(to: store.agySessionsURL)
+        // Legacy installations with no SQLite catalog still need their hook data.
+        #expect(store.listAgySessions().count == cache.count)
+
+        let file = dir.appendingPathComponent("sessions.db")
+        do {
+            var db: OpaquePointer?
+            try #require(sqlite3_open(file.path, &db) == SQLITE_OK)
+            defer { sqlite3_close(db) }
+            func sql(_ query: String) throws {
+                try #require(sqlite3_exec(db, query, nil, nil, nil) == SQLITE_OK)
+            }
+            try sql("PRAGMA journal_mode=WAL")
+            try sql("""
+            CREATE TABLE conversation_summaries(conversation_id TEXT,title TEXT,preview TEXT,last_modified_time TEXT,
+              workspace_uris TEXT,status TEXT,project_id TEXT,not_fully_idle INTEGER,nesting_depth INTEGER,
+              agent_name TEXT,parent_conversation_id TEXT)
+            """)
+            #expect(store.listAgySessions().isEmpty)
+            for (id, agent, parent, depth) in [("first","","",0),("second","","",0),("review","code-reviewer","",0),
+                                               ("self","self","",0),("parent","","first",0),("nested","","",1)] {
+                let title = agent.isEmpty ? "same" : ""
+                try sql("""
+                INSERT INTO conversation_summaries VALUES ('\(id)','\(title)','same','2026-12-01',
+                    '["\(project.absoluteString)"]','IDLE','project',0,\(depth),'\(agent)','\(parent)')
+                """)
+            }
+            let sessions = store.listAgySessions()
+            #expect(Set(sessions.map(\.id)) == ["first", "second"])
+            #expect(sessions.allSatisfy { $0.title == "same" })
+            for id in ["review", "self", "parent", "nested"] {
+                denied { _ = try bind(store, project, agy: id) }
+            }
+            try sql("DELETE FROM conversation_summaries WHERE conversation_id='first'")
+            #expect(store.listAgySessions().map(\.id) == ["second"])
+        }
+        // Closing the last writer checkpoints WAL. macOS may reject a normal
+        // read-only open in this state until the writer creates sidecars again.
+        #expect(self.store(dir).listAgySessions().map(\.id) == ["second"])
+        #expect(try Data(contentsOf: store.agySessionsURL) == bytes)
+        try Data("temporarily unreadable".utf8).write(to: file, options: .atomic)
+        #expect(self.store(dir).listAgySessions().isEmpty)
     }
 
     @Test func oneToOneIncludingPausedWires() throws {

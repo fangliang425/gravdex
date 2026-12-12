@@ -272,14 +272,32 @@ final class AgyCatalog {
     }
 
     private func readRows(stamp: FileStamp, wal: FileStamp?) {
+        if let result = queryRows(path: dbPath, flags: SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX) {
+            cached = (stamp, wal, result.rows, result.excluded)
+            return
+        }
+        // After the last writer closes, macOS SQLite can require a WAL index
+        // even for a fully checkpointed file. Never ignore a live WAL/journal.
+        func checkpointIsStable() -> Bool {
+            FileStamp(path: dbPath) == stamp && FileStamp(path: walPath) == nil &&
+                FileStamp(path: dbPath + "-journal") == nil
+        }
+        guard wal == nil, checkpointIsStable(),
+              let result = queryRows(path: database.absoluteURL.absoluteString + "?immutable=1",
+                                     flags: SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_URI),
+              checkpointIsStable() else { return }
+        cached = (stamp, nil, result.rows, result.excluded)
+    }
+
+    private func queryRows(path: String, flags: Int32) -> (rows: [Row], excluded: Set<String>)? {
         var handle: OpaquePointer?
-        let rc = sqlite3_open_v2(dbPath, &handle, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil)
+        let rc = sqlite3_open_v2(path, &handle, flags, nil)
         defer { sqlite3_close(handle) }
-        guard rc == SQLITE_OK, let handle else { return }
+        guard rc == SQLITE_OK, let handle else { return nil }
         sqlite3_busy_timeout(handle, 200)
         // Hold one read transaction across both SELECTs for a consistent WAL snapshot.
-        let inTx = sqlite3_exec(handle, "BEGIN", nil, nil, nil) == SQLITE_OK
-        defer { if inTx { _ = sqlite3_exec(handle, "END", nil, nil, nil) } }
+        guard sqlite3_exec(handle, "BEGIN", nil, nil, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_exec(handle, "END", nil, nil, nil) }
 
         var rows: [Row] = []
         rows.reserveCapacity(100)
@@ -298,11 +316,21 @@ final class AgyCatalog {
             if len <= 0 { return "" }
             return String(decoding: UnsafeBufferPointer(start: ptr, count: len), as: UTF8.self)
         }
+        // Some worker runs have depth zero and no parent. Filter by role, not
+        // by title: two user conversations may legitimately have the same name.
+        var columns = Set<String>()
+        guard scan("PRAGMA table_info(conversation_summaries)", { columns.insert(col($0, 1)) }) else { return nil }
+        var conditions = ["coalesce(nesting_depth, 1) = 0",
+                          "coalesce(project_id, '') NOT IN ('outside-of-project','default-cli-project')"]
+        for field in ["agent_name", "parent_conversation_id"] where columns.contains(field) {
+            conditions.append("trim(coalesce(\(field), '')) = ''")
+        }
+        let isMain = conditions.joined(separator: " AND ")
         var uriPathsCache: [String: [String]] = [:]
         uriPathsCache.reserveCapacity(16)
         let query = """
         SELECT conversation_id, title, preview, last_modified_time, workspace_uris, status, project_id, not_fully_idle
-        FROM conversation_summaries WHERE nesting_depth = 0 ORDER BY last_modified_time DESC LIMIT 100
+        FROM conversation_summaries WHERE \(isMain) ORDER BY last_modified_time DESC
         """
         guard scan(query, { statement in
             let raw = col(statement, 4)
@@ -328,11 +356,11 @@ final class AgyCatalog {
                 projectId: col(statement, 6),
                 runState: running ? "RUN_STATE_RUNNING" : "RUN_STATE_IDLE"
             ))
-        }), scan("SELECT conversation_id FROM conversation_summaries WHERE nesting_depth != 0 OR project_id IN ('outside-of-project','default-cli-project')", { statement in
+        }), scan("SELECT conversation_id FROM conversation_summaries WHERE NOT (\(isMain))", { statement in
             let id = col(statement, 0)
             if !id.isEmpty { excluded.insert(id) }
-        }) else { return }
-        cached = (stamp, wal, rows, excluded)
+        }) else { return nil }
+        return (rows, excluded)
     }
 
     /// Single-pass Protobuf TextFormat scanner for top-level `archived`, `pinned`, and `title` fields.

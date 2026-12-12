@@ -2176,8 +2176,6 @@ final class BindingStore {
         byAgy.reserveCapacity(doc.bindings.count)
         for b in doc.bindings { byAgy[b.agy_conversation_id] = b }
 
-        var databaseIDs = Set<String>()
-        databaseIDs.reserveCapacity(source.rows.count)
         var seen = source.excluded
         for (id, note) in source.notes where note.archived { seen.insert(id) }
 
@@ -2193,7 +2191,6 @@ final class BindingStore {
         }
 
         for row in source.rows {
-            databaseIDs.insert(row.id)
             let cid = row.id.trimmingCharacters(in: .whitespaces)
             if cid.isEmpty || !seen.insert(cid).inserted { continue }
             let pid = row.projectId
@@ -2241,7 +2238,9 @@ final class BindingStore {
             if session.pinned { pinnedResults.append(session) } else { unpinnedResults.append(session) }
         }
 
-        if key.legacy != nil {
+        // Hook rows accumulate worker IDs and outlive deleted conversations.
+        // Only installations without a SQLite catalog need the legacy list.
+        if key.legacy != nil, source.db == nil, FileStamp(catalog.database) == nil {
             for item in sessionRows() {
                 let cid = ((item["id"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
                 if cid.isEmpty || !seen.insert(cid).inserted { continue }
@@ -2251,7 +2250,7 @@ final class BindingStore {
                 let wire = byAgy[cid]
                 var paths = (item["workspace_paths"] as? [String]) ?? [(item["workspace_path"] as? String)?.nonempty].compactMap { $0 }
                 if let mapped = proj?.path.nonempty { paths.append(mapped) }
-                if paths.isEmpty && !databaseIDs.contains(cid), let bound = wire?.cwd { paths.append(bound) }
+                if paths.isEmpty, let bound = wire?.cwd { paths.append(bound) }
                 var matchedWs: String?
                 var matchedNorm: String?
                 for candidate in paths {
