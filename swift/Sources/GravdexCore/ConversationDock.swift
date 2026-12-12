@@ -14,10 +14,18 @@ struct ConversationDock: View {
                 Image(systemName: "bubble.left.and.bubble.right.fill").foregroundColor(palette.accent)
                 Text(t("协作对话", "Conversation")).font(.system(size: 15, weight: .bold))
                 Spacer()
-                if vm.runningThreadIds.contains(wire.codex_thread_id) {
-                    StatusPill(text: t("进行中", "Working"), color: palette.ok, dot: true)
+                if let job = vm.runningJob(for: wire) {
+                    StatusPill(text: "\(job.orbPhase.activityLabel(vm.language)) · \(GravdexFmt.elapsedClock(job.elapsed_ms))",
+                               color: palette.ok, dot: true).monospacedDigit()
                 } else if !wire.enabled {
                     StatusPill(text: t("已暂停", "Paused"), color: palette.warn)
+                } else if vm.runtime.persistentThreads.contains(where: { $0.threadId == wire.codex_thread_id }) {
+                    Label(t("连线占用", "Held by wire"), systemImage: "lock.fill")
+                        .font(.caption).foregroundColor(palette.accent)
+                        .help(t("断开连线后可在 Codex 输入。", "Disconnect to type in Codex again."))
+                } else {
+                    StatusPill(text: t("等待接管", "Waiting for Codex"), color: palette.warn)
+                        .help(t("若其他窗口占用这条会话，请在那里关闭它。Gravdex 会自动重试。", "Close the thread in the other app. Gravdex will retry."))
                 }
                 Button { vm.wireEditor = .edit(wire) } label: {
                     Image(systemName: "slider.horizontal.3").frame(width: 24, height: 24)

@@ -22,7 +22,7 @@ private final class HookUserDefaults: UserDefaults {
 @Suite(.serialized)
 struct UIAuditPerfTests {
     @MainActor
-    private func isolatedModel(in dir: URL, language: AppLanguage = .zh) -> (GravdexViewModel, BindingStore) {
+    private func isolatedModel(in dir: URL, language: AppLanguage = .zh, binary: String? = nil) -> (GravdexViewModel, BindingStore) {
         let bindings = BindingStore(
             bindingsURL: dir.appendingPathComponent("b"),
             agySessionsURL: dir.appendingPathComponent("a"),
@@ -39,7 +39,7 @@ struct UIAuditPerfTests {
             bindingStore: bindings,
             quotaURL: dir.appendingPathComponent("q"),
             configURL: dir.appendingPathComponent("c"),
-            binaryLookup: { nil }
+            binaryLookup: { binary }
         )
         return (GravdexViewModel(engine: engine, language: language), bindings)
     }
@@ -522,7 +522,7 @@ struct UIAuditPerfTests {
     @MainActor @Test func wireConfirmationDefersAllWritesAndPersistsSelection() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let (vm, store) = isolatedModel(in: dir)
+        let (vm, store) = isolatedModel(in: dir, binary: try ThreadOwnershipTests.stub(in: dir))
         let file = dir.appendingPathComponent("GEMINI.md")
         let agy = AgySession(normCwd: dir.path, id: "a", title: "A", summary: "", project_id: "p", project_name: "Project",
                              workspace_path: dir.path, run_state: "", update_time: "")

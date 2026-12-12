@@ -27,9 +27,9 @@ final class LifecycleTests: TestCase {
             method = msg["method"]
             result = {}
             if method == "account/read": result = {"account":{"type":"chatgpt"}}
-            if method == "thread/start": result = {"thread":{"id":"thread"}}
+            if method in ("thread/start", "thread/resume"): result = {"thread":{"id":"thread", "cwd":str(root)}}
             if method == "turn/start":
-                turn = "early" if msg["params"]["input"][0]["text"] == "early" else "turn"
+                turn = msg["params"]["input"][0]["text"]
                 if turn == "early":
                     (root / "starting").touch()
                     deadline = time.monotonic() + 8
@@ -37,6 +37,12 @@ final class LifecycleTests: TestCase {
                         time.sleep(0.005)
                 result = {"turn":{"id":turn}}
             emit({"id":msg["id"],"result":result})
+            if method == "turn/start" and turn == "progress":
+                for _ in range(5):
+                    time.sleep(.13)
+                    emit({"method":"item/started","params":{"threadId":"thread","turnId":turn,"item":{"type":"reasoning"}}})
+                emit({"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":turn,"delta":"done"}})
+                emit({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":turn,"status":"completed"}}})
             if method == "turn/interrupt":
                 time.sleep(0.35)
                 interrupted = msg["params"]["turnId"]
@@ -63,6 +69,17 @@ final class LifecycleTests: TestCase {
             return job
         }
         let first = try start()
+        let other = CodexEngine(jobStore: JobFileStore(dir: dir.appendingPathComponent("jobs")),
+                                telemetryStore: TelemetryStore(fileURL: dir.appendingPathComponent("t")), bindingStore: bindings,
+                                quotaURL: dir.appendingPathComponent("q"), configURL: dir.appendingPathComponent("defaults"),
+                                binaryLookup: { nil })
+        defer { other.shutdown() }
+        do {
+            _ = try other.startTask(prompt: "second writer", cwd: dir.path)
+            try check(false, "another engine acquired the workspace")
+        } catch {
+            try check((error as NSError).code == 409, "the workspace writer lock must span processes")
+        }
         try check(try engine.cancelTask(jobId: first.job_id).status == "cancelled")
         try check(!engine.buildRuntimeSnapshot().activeWriters.isEmpty)
         try until { engine.buildRuntimeSnapshot().activeWriters.isEmpty }
@@ -75,6 +92,18 @@ final class LifecycleTests: TestCase {
         try until { engine.buildRuntimeSnapshot().activeWriters.isEmpty }
         try check(FileManager.default.fileExists(atPath: dir.appendingPathComponent("early.stopped").path),
                   "writer released before Codex finished stopping the cancelled turn")
+        let live = try engine.runTask(prompt: "progress", cwd: dir.path, model: nil, effort: nil,
+                                      threadId: nil, timeoutSec: 0.5)
+        try check(live.text == "done" && live.durationMs >= 600)
+        do {
+            _ = try engine.runTask(prompt: "idle", cwd: dir.path, model: nil, effort: nil,
+                                   threadId: nil, timeoutSec: 0.35)
+            try check(false, "an idle turn must time out")
+        } catch {
+            try check((error as NSError).code == 504)
+        }
+        try check(FileManager.default.fileExists(atPath: dir.appendingPathComponent("idle.stopped").path),
+                  "idle timeout released the writer before the turn actually stopped")
         let next = try start()
         engine.shutdown()
         try until { engine.buildRuntimeSnapshot().activeWriters.isEmpty }

@@ -695,7 +695,10 @@ final class JobFileStore {
 
     var bindings: BindingStore?
 
-    init(dir: URL = GravdexPaths.jobsDir, bindings: BindingStore? = nil) {
+    private let wire: SessionBinding?
+
+    init(dir: URL = GravdexPaths.jobsDir, bindings: BindingStore? = nil, wire: SessionBinding? = nil) {
+        self.wire = wire
         self.bindings = bindings
         self.dir = dir
         self.stampedDir = StampedDirectory(dir, extension: "json")
@@ -713,6 +716,7 @@ final class JobFileStore {
     }
 
     func writeJob(_ job: JobRecord) throws {
+        guard belongsHere(job) else { throw POSIXError(.EINVAL) }
         if let id = job.binding_id, let bindings {
             return try bindings.withHistory(id) { try $0.jobs.writeJob(job) }
         }
@@ -728,15 +732,55 @@ final class JobFileStore {
         listCache = nil
     }
 
+    private func belongsHere(_ job: JobRecord) -> Bool {
+        guard let wire else { return true }
+        return job.binding_id == wire.id && GravdexFmt.normPath(job.cwd) == wire.cwd &&
+            (job.thread_id == nil || job.thread_id == wire.codex_thread_id)
+    }
+
+    // If jobs/ becomes read-only mid-turn, --wait must still see the
+    // completion. Stay inside the same wire and never recreate a deleted one.
+    private func completionURL(_ id: String) -> URL {
+        dir.deletingLastPathComponent().appendingPathComponent(".completion-\(id).json")
+    }
+
+    func saveCompletion(_ job: JobRecord) throws {
+        guard let bindings, let id = job.binding_id, job.isTerminal, Self.validID(job.job_id) else {
+            throw POSIXError(.EINVAL)
+        }
+        try bindings.withHistory(id) { files in
+            let target = files.jobs
+            try target.lock.withLock {
+                guard target.belongsHere(job), FileStamp(try target.jobURL(job.job_id)) != nil else {
+                    throw POSIXError(.ENOENT)
+                }
+                try GravdexPaths.atomicWriteJSON(job, to: target.completionURL(job.job_id), createParent: false)
+                target.listCache = nil
+            }
+        }
+    }
+
+    private func recoveredCompletion(_ job: JobRecord) -> JobRecord? {
+        guard wire != nil, job.status == "running" else { return nil }
+        let file = completionURL(job.job_id)
+        guard (try? WireHistory.check(file, directory: false)) == true,
+              let data = try? GravdexPaths.readFileWithStamp(path: file.path)?.data,
+              let saved = try? JSONDecoder().decode(JobRecord.self, from: data),
+              belongsHere(saved), saved.job_id == job.job_id, saved.server_pid == job.server_pid,
+              saved.started_at_ts == job.started_at_ts, saved.isTerminal else { return nil }
+        return saved
+    }
+
     private func readJobLocked(_ jobId: String, url: URL, stamp: FileStamp, checkOrphan: Bool, didMutate: inout Bool) -> JobRecord? {
         if let cached = terminalCache[jobId], cached.0 == stamp { return cached.1 }
         guard (try? WireHistory.check(url, directory: false)) == true,
               let loaded = try? GravdexPaths.readFileWithStamp(path: url.path),
               var job = try? JSONDecoder().decode(JobRecord.self, from: loaded.data),
-              job.job_id == jobId, job.status == "running" || job.isTerminal else {
+              job.job_id == jobId, belongsHere(job), job.status == "running" || job.isTerminal else {
             terminalCache.removeValue(forKey: jobId)
             return nil
         }
+        if let completion = recoveredCompletion(job) { return completion }
         var finalStamp = loaded.stamp
         if checkOrphan, job.status == "running", job.server_pid > 1, job.server_pid <= Int(Int32.max),
            !GravdexPaths.pidIsAlive(Int32(job.server_pid)) {
@@ -800,7 +844,11 @@ final class JobFileStore {
         // while reusing the entire sorted snapshot until a file changes.
         if let listCache, stampedDir.stamp != nil, stampedDir.filesUnchanged(since: listCache.revision),
            listCache.liveOwners.allSatisfy(GravdexPaths.pidIsAlive) {
-            return Array(listCache.jobs.prefix(cap))
+            let slice = listCache.jobs.prefix(cap)
+            if wire != nil && slice.first?.status == "running" {
+                return slice.map { recoveredCompletion($0) ?? $0 }.sorted(by: JobRecord.runningFirst)
+            }
+            return Array(slice)
         }
         let snap = stampedDir.snapshot()
         guard !snap.entries.isEmpty else {
@@ -1398,6 +1446,7 @@ final class TelemetryStore {
 
     func appendRecord(
         bindingId: String? = nil,
+        callId: String? = nil,
         tool: String,
         status: String,
         model: String,
@@ -1418,7 +1467,7 @@ final class TelemetryStore {
     ) {
         let now = GravdexFmt.nowISO()
         var rec: [String: Any] = [
-            "call_id": UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased(),
+            "call_id": callId ?? UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased(),
             "timestamp": now,
             "date": String(now.prefix(10)),
             "tool": tool,
@@ -1779,11 +1828,41 @@ final class BindingStore {
         self.languageProvider = languageProvider
         projectIndex = StampedDirectory(projectsDir, extension: "json")
         catalog = AgyCatalog(database: databaseURL, annotations: annotationsDir)
-        if loadDocument().pendingRemoval != nil {
+        let initial = loadDocument()
+        if !initial.bindings.isEmpty, FileStamp(messagesURL) != nil {
+            do {
+                try GravdexPaths.withFileLock(url: bindingsURL) {
+                    let doc = try loadDocLocked()
+                    try history.migrateMessages(from: messagesURL, wires: doc.bindings)
+                    try GravdexPaths.atomicWriteJSON(history.index(doc), to: bindingsURL)
+                    cachedDoc = nil
+                }
+            } catch {
+                NSLog("Gravdex: could not migrate older wire messages: %@", error.localizedDescription)
+            }
+        }
+        if initial.pendingRemoval != nil || initial.deferredRemovals != nil {
             do {
                 try GravdexPaths.withFileLock(url: bindingsURL) {
                     var doc = try loadDocLocked()
-                    try finishRemoval(&doc)
+                    var remaining: [WireHistory.Removal] = []
+                    for item in (doc.deferredRemovals ?? []) + [doc.pendingRemoval].compactMap({ $0 }) {
+                        guard !doc.bindings.contains(where: { $0.id == item.id }) else { continue }
+                        do {
+                            try history.remove(item)
+                            if syncEnabled {
+                                _ = GeminiSync.syncProject(cwd: item.cwd, bindings: doc.bindings,
+                                                           disabledConversations: Set(doc.disabled_conversations))
+                            }
+                        } catch {
+                            remaining.append(item)
+                            NSLog("Gravdex: history cleanup deferred: %@", error.localizedDescription)
+                        }
+                    }
+                    doc.pendingRemoval = nil
+                    doc.deferredRemovals = remaining.isEmpty ? nil : remaining
+                    try GravdexPaths.atomicWriteJSON(history.index(doc), to: bindingsURL)
+                    cachedDoc = nil
                 }
             } catch {
                 NSLog("Gravdex: pending history cleanup failed: %@", error.localizedDescription)
@@ -1855,15 +1934,11 @@ final class BindingStore {
         }
     }
 
-    private func finishRemoval(_ doc: inout BindingsDocument, syncProject: Bool = true) throws {
+    private func finishRemoval(_ doc: inout BindingsDocument) throws {
         guard let removal = doc.pendingRemoval else { return }
         guard !doc.bindings.contains(where: { $0.id == removal.id }) else { throw POSIXError(.EINVAL) }
         do {
             try history.remove(removal)
-            if syncEnabled && syncProject {
-                _ = GeminiSync.syncProject(cwd: removal.cwd, bindings: doc.bindings,
-                                            disabledConversations: Set(doc.disabled_conversations))
-            }
             doc.pendingRemoval = nil
             try GravdexPaths.atomicWriteJSON(history.index(doc), to: bindingsURL)
             cachedDoc = FileStamp(path: bindingsPath).map { ($0, doc) }
@@ -1880,7 +1955,10 @@ final class BindingStore {
                                  _ changes: (inout BindingsDocument) throws -> T) throws -> T {
         try GravdexPaths.withFileLock(url: bindingsURL) {
             var doc = try loadDocLocked()
-            try finishRemoval(&doc)
+            if let pending = doc.pendingRemoval {
+                doc.deferredRemovals = (doc.deferredRemovals ?? []) + [pending]
+                doc.pendingRemoval = nil
+            }
             let previous = projects?(doc) ?? []
             let before = doc.bindings
             let result = try changes(&doc)
@@ -1895,6 +1973,7 @@ final class BindingStore {
                     saved.append(wire)
                 }
                 try GravdexPaths.atomicWriteJSON(history.index(doc), to: bindingsURL)
+                for wire in saved { history.committed(wire) }
             } catch {
                 cachedDoc = nil
                 for wire in saved {
@@ -1915,7 +1994,7 @@ final class BindingStore {
                 didSync?(cwd, outcome)
                 if syncEnabled && outcome == .skipped && GravdexFmt.isProjectDirectory(cwd) { failed.append(cwd) }
             }
-            try finishRemoval(&doc, syncProject: false)
+            try finishRemoval(&doc)
             if didSync == nil && !failed.isEmpty {
                 throw NSError(domain: "GravdexGeminiSync", code: 500, userInfo: [NSLocalizedDescriptionKey:
                     t("连线变更已保存，但未能同步 GEMINI.md：" + failed.joined(separator: "、"),
@@ -1958,8 +2037,8 @@ final class BindingStore {
                 throw Self.denied(t("仅支持项目级会话连线。", "Only project-scoped sessions can be wired."))
             }
             let workspace = row.workspacePaths.first(where: GravdexFmt.isProjectDirectory)
+                ?? loadProjects()[pid]?.path.nonempty.flatMap { GravdexFmt.isProjectDirectory($0) ? $0 : nil }
                 ?? row.workspacePath.nonempty
-                ?? loadProjects()[pid]?.path.nonempty
             if let workspace, GravdexFmt.normPath(workspace) != GravdexFmt.normPath(cwd) {
                 throw Self.denied(t(
                     "仅支持同项目连线：Antigravity 当前属于「\(workspace)」，所选目录为「\(cwd)」。请刷新后重新选择。",

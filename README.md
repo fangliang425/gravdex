@@ -134,9 +134,17 @@ flowchart LR
 - **Zero Credential Handling**: Gravdex never reads, extracts, or transmits ChatGPT cookies, OAuth sessions, or tokens from `~/.codex`. Authentication stays 100% inside official Codex. (Set `CODEX_ALLOW_API_KEY=1` if you explicitly want API-key billing.)
 - **Strict Localhost Isolation**: Binds strictly to `127.0.0.1` with fail-closed `Host` and `Origin` validation (`null` and cross-origin requests receive `403 Forbidden`), `job_id` path traversal rejection, POSIX `flock` multi-process locking, and automatic secret redaction for Bearer tokens, JWTs, API keys, and basic-auth URLs.
 
+### Who owns the Codex thread
+
+Gravdex resumes the thread before saving a new wire. While Gravdex holds it, a second Codex client using the same local store cannot write to that thread. If Codex already has it open, close the conversation there and retry. Gravdex leaves the other client's work intact.
+
+Pausing keeps ownership. Disconnecting unsubscribes immediately or after the current turn finishes. Quitting or crashing releases the thread. On startup Gravdex tries to resume saved wires. “Waiting for Codex” means the wire is saved but ownership has not been recovered yet.
+
+The menu bar and conversation panel show elapsed time. Questions, synchronous tasks and background jobs use an idle timeout of 1,800 seconds by default. Turn activity renews the timer. Set `timeout_sec` between 10 and 7,200 seconds. A client's own deadline can expire separately. Use `codex_start_task` and `--wait` for long execution tasks. A `--mcp-stdio` child uses the running desktop service when both use the same user and binding registry.
+
 ### Where wire history lives
 
-Each connection creates `gravdex/<wire-id>/` in the shared project root. It contains settings in `binding.json`, messages exchanged through Gravdex in `messages.jsonl`, async tasks in `jobs/` and statistics in `telemetry.jsonl`. The conversation panel shows the latest 1,000 messages for the selected wire. Each folder has its own Git ignore rules. File sharing and cloud sync services may still copy it.
+Each connection creates `gravdex/<wire-id>/` in the shared project root. It contains settings in `binding.json`, messages exchanged through Gravdex in `messages.jsonl`, task and synchronous call results in `jobs/` and statistics in `telemetry.jsonl`. The conversation panel shows the latest 1,000 messages for the selected wire. Each folder has its own Git ignore rules. File sharing and cloud sync services may still copy it.
 
 Pausing keeps the history. Disconnecting shows the exact folder to be deleted. Cancel keeps the connection and data. Confirm permanently removes that entire folder, including files you added yourself. Running tasks may continue. Reconnecting allocates a new ID. The original Codex and Antigravity sessions are preserved.
 

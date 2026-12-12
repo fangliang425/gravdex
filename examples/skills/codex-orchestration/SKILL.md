@@ -23,8 +23,8 @@ description: Playbook for Antigravity Orchestrator (Planner & Executor) to auton
 
 当 Planner 判断某步骤适合交给 Codex 时，应在执行计划中明确：
 - **调用工具选择**：
-  - `codex_ask`：常规只读分析、二审、疑难排障（默认空闲超时 `600s`）。
-  - `codex_run_task`：短平快同步操作（预计 2 分钟内完成的小步读写或核对，默认空闲超时 `900s`）。
+  - `codex_ask`：常规只读分析、二审、疑难排障（默认空闲超时 `1800s`，按本轮事件续期）。
+  - `codex_run_task`：短平快同步操作（预计 2 分钟内完成的小步读写或核对，默认空闲超时 `1800s`，按本轮事件续期）。
   - `codex_start_task`：常规编码、重构、全量测试构建、Git/PR 或深度思考长任务（支持 `workspace-write` / `read-only`，默认空闲超时 `1800s`，按活跃事件自动续期），返回 `job_id` 与零轮询原生 `wait_command`（`Gravdex --wait <job_id>`）。
   - `codex_wait_task` / `codex_list_jobs` / `codex_cancel_task`：查看、等待或取消持久化异步任务。
   - `codex_manage_threads` / `codex_open_live_app` / `codex_open_monitor` / `codex_open_status`：管理常驻线程、唤起 Gravdex 窗口或查看运行状态与额度。

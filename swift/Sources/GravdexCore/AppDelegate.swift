@@ -53,6 +53,7 @@ func makeGravdexStatusIcon(running: Bool, offline: Bool) -> NSImage {
 public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate, UNUserNotificationCenterDelegate {
     private let vm = GravdexViewModel()
     private let httpServer = LocalMCPHTTPServer(engine: CodexEngine.shared, port: GravdexMeta.defaultPort)
+    private let stdioRelay = StdioRelay(engine: .shared)
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
     private var mainWindow: NSWindow?
@@ -88,6 +89,9 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         bindRetryTimer = nil
         do {
             try httpServer.start()
+            do { try stdioRelay.start() }
+            catch { CodexEngine.shared.recordDiag(source: "mcp", level: "warn", message: "Stdio relay: \(error.localizedDescription)") }
+            CodexEngine.shared.scheduleOwnershipRecovery(after: 0)
             retryIndex = 0
             lastBindError = nil
             if vm.serverBindError != nil { vm.serverBindError = nil }
@@ -207,6 +211,7 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             UNUserNotificationCenter.current().delegate = nil
         }
         vm.stopObserving()
+        stdioRelay.stop()
         httpServer.stop()
         CodexEngine.shared.shutdown()
     }
@@ -286,7 +291,7 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
 
     private func updateStatusBar() {
         guard let btn = statusItem?.button else { return }
-        let active = vm.runningJobs.first
+        let active = vm.foregroundJob
         let isRunning = active != nil
         let offline = !vm.runtime.mcpListening
         let key = offline ? 2 : (isRunning ? 1 : 0)

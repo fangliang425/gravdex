@@ -17,16 +17,17 @@ final class ProcessStoreTests: TestCase {
         let stub = dir.appendingPathComponent("fake-codex")
         let program = #"""
         #!/usr/bin/python3
-        import json, sys
+        import json, sys, pathlib
         for line in sys.stdin:
             msg = json.loads(line)
             if "id" not in msg: continue
             method = msg["method"]
             result = {"account":{"type":"chatgpt"}} if method == "account/read" else {}
-            if method in ("thread/start", "thread/resume"): result = {"thread":{"id":"t"}}
+            if method in ("thread/start", "thread/resume"): result = {"thread":{"id":"t","cwd":str(pathlib.Path(__file__).parent)}}
             if method == "turn/start": result = {"turn":{"id":str(msg["id"])}}
             print(json.dumps({"id":msg["id"],"result":result}), flush=True)
             if method == "turn/start":
+                print(json.dumps({"method":"item/completed","params":{"threadId":"t","item":{"type":"agentMessage","phase":"final_answer","text":"ok"}}}),flush=True)
                 print(json.dumps({"method":"turn/completed","params":{"threadId":"t","turn":{"id":str(msg["id"]),"status":"completed"}}}), flush=True)
         """#
         try Data(program.utf8).write(to: stub)

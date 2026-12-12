@@ -30,7 +30,7 @@ final class UnfairLock: @unchecked Sendable {
 public enum GravdexMeta {
     static var supportsUserNotifications: Bool { Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil }
     static let appName = "Gravdex"
-    static let version = "4.2.0"
+    static let version = "4.2.1"
     public static let bundleId: String = {
         if Bundle.main.bundleURL.pathExtension == "app", let id = Bundle.main.bundleIdentifier, !id.isEmpty {
             return id
@@ -449,6 +449,12 @@ enum GravdexFmt {
         return parsed
     }
 
+    static func elapsedClock(_ ms: Int) -> String {
+        let seconds = max(0, ms) / 1000
+        let minutes = String(format: "%02d:%02d", (seconds / 60) % 60, seconds % 60)
+        return seconds < 3600 ? minutes : "\(seconds / 3600):\(minutes)"
+    }
+
     static func duration(_ ms: Int) -> String {
         let clamped = max(0, ms)
         if clamped < 1000 { return "\(clamped)ms" }
@@ -841,13 +847,27 @@ struct JobStep: Codable, Equatable, Identifiable {
 enum OrbPhase: String, Equatable {
     case idle, connecting, thinking, coding, executing, waiting, completed, failed
 
+    func activityLabel(_ language: AppLanguage) -> String {
+        switch self {
+        case .coding: return GravdexL10n.text("编辑文件", "Editing Files", lang: language)
+        case .executing: return GravdexL10n.text("运行命令", "Running Command", lang: language)
+        case .waiting: return GravdexL10n.text("等待响应", "Waiting", lang: language)
+        case .connecting: return GravdexL10n.text("正在连接", "Connecting", lang: language)
+        default: return GravdexL10n.text("深度思考", "Thinking", lang: language)
+        }
+    }
+
     static func resolve(isRunning: Bool, status: String?, steps: [JobStep]) -> OrbPhase {
         if !isRunning {
             guard let st = status, !st.isEmpty else { return .idle }
             return st == "completed" ? .completed : .failed
         }
         guard let last = steps.last else { return .connecting }
-        switch last.kind {
+        return phase(for: last.kind)
+    }
+
+    static func phase(for kind: String) -> OrbPhase {
+        switch kind {
         case "fileChange": return .coding
         case "commandExecution", "mcpToolCall", "dynamicToolCall", "webSearch": return .executing
         default: return .thinking
@@ -890,6 +910,17 @@ struct JobRecord: Codable, Equatable, Identifiable {
         ["completed", "failed", "cancelled", "interrupted", "orphaned"].contains(status)
     }
 
+    // Only the engine that owns a background task can interrupt it.
+    var isSynchronous: Bool { job_id.hasPrefix("sync-") }
+    var canCancel: Bool { status == "running" && !isSynchronous && server_pid == Int(getpid()) }
+
+    func updatingElapsed(at now: TimeInterval) -> Self {
+        guard status == "running" else { return self }
+        var copy = self
+        copy.elapsed_ms = GravdexFmt.nonnegativeInt((now - started_at_ts) * 1000)
+        return copy
+    }
+
     // A detached task can still be stopped and must count towards quit warnings.
     var withoutHistory: Self {
         var copy = self
@@ -915,6 +946,8 @@ struct JobRecord: Codable, Equatable, Identifiable {
     }
 
     var orbPhase: OrbPhase {
+        if status == "running", isSynchronous, let current = OrbPhase(rawValue: phase) { return current }
+        if status == "running", steps.isEmpty, phase == "thinking" { return .thinking }
         if status == "running", phase == "waiting" { return .waiting }
         return OrbPhase.resolve(isRunning: status == "running", status: status, steps: steps)
     }
@@ -943,6 +976,7 @@ struct JobRecord: Codable, Equatable, Identifiable {
             "live_url": live_url,
         ]
         if let tier = service_tier { d["service_tier"] = tier }
+        if isSynchronous { d["synchronous"] = true }
         if let tid = thread_id { d["thread_id"] = tid }
         if let turn = turn_id { d["turn_id"] = turn }
         if let tok = token_usage { d["token_usage"] = tok.toDict() }
@@ -1078,6 +1112,7 @@ struct BindingsDocument: Codable {
     var version: Int = 1
     var bindings: [SessionBinding] = []
     var pendingRemoval: WireHistory.Removal? = nil
+    var deferredRemovals: [WireHistory.Removal]? = nil
     var disabled_conversations: [String] = []
     var disabled_workspaces: [String] = []
     var updated_at: String?
@@ -1256,6 +1291,7 @@ extension BindingsDocument {
         version = try fields.decodeIfPresent(Int.self, forKey: .version) ?? 1
         bindings = try fields.decodeIfPresent([SessionBinding].self, forKey: .bindings) ?? []
         pendingRemoval = try fields.decodeIfPresent(WireHistory.Removal.self, forKey: .pendingRemoval)
+        deferredRemovals = try fields.decodeIfPresent([WireHistory.Removal].self, forKey: .deferredRemovals)
         disabled_conversations = try fields.decodeIfPresent([String].self, forKey: .disabled_conversations) ?? []
         disabled_workspaces = try fields.decodeIfPresent([String].self, forKey: .disabled_workspaces) ?? []
         updated_at = try fields.decodeIfPresent(String.self, forKey: .updated_at)

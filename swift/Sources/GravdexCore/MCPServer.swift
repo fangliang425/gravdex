@@ -11,6 +11,10 @@ enum MCPDispatcher {
         "version": GravdexMeta.version,
     ]
 
+    private static let turnTimeoutSchema: [String: Any] = [
+        "type": "number", "minimum": TurnTimeout.minimumSeconds, "maximum": TurnTimeout.maximumSeconds,
+        "default": TurnTimeout.defaultSeconds, "description": "Seconds without Codex turn activity. Progress resets the idle timer."
+    ]
     static let toolsSchema: [[String: Any]] = [
         [
             "name": "codex_list_models",
@@ -28,9 +32,10 @@ enum MCPDispatcher {
                     "model": ["type": "string"],
                     "service_tier": ["type": "string"],
                     "agy_conversation_id": ["type": "string"],
+                    "binding_id": ["type": "string", "description": "Wire ID supplied by Gravdex when routing a bound call."],
                     "reasoning_effort": ["type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "ultra"]],
                     "thread_id": ["type": "string"],
-                    "timeout_sec": ["type": "number", "minimum": 10, "maximum": 3600],
+                    "timeout_sec": turnTimeoutSchema,
                 ],
                 "required": ["prompt"],
                 "additionalProperties": false,
@@ -47,10 +52,11 @@ enum MCPDispatcher {
                     "model": ["type": "string"],
                     "service_tier": ["type": "string"],
                     "agy_conversation_id": ["type": "string"],
+                    "binding_id": ["type": "string", "description": "Wire ID supplied by Gravdex when routing a bound call."],
                     "reasoning_effort": ["type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "ultra"]],
                     "sandbox": ["type": "string", "enum": ["workspace-write", "read-only"], "default": "workspace-write"],
                     "thread_id": ["type": "string"],
-                    "timeout_sec": ["type": "number", "minimum": 10, "maximum": 3600],
+                    "timeout_sec": turnTimeoutSchema,
                 ],
                 "required": ["prompt", "cwd"],
                 "additionalProperties": false,
@@ -67,10 +73,11 @@ enum MCPDispatcher {
                     "model": ["type": "string"],
                     "service_tier": ["type": "string"],
                     "agy_conversation_id": ["type": "string"],
+                    "binding_id": ["type": "string", "description": "Wire ID supplied by Gravdex when routing a bound call."],
                     "reasoning_effort": ["type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "ultra"]],
                     "sandbox": ["type": "string", "enum": ["workspace-write", "read-only"], "default": "workspace-write"],
                     "thread_id": ["type": "string"],
-                    "timeout_sec": ["type": "number", "minimum": 10, "maximum": 7200],
+                    "timeout_sec": turnTimeoutSchema,
                 ],
                 "required": ["prompt", "cwd"],
                 "additionalProperties": false,
@@ -274,10 +281,14 @@ enum MCPDispatcher {
             guard let v = args[key] as? Double, v.isFinite else { return fallback }
             return Swift.max(lo, Swift.min(hi, v))
         }
+        func turnTimeout() -> TimeInterval {
+            clampedTimeout("timeout_sec", fallback: Double(TurnTimeout.defaultSeconds),
+                           min: Double(TurnTimeout.minimumSeconds), max: Double(TurnTimeout.maximumSeconds))
+        }
 
         // Only absent routing options may use a default. A malformed value
         // must never select another conversation or grant write access.
-        for key in ["sandbox", "agy_conversation_id", "thread_id", "cwd"] where args[key] != nil {
+        for key in ["sandbox", "agy_conversation_id", "thread_id", "cwd", "binding_id"] where args[key] != nil {
             _ = try reqStr(key)
         }
         switch name {
@@ -294,7 +305,7 @@ enum MCPDispatcher {
                 serviceTier: args["service_tier"] as? String,
                 threadId: args["thread_id"] as? String,
                 agyId: args["agy_conversation_id"] as? String,
-                timeoutSec: clampedTimeout("timeout_sec", fallback: 600, min: 10, max: 3600)
+                timeoutSec: turnTimeout(), expectedWire: args["binding_id"] as? String
             )
             return ("\(formatHeader(res))\n\((res["text"] as? String) ?? "")", res)
 
@@ -307,8 +318,8 @@ enum MCPDispatcher {
                 serviceTier: args["service_tier"] as? String,
                 sandbox: (args["sandbox"] as? String) ?? "workspace-write",
                 threadId: args["thread_id"] as? String,
-                timeoutSec: clampedTimeout("timeout_sec", fallback: 900, min: 10, max: 3600),
-                agyId: args["agy_conversation_id"] as? String
+                timeoutSec: turnTimeout(),
+                agyId: args["agy_conversation_id"] as? String, expectedWire: args["binding_id"] as? String
             )
             return ("\(formatHeader(res.dict))\n\(res.text)", res.dict)
 
@@ -321,8 +332,8 @@ enum MCPDispatcher {
                 serviceTier: args["service_tier"] as? String,
                 sandbox: (args["sandbox"] as? String) ?? "workspace-write",
                 threadId: args["thread_id"] as? String,
-                timeoutSec: clampedTimeout("timeout_sec", fallback: 1800, min: 10, max: 7200),
-                agyId: args["agy_conversation_id"] as? String
+                timeoutSec: turnTimeout(),
+                agyId: args["agy_conversation_id"] as? String, expectedWire: args["binding_id"] as? String
             )
             let d = job.toDict()
             return ("\(formatHeader(d))\n\(jsonText(d))", d)

@@ -36,7 +36,7 @@ final class WireHistory {
         _ = try Self.check(jobs, directory: true)
         _ = try Self.check(telemetry, directory: false)
         _ = try Self.check(telemetry.appendingPathExtension("lock"), directory: false)
-        let store = stores[jobs] ?? JobFileStore(dir: jobs)
+        let store = stores[jobs] ?? JobFileStore(dir: jobs, wire: wire)
         stores[jobs] = store
         return Files(jobs: store, telemetry: telemetry)
     }
@@ -56,6 +56,9 @@ final class WireHistory {
             if let folder = try? directory(route), let entry = metadata[folder], entry.digest == expected {
                 return entry.wire
             }
+            // A crash between metadata replacement and the registry commit
+            // leaves the last committed bytes in the same private folder.
+            if let previous = try? recover(route, expected: expected) { return previous }
             var unavailable = route
             unavailable.enabled = false
             return unavailable
@@ -73,6 +76,26 @@ final class WireHistory {
         return URL(fileURLWithPath: wire.cwd, isDirectory: true)
             .appendingPathComponent("gravdex", isDirectory: true)
             .appendingPathComponent(wire.id, isDirectory: true)
+    }
+
+    private func recover(_ wire: SessionBinding, expected: Data) throws -> SessionBinding? {
+        guard let folder = try directory(wire) else { return nil }
+        let backup = folder.appendingPathComponent(".binding.previous")
+        guard try Self.check(backup, directory: false),
+              let data = try GravdexPaths.readFileWithStamp(path: backup.path)?.data,
+              Data(SHA256.hash(data: data)) == expected else { return nil }
+        let previous = try JSONDecoder().decode(SessionBinding.self, from: data)
+        guard previous.sameConnection(as: wire) else { return nil }
+        try GravdexPaths.atomicWrite(data, to: folder.appendingPathComponent("binding.json"), mode: 0o600, createParent: false)
+        metadata.removeValue(forKey: folder)
+        try? FileManager.default.removeItem(at: backup)
+        return previous
+    }
+
+    func committed(_ wire: SessionBinding) {
+        guard let folder = try? location(wire) else { return }
+        let backup = folder.appendingPathComponent(".binding.previous")
+        if (try? Self.check(backup, directory: false)) == true { try? FileManager.default.removeItem(at: backup) }
     }
 
     func directory(_ wire: SessionBinding) throws -> URL? {
@@ -124,6 +147,12 @@ final class WireHistory {
             let data = try encoder.encode(wire)
             let digest = Data(SHA256.hash(data: data))
             let meta = folder.appendingPathComponent("binding.json")
+            if exists, let expected = routes[wire.id]?.historyHash, expected != digest,
+               let old = try GravdexPaths.readFileWithStamp(path: meta.path)?.data,
+               Data(SHA256.hash(data: old)) == expected {
+                try GravdexPaths.atomicWrite(old, to: folder.appendingPathComponent(".binding.previous"),
+                                             mode: 0o600, createParent: false)
+            }
             try GravdexPaths.atomicWrite(data, to: meta, mode: 0o600, createParent: false)
             if let stamp = FileStamp(meta) { metadata[folder] = (stamp, wire, digest) }
             routes[wire.id] = SessionBinding(id: wire.id, agy_conversation_id: wire.agy_conversation_id,
@@ -145,6 +174,9 @@ final class WireHistory {
     }
 
     func removal(_ wire: SessionBinding) throws -> Removal? {
+        // A missing project has no reachable folder to erase. Never recreate
+        // it just to disconnect, or follow a replacement symlink.
+        guard try Self.check(URL(fileURLWithPath: wire.cwd), directory: true) else { return nil }
         guard let folder = try directory(wire), let stamp = FileStamp(linkPath: folder.path) else { return nil }
         return Removal(cwd: wire.cwd, id: wire.id, device: stamp.device, inode: stamp.inode)
     }
@@ -176,6 +208,52 @@ final class WireHistory {
             cached?.messages.append(message)
             if let hit = cached, hit.messages.count > hit.limit { cached?.messages.removeFirst() }
             cached?.stamp = stamp
+        }
+    }
+
+    // Keep malformed, unrelated and standalone records byte-for-byte. Commit
+    // the destination first so a retry after a crash can deduplicate by ID.
+    func migrateMessages(from source: URL, wires: [SessionBinding]) throws {
+        guard !wires.isEmpty, try Self.check(source, directory: false) else { return }
+        try GravdexPaths.withFileLock(url: source) {
+            guard let data = try GravdexPaths.readFileWithStamp(path: source.path)?.data else { return }
+            let decoder = JSONDecoder()
+            var groups: [String: [(id: String, bytes: Data)]] = [:]
+            var keep = Data()
+            var start = data.startIndex
+            while start < data.endIndex {
+                let end = data[start...].firstIndex(of: 10).map { $0 + 1 } ?? data.endIndex
+                let line = data[start..<end]
+                start = end
+                guard let msg = try? decoder.decode(BridgeMessage.self, from: line), let id = msg.binding_id,
+                      wires.contains(where: { $0.id == id && $0.historyHash == nil &&
+                          (msg.agy_conversation_id == nil || msg.agy_conversation_id == $0.agy_conversation_id) &&
+                          (msg.codex_thread_id == nil || msg.codex_thread_id == $0.codex_thread_id) }) else {
+                    keep.append(line)
+                    continue
+                }
+                groups[id, default: []].append((msg.id, line))
+            }
+            guard !groups.isEmpty else { return }
+            for wire in wires {
+                guard let rows = groups[wire.id] else { continue }
+                try ensureDirectory(wire)
+                guard let folder = try directory(wire) else { throw POSIXError(.ENOENT) }
+                let log = folder.appendingPathComponent("messages.jsonl")
+                guard try Self.check(log, directory: false) else { throw POSIXError(.ENOENT) }
+                let current = try Data(contentsOf: log)
+                var ids = Set(current.split(separator: 10).compactMap { try? decoder.decode(BridgeMessage.self, from: $0).id })
+                var prefix = Data()
+                for row in rows where ids.insert(row.id).inserted {
+                    prefix.append(row.bytes)
+                    if prefix.last != 10 { prefix.append(10) }
+                }
+                if !prefix.isEmpty {
+                    prefix.append(current)
+                    try GravdexPaths.atomicWrite(prefix, to: log, mode: 0o600, createParent: false)
+                }
+            }
+            try GravdexPaths.atomicWrite(keep, to: source, mode: 0o600, createParent: false)
         }
     }
 

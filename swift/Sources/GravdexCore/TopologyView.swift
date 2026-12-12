@@ -929,7 +929,13 @@ struct TopologyStudioView: View, Equatable {
                 } else if selected != nil {
                     StatusPill(text: t("不同项目", "Other Repo"), color: palette.subtle)
                 } else if isWired {
-                    StatusPill(text: wiredBinding?.enabled == true ? t("已连线", "Wired") : t("已暂停", "Paused"), color: wiredBinding?.enabled == true ? palette.ok : palette.subtle)
+                    let held = vm.runtime.persistentThreads.contains { $0.threadId == cx.id }
+                    if wiredBinding?.enabled != true {
+                        StatusPill(text: t("已暂停", "Paused"), color: palette.subtle)
+                    } else {
+                        StatusPill(text: held ? t("连线占用", "Held by wire") : t("等待接管", "Waiting for Codex"),
+                                   color: held ? palette.ok : palette.warn)
+                    }
                 }
             }
             Text(cx.name).font(.system(size: 13, weight: .semibold)).foregroundColor(palette.text).lineLimit(1)

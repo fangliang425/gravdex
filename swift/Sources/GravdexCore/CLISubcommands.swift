@@ -318,6 +318,7 @@ public enum CLISubcommands {
                 inner["cwd"] = wire.cwd
                 inner["agy_conversation_id"] = wire.agy_conversation_id
                 inner["thread_id"] = wire.codex_thread_id
+                inner["binding_id"] = wire.id
                 if let model = wire.model?.nonempty { inner["model"] = model }
                 if let effort = wire.reasoning_effort?.nonempty { inner["reasoning_effort"] = effort }
                 if let tier = wire.service_tier?.nonempty { inner["service_tier"] = tier }
@@ -385,6 +386,7 @@ public enum CLISubcommands {
     private static func runMCPStdio() -> Int32 {
         Darwin.signal(SIGPIPE, SIG_IGN)
         let engine = CodexEngine.shared
+        let relay = StdioRelay(engine: engine)
         let group = DispatchGroup()
         let writer = NSLock()
         let slots = DispatchSemaphore(value: 16)
@@ -400,7 +402,7 @@ public enum CLISubcommands {
             slots.wait()
             DispatchQueue.global().async(group: group) {
                 defer { slots.signal() }
-                guard let obj = MCPDispatcher.process(data: line, engine: engine) else { return }
+                guard let obj = relay.dispatch(line) else { return }
                 emitObject(obj)
             }
         }

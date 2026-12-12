@@ -2,6 +2,13 @@
 
 All notable changes to **Gravdex** (originally evolved from [`poliucode/antigravity-codex-mcp`](https://github.com/poliucode/antigravity-codex-mcp)) are documented in this file.
 
+## [4.2.1] - 2026-12-12
+
+- Claim a local Codex thread when wiring and unsubscribe on disconnect. Route stdio requests through the desktop owner when available.
+- Show elapsed time and activity for synchronous and background calls. Keep progress messages out of final replies. Renew the idle timeout on turn activity.
+- Keep each wire’s messages, job records and telemetry in the project. Reject stale hook calls after reconnecting and recover interrupted metadata updates.
+- Protect concurrent workspace writes across processes and check the application destination before installing.
+
 ## [4.2.0] - 2026-12-04
 
 ### Added

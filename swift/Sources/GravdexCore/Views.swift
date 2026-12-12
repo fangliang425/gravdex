@@ -141,6 +141,12 @@ final class GravdexViewModel: ObservableObject {
 
     // Pre-indexed O(1) caches rebuilt only when their source collections mutate.
     private(set) var runningJobs: [JobRecord] = []
+    var foregroundJob: JobRecord? { runningJobs.first { $0.turn_id != nil } ?? runningJobs.first }
+
+    func runningJob(for wire: SessionBinding) -> JobRecord? {
+        let matches = runningJobs.lazy.filter { $0.binding_id == wire.id && $0.thread_id == wire.codex_thread_id }
+        return matches.first { $0.turn_id != nil } ?? matches.first
+    }
     private var runningJobThreads = Set<String>()
     var runningThreadIds: Set<String> { runningJobThreads.union(runtime.activeThreadIds) }
     private(set) var activeWires: [SessionBinding] = []
@@ -226,6 +232,7 @@ final class GravdexViewModel: ObservableObject {
     @Published var cancelling = Set<String>()
     @Published var isSendingMessage = false
     private let refreshQueue = DispatchQueue(label: "gravdex.ui.refresh", qos: .userInitiated)
+    private let wireQueue = DispatchQueue(label: "gravdex.ui.wires", qos: .userInitiated)
     var scheduledRefreshInterval: TimeInterval? { timer?.timeInterval }
     private var observing = false
     private var isRefreshing = false
@@ -518,11 +525,15 @@ final class GravdexViewModel: ObservableObject {
     }
 
     func closePersistentThread(_ tid: String) {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            _ = try? self?.engine.manageThreads(action: "close", threadId: tid)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, engine] in
+            let result = Result { try engine.manageThreads(action: "close", threadId: tid) }
             DispatchQueue.main.async {
-                self?.refreshLocalState()
-                self?.showToast(self?.t("已释放内存会话", "Released in-memory thread") ?? "")
+                guard let self else { return }
+                self.refreshLocalState()
+                switch result {
+                case .success: self.showToast(self.t("已释放内存会话", "Released in-memory thread"))
+                case .failure(let error): self.showToast(error.localizedDescription)
+                }
             }
         }
     }
@@ -611,10 +622,13 @@ final class GravdexViewModel: ObservableObject {
             let effort = codex.reasoning_effort.isEmpty ? runtime.defaultEffort : codex.reasoning_effort
             let choice = modelOptionsById[model]?.selection(effort: effort, tier: runtime.serviceTier)
             let tier = choice?.tier ?? runtime.serviceTier
-            editBindings({
-                try $0.upsertBinding(agyId: agy.id, agyTitle: agy.title, codexId: codex.id, codexTitle: codex.name,
-                                     cwd: agy.workspace_path, model: model, effort: choice?.effort ?? effort,
-                                     codexCwd: codex.cwd, serviceTier: tier, rules: rules)
+            showToast(t("正在接管 Codex 会话…", "Opening the Codex thread…"))
+            editBindings({ [engine] store in
+                try engine.connectWire(threadId: codex.id, cwd: agy.workspace_path) {
+                    try store.upsertBinding(agyId: agy.id, agyTitle: agy.title, codexId: codex.id, codexTitle: codex.name,
+                                            cwd: agy.workspace_path, model: model, effort: choice?.effort ?? effort,
+                                            codexCwd: codex.cwd, serviceTier: tier, rules: rules)
+                }
             }) { [weak self] wire in
                 guard let self else { return }
                 self.activeBindingId = wire.id
@@ -689,7 +703,7 @@ final class GravdexViewModel: ObservableObject {
         pendingDisconnect = nil
         let id = wire.id
         guard bindingsById[id]?.sameConnection(as: wire) == true else { return }
-        editBindings({ try $0.deleteBinding(id: id) }) { [weak self] in
+        editBindings({ [engine] _ in try engine.disconnectWire(wire) }) { [weak self] in
             guard let self else { return }
             self.conversationDrafts.removeValue(forKey: id)
             self.bindings.removeAll { $0.id == id }
@@ -709,7 +723,7 @@ final class GravdexViewModel: ObservableObject {
     }
 
     private func editBindings<T>(_ operation: @escaping (BindingStore) throws -> T, done: @escaping (T) -> Void) {
-        refreshQueue.async { [weak self, engine] in
+        wireQueue.async { [weak self, engine] in
             let result = Result { try operation(engine.bindingStore) }
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -872,7 +886,7 @@ struct GravdexRootView: View {
         .alert(item: $vm.pendingDisconnect) { wire in
             let path = "\(wire.cwd)/gravdex/\(wire.id)/"
             let warning = vm.runningThreadIds.contains(wire.codex_thread_id)
-                ? t("\n\n正在执行的任务不会自动停止。", "\n\nRunning tasks will keep going.") : ""
+                ? t("\n\n当前任务将继续，结束后会释放 Codex 会话。", "\n\nThe current task will finish before Codex releases the thread.") : ""
             return Alert(
                 title: Text(t("断开连线并删除记录？", "Disconnect and delete history?")),
                 message: Text("\(vm.agyTitle(for: wire)) ↔ \(wire.codex_title)\n\n" +
@@ -1048,7 +1062,7 @@ struct GravdexRootView: View {
     // MARK: - Tab 1: Overview (Exact Codex Monitor Aesthetic)
 
     private func overviewView(compact: Bool) -> some View {
-        let heroJob = vm.runningJobs.first ?? vm.jobs.first
+        let heroJob = vm.foregroundJob ?? vm.jobs.first
         let isRunning = heroJob?.status == "running"
         let phase = heroJob?.orbPhase ?? .idle
 
@@ -1161,7 +1175,8 @@ struct GravdexRootView: View {
                         .font(.system(size: 11.5))
                         .foregroundColor(palette.subtle)
                     Spacer()
-                    if isRunning, let jid = heroJob?.job_id {
+                    if let job = heroJob, job.canCancel {
+                        let jid = job.job_id
                         Button(t("中断任务", "Cancel")) { vm.cancelJob(jid) }.disabled(vm.cancelling.contains(jid))
                             .buttonStyle(.bordered)
                             .tint(palette.err)
@@ -1468,10 +1483,12 @@ struct GravdexRootView: View {
                                 .font(.system(size: 12, design: .monospaced))
                                 .foregroundColor(palette.warn)
                             Spacer()
-                            Button(t("中断释放锁", "Cancel & Unlock")) { vm.cancelJob(w.ownerId) }.disabled(vm.cancelling.contains(w.ownerId))
-                                .buttonStyle(.bordered)
-                                .tint(palette.err)
-                                .controlSize(.small)
+                            if vm.runningJobs.contains(where: { $0.job_id == w.ownerId && $0.canCancel }) {
+                                Button(t("中断释放锁", "Cancel & Unlock")) { vm.cancelJob(w.ownerId) }.disabled(vm.cancelling.contains(w.ownerId))
+                                    .buttonStyle(.bordered)
+                                    .tint(palette.err)
+                                    .controlSize(.small)
+                            }
                         }
                         .padding(11)
                         .background(RoundedRectangle(cornerRadius: 10).fill(palette.warn.opacity(0.12)))
@@ -1498,9 +1515,14 @@ struct GravdexRootView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
-                        Button(t("释放", "Release")) { vm.closePersistentThread(th.threadId) }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                        if vm.binding(forCodex: th.threadId) != nil {
+                            Label(t("连线占用", "Held by wire"), systemImage: "lock.fill")
+                                .font(.caption).foregroundColor(palette.accent)
+                        } else {
+                            Button(t("释放", "Release")) { vm.closePersistentThread(th.threadId) }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                        }
                     }
                     .padding(.horizontal, 11)
                     .padding(.vertical, 8)
@@ -1594,15 +1616,7 @@ struct GravdexRootView: View {
 
     private func heroPhaseLabel(job: JobRecord?) -> String {
         guard let j = job else { return t("空闲", "Idle") }
-        if j.status == "running" {
-            switch j.orbPhase {
-            case .coding: return t("编辑文件", "Editing Files")
-            case .executing: return t("运行命令", "Running Command")
-            case .waiting: return t("等待响应", "Waiting")
-            case .connecting: return t("正在连接", "Connecting")
-            default: return t("深度思考", "Thinking")
-            }
-        }
+        if j.status == "running" { return j.orbPhase.activityLabel(vm.language) }
         return GravdexFmt.jobStatusLabel(j.status, lang: vm.language)
     }
 
@@ -1881,7 +1895,7 @@ private struct JobsPane: View, HealthRowProviding {
                         }
                         HStack(spacing: 6) {
                             Spacer()
-                            if job.status == "running" {
+                            if job.canCancel {
                                 Button(t("中断", "Cancel")) { vm.cancelJob(job.job_id) }.disabled(cancelling.contains(job.job_id))
                                     .buttonStyle(.bordered)
                                     .tint(palette.err)
@@ -2139,7 +2153,7 @@ struct MenuBarPopoverView: View {
             QuotaCards(quota: vm.quota, palette: palette, compact: true, language: vm.language, windowCard: miniQuota)
 
             // 5. Running Job Interrupt Strip (only when busy)
-            if let active = vm.runningJobs.first {
+            if let active = vm.foregroundJob {
                 HStack(spacing: 8) {
                     ParticleOrbView(phase: active.orbPhase, size: 22, palette: palette, isVisible: vm.isPopoverShown)
                     VStack(alignment: .leading, spacing: 1) {
@@ -2149,10 +2163,12 @@ struct MenuBarPopoverView: View {
                         Text(active.progress_note).font(.system(size: 10.5)).foregroundColor(palette.muted).lineLimit(1)
                     }
                     Spacer()
-                    Button(t("中断", "Stop")) { vm.cancelJob(active.job_id) }.disabled(vm.cancelling.contains(active.job_id))
-                        .buttonStyle(.bordered)
-                        .tint(.red)
-                        .controlSize(.mini)
+                    if active.canCancel {
+                        Button(t("中断", "Stop")) { vm.cancelJob(active.job_id) }.disabled(vm.cancelling.contains(active.job_id))
+                            .buttonStyle(.bordered)
+                            .tint(.red)
+                            .controlSize(.mini)
+                    }
                 }
                 .padding(9)
                 .popoverCard(palette)

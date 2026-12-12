@@ -308,6 +308,7 @@ import Testing
                 print(json.dumps({"id": req["id"], "result": {"thread": {"id": params["threadId"], "cwd": resumed_cwd}}}), flush=True)
             elif method == "turn/start":
                 print(json.dumps({"id": req["id"], "result": {"turn": {"id": "turn-1"}}}), flush=True)
+                print(json.dumps({"method":"item/completed","params":{"threadId":params["threadId"],"item":{"type":"agentMessage","phase":"final_answer","text":"ok"}}}),flush=True)
                 print(json.dumps({"method": "turn/completed", "params": {"threadId": params["threadId"], "turn": {"id": "turn-1", "status": "completed"}}}), flush=True)
             else:
                 print(json.dumps({"id": req["id"], "result": {}}), flush=True)

@@ -12,6 +12,19 @@ BUILD_DIR="$ROOT/swift/build"
 APP_BUNDLE="$BUILD_DIR/${APP_NAME}.app"
 INSTALL_DEST="${INSTALL_DEST:-/Applications/${APP_NAME}.app}"
 
+if [[ -z "$APP_NAME" || "$APP_NAME" == */* || "$APP_NAME" == "." || "$APP_NAME" == ".." ]]; then
+  echo "Invalid application name" >&2
+  exit 1
+fi
+if [[ "${1:-}" == "--install" && ( -e "$INSTALL_DEST" || -L "$INSTALL_DEST" ) ]]; then
+  if [[ -L "$INSTALL_DEST" || "$INSTALL_DEST" != *.app || ! -d "$INSTALL_DEST" ||
+        ! -x "$INSTALL_DEST/Contents/MacOS/$APP_NAME" ||
+        "$(plutil -extract CFBundleIdentifier raw -o - "$INSTALL_DEST/Contents/Info.plist" 2>/dev/null)" != "$BUNDLE_ID" ]]; then
+    echo "Refusing to replace a destination that is not the expected application bundle." >&2
+    exit 1
+  fi
+fi
+
 echo "==> Generating Retina App Icon (.icns)..."
 rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR/Gravdex.iconset"

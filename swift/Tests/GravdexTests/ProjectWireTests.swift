@@ -181,6 +181,98 @@ import Testing
         #expect(store.listMessages(bindingId: first.id).isEmpty)
     }
 
+    @Test func missingProjectAndReplacedCleanupDoNotBlockOtherWires() throws {
+        let dir = try tempDir(), fm = FileManager.default
+        defer { try? fm.removeItem(at: dir) }
+        let project = dir.appendingPathComponent("deleted")
+        try fm.createDirectory(at: project, withIntermediateDirectories: false)
+        let store = store(dir)
+        let old = try bind(store, project)
+        try fm.removeItem(at: project)
+        try store.deleteBinding(id: old.id)
+        #expect(!fm.fileExists(atPath: project.path))
+        let first = try bind(store, dir)
+        let folder = dir.appendingPathComponent("gravdex/\(first.id)")
+        var index = try JSONDecoder().decode(BindingsDocument.self, from: Data(contentsOf: store.bindingsURL))
+        index.pendingRemoval = try WireHistory().removal(first)
+        index.bindings = []
+        try GravdexPaths.atomicWriteJSON(index, to: store.bindingsURL)
+        try fm.moveItem(at: folder, to: dir.appendingPathComponent("moved"))
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        try Data("keep".utf8).write(to: folder.appendingPathComponent("marker"))
+        let reopened = self.store(dir)
+        let next = try bind(reopened, dir, agy: "new", codex: "new")
+        try reopened.deleteBinding(id: next.id)
+        #expect(try String(contentsOf: folder.appendingPathComponent("marker")) == "keep")
+        #expect(reopened.loadDocument().bindings.isEmpty)
+    }
+
+    @Test func staleHookCannotReachEvenTheSameEndpointsAfterReconnecting() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = store(dir)
+        let old = try bind(store, dir)
+        let args: [String: Any] = ["ServerName": "codex", "ToolName": "codex_ask", "Arguments": ["prompt": "old"]]
+        let hook = CLISubcommands.handlePreToolAutoWire(payload: ["conversationId": "a", "cwd": dir.path,
+            "toolCall": ["name": "call_mcp_tool", "args": args]], store: store)
+        let params = try #require((hook["overwrite"] as? [String: Any])?["Arguments"] as? [String: String])
+        #expect(params["binding_id"] == old.id)
+        try store.deleteBinding(id: old.id)
+        let new = try bind(store, dir)
+        let engine = CodexEngine(jobStore: JobFileStore(dir: dir.appendingPathComponent("jobs")),
+                                 telemetryStore: TelemetryStore(fileURL: dir.appendingPathComponent("stats")),
+                                 bindingStore: store, quotaURL: dir.appendingPathComponent("q"),
+                                 configURL: dir.appendingPathComponent("config"), binaryLookup: { nil })
+        defer { engine.shutdown() }
+        for tool in ["codex_ask", "codex_run_task", "codex_start_task"] {
+            let res = MCPDispatcher.handleMessage(engine: engine, message: [
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": ["name": tool, "arguments": params] as [String: Any]
+            ]).response
+            #expect((res?["result"] as? [String: Any])?["isError"] as? Bool == true)
+        }
+        #expect(store.listMessages(bindingId: new.id).isEmpty)
+    }
+
+    @Test func interruptedMetadataWriteRecoversOnlyCommittedSettings() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = store(dir)
+        let wire = try bind(store, dir)
+        let index = try JSONDecoder().decode(BindingsDocument.self, from: Data(contentsOf: store.bindingsURL))
+        let writer = WireHistory()
+        _ = writer.restore(index)
+        var changed = wire
+        changed.model = "never-committed"
+        try writer.save(changed)
+        let recovered = self.store(dir)
+        #expect(try recovered.resolveBinding(agyId: "a", cwd: dir.path) == wire)
+        try recovered.setConversationDisabled(agyId: "a", disabled: true)
+        #expect(recovered.loadDocument().bindings.first?.enabled == false)
+    }
+
+    @Test func legacyMessagesMoveToTheirWireWithoutLosingUnrelatedLines() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = store(dir)
+        let wire = try bind(store, dir)
+        let folder = dir.appendingPathComponent("gravdex/\(wire.id)")
+        try FileManager.default.removeItem(at: folder)
+        try GravdexPaths.atomicWriteJSON(BindingsDocument(bindings: [wire]), to: store.bindingsURL)
+        let msg = BridgeMessage(id: "old", ts: "old", ts_ms: 1, binding_id: wire.id, agy_conversation_id: "a",
+                                codex_thread_id: "t", direction: "agy_to_codex", status: "sent", content: "history")
+        var unrelated = msg
+        unrelated.id = "keep"
+        unrelated.binding_id = nil
+        try GravdexPaths.appendJSONLine(JSONEncoder().encode(msg), to: store.messagesURL)
+        try GravdexPaths.appendJSONLine(JSONEncoder().encode(unrelated), to: store.messagesURL)
+        let fresh = self.store(dir)
+        #expect(fresh.listMessages(bindingId: wire.id) == [msg])
+        #expect(try Data(contentsOf: folder.appendingPathComponent("messages.jsonl")).split(separator: 10).count == 1)
+        try fresh.deleteBinding(id: wire.id)
+        #expect(fresh.listMessages() == [unrelated])
+        #expect(!FileManager.default.fileExists(atPath: folder.path))
+    }
+
     @Test func restartFinishesOnlyTheInterruptedDisconnect() throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -569,6 +661,7 @@ import Testing
             if method == "turn/start": result = {"turn":{"id":str(req["id"])}}
             print(json.dumps({"id":req["id"],"result":result}),flush=True)
             if method == "turn/start":
+                print(json.dumps({"method":"item/completed","params":{"threadId":"t","item":{"type":"agentMessage","phase":"final_answer","text":"ok"}}}),flush=True)
                 print(json.dumps({"method":"turn/completed","params":{"threadId":"t","turn":{"id":str(req["id"]),"status":"completed"}}}),flush=True)
         """#
         try Data(program.utf8).write(to: exe)
