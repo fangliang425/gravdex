@@ -264,7 +264,7 @@ enum MCPDispatcher {
 
     private static func dispatchTool(engine: CodexEngine, name: String, args: [String: Any]) throws -> (String, [String: Any]) {
         func reqStr(_ key: String) throws -> String {
-            guard let v = args[key] as? String, !v.trimmingCharacters(in: .whitespaces).isEmpty else {
+            guard let v = args[key] as? String, !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw NSError(domain: "GravdexMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "Missing required parameter '\(key)'."])
             }
             if key == "job_id" && !JobFileStore.validID(v) { throw POSIXError(.EINVAL) }
@@ -275,6 +275,11 @@ enum MCPDispatcher {
             return Swift.max(lo, Swift.min(hi, v))
         }
 
+        // Only absent routing options may use a default. A malformed value
+        // must never select another conversation or grant write access.
+        for key in ["sandbox", "agy_conversation_id", "thread_id", "cwd"] where args[key] != nil {
+            _ = try reqStr(key)
+        }
         switch name {
         case "codex_list_models":
             let res = try engine.listModels()
@@ -289,7 +294,7 @@ enum MCPDispatcher {
                 serviceTier: args["service_tier"] as? String,
                 threadId: args["thread_id"] as? String,
                 agyId: args["agy_conversation_id"] as? String,
-                timeoutSec: clampedTimeout("timeout_sec", fallback: 600, min: 10, max: 7200)
+                timeoutSec: clampedTimeout("timeout_sec", fallback: 600, min: 10, max: 3600)
             )
             return ("\(formatHeader(res))\n\((res["text"] as? String) ?? "")", res)
 
@@ -302,7 +307,7 @@ enum MCPDispatcher {
                 serviceTier: args["service_tier"] as? String,
                 sandbox: (args["sandbox"] as? String) ?? "workspace-write",
                 threadId: args["thread_id"] as? String,
-                timeoutSec: clampedTimeout("timeout_sec", fallback: 900, min: 10, max: 7200),
+                timeoutSec: clampedTimeout("timeout_sec", fallback: 900, min: 10, max: 3600),
                 agyId: args["agy_conversation_id"] as? String
             )
             return ("\(formatHeader(res.dict))\n\(res.text)", res.dict)

@@ -20,6 +20,7 @@ struct UIStateSnapshot {
     var includesBindings: Bool = true
     var includesMessages: Bool = true
     var includesSyncedProjects: Bool = true
+    var messageBindingId: String? = nil
 }
 
 @MainActor
@@ -87,11 +88,40 @@ final class GravdexViewModel: ObservableObject {
     }
     private(set) var feedRevision = 0
     @Published var wireEditor: WireEditor?
+    @Published var pendingDisconnect: SessionBinding?
     @Published var conversationVisible = true
     var conversationDrafts: [String: String] = [:]
     var selectedWire: SessionBinding? { activeBindingId.flatMap { bindingsById[$0] } ?? bindings.first }
     var showsConversation: Bool { conversationVisible && selectedWire != nil }
-    @Published var activeBindingId: String? = nil
+    @Published var activeBindingId: String? = nil {
+        didSet {
+            guard oldValue != activeBindingId else { return }
+            if composerSandbox != "read-only" { composerSandbox = "read-only" }
+            if !bridgeMessages.isEmpty { bridgeMessages = [] }
+            if !applyingSnapshot, let id = activeBindingId { loadConversation(id) }
+            else if loadingConversation { loadingConversation = false }
+        }
+    }
+    private var applyingSnapshot = false
+    @Published private(set) var loadingConversation = false
+    private var conversationRead: DispatchWorkItem?
+    private let conversationQueue = DispatchQueue(label: "gravdex.ui.conversation", qos: .userInitiated)
+
+    // Switching does not wait for the job list, quota and session catalogs.
+    private func loadConversation(_ id: String) {
+        conversationRead?.cancel()
+        loadingConversation = true
+        let work = DispatchWorkItem { [weak self, engine] in
+            let rows = engine.bindingStore.listMessages(bindingId: id, limit: 1000)
+            DispatchQueue.main.async {
+                guard let self, self.activeBindingId == id, self.loadingConversation else { return }
+                if self.bridgeMessages != rows { self.bridgeMessages = rows }
+                self.loadingConversation = false
+            }
+        }
+        conversationRead = work
+        conversationQueue.async(execute: work)
+    }
     @Published var selectedJobId: String? = nil
     @Published private(set) var creatingThread = false
     @Published var loadingTopology = false
@@ -298,12 +328,14 @@ final class GravdexViewModel: ObservableObject {
         let includeBindings = !periodic || uiVisible
         let includeMessages = !periodic || (isMainWindowVisible && showsConversation)
         let includeSynced = !periodic || onTopology
+        let requestedWire = activeBindingId
         refreshQueue.async { [weak self, engine] in
             let options = needsModels ? engine.listModelOptions(force: false) : nil
             let (stats, jobs) = engine.listMergedJobs(limit: 60)
             let doc = includeBindings ? engine.bindingStore.loadDocument() : nil
             let sessions = doc.map { engine.bindingStore.listAgySessions(document: $0) } ?? []
-            let messages = includeMessages ? engine.bindingStore.listMessages(limit: 1000) : []
+            let target = doc?.bindings.first { $0.id == requestedWire }?.id ?? doc?.bindings.first?.id
+            let messages = includeMessages ? target.map { engine.bindingStore.listMessages(bindingId: $0, limit: 1000) } ?? [] : []
             let synced = (includeSynced ? doc.map { engine.bindingStore.syncedProjects($0) } : nil) ?? []
             let snapshot = UIStateSnapshot(
                 stats: stats,
@@ -318,7 +350,8 @@ final class GravdexViewModel: ObservableObject {
                 modelOptions: options,
                 includesBindings: includeBindings,
                 includesMessages: includeMessages,
-                includesSyncedProjects: includeSynced
+                includesSyncedProjects: includeSynced,
+                messageBindingId: target
             )
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -335,6 +368,8 @@ final class GravdexViewModel: ObservableObject {
     }
 
     func apply(_ snapshot: UIStateSnapshot) {
+        applyingSnapshot = true
+        defer { applyingSnapshot = false }
         if modelOptions.isEmpty, let loaded = snapshot.modelOptions, !loaded.isEmpty { modelOptions = loaded }
         if stats != snapshot.stats { stats = snapshot.stats }
         if jobs != snapshot.jobs { jobs = snapshot.jobs }
@@ -383,8 +418,12 @@ final class GravdexViewModel: ObservableObject {
                 }
             }
         }
-        if snapshot.includesMessages && bridgeMessages != snapshot.messages {
-            bridgeMessages = snapshot.messages
+        if snapshot.includesMessages {
+            if let id = snapshot.messageBindingId, id != selectedWire?.id {
+                if !loadingConversation, let target = selectedWire?.id { loadConversation(target) }
+            } else if !loadingConversation {
+                if bridgeMessages != snapshot.messages { bridgeMessages = snapshot.messages }
+            }
         }
         updateTimer()
         onMenuBarNeedsUpdate?()
@@ -642,11 +681,20 @@ final class GravdexViewModel: ObservableObject {
         }
     }
 
-    func deleteBinding(_ id: String) {
+    func requestDisconnect(_ id: String) {
+        pendingDisconnect = bindingsById[id]
+    }
+
+    func confirmDisconnect(_ wire: SessionBinding) {
+        pendingDisconnect = nil
+        let id = wire.id
+        guard bindingsById[id]?.sameConnection(as: wire) == true else { return }
         editBindings({ try $0.deleteBinding(id: id) }) { [weak self] in
             guard let self else { return }
+            self.conversationDrafts.removeValue(forKey: id)
+            self.bindings.removeAll { $0.id == id }
             if self.activeBindingId == id { self.activeBindingId = nil }
-            self.showToast(self.t("已断开连线", "Wire disconnected"))
+            self.showToast(self.t("已断开连线并删除本次记录", "Disconnected and deleted this wire’s history"))
         }
     }
 
@@ -820,6 +868,19 @@ struct GravdexRootView: View {
                     .padding(.bottom, 18)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             } }.allowsHitTesting(false).animation(.easeOut(duration: 0.2), value: vm.toastMessage)
+        }
+        .alert(item: $vm.pendingDisconnect) { wire in
+            let path = "\(wire.cwd)/gravdex/\(wire.id)/"
+            let warning = vm.runningThreadIds.contains(wire.codex_thread_id)
+                ? t("\n\n正在执行的任务不会自动停止。", "\n\nRunning tasks will keep going.") : ""
+            return Alert(
+                title: Text(t("断开连线并删除记录？", "Disconnect and delete history?")),
+                message: Text("\(vm.agyTitle(for: wire)) ↔ \(wire.codex_title)\n\n" +
+                    t("将永久删除下方目录，包括本次对话、任务、统计和连线设置。两端的原始会话会保留。",
+                      "This permanently deletes the folder below, including this wire’s messages, tasks, statistics and settings. Both original sessions are kept.") +
+                    "\n\n" + path + warning),
+                primaryButton: .destructive(Text(t("断开并删除", "Disconnect and Delete"))) { vm.confirmDisconnect(wire) },
+                secondaryButton: .cancel(Text(t("取消", "Cancel"))))
         }
         .sheet(item: $vm.wireEditor) { editor in
             WireRulesSheet(editor: editor, palette: palette, language: vm.language) { rules in

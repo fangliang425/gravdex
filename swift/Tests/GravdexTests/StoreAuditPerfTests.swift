@@ -413,6 +413,45 @@ import Testing
         #expect(merged.default_model == nil)
     }
 
+    @Test func failedJobCreationDoesNotStartWorkOrReserveTheProject() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = makeStore(dir, syncEnabled: false)
+        let wire = try store.upsertBinding(agyId: "a", agyTitle: "", codexId: "c", codexTitle: "",
+                                           cwd: dir.path, model: nil, effort: nil)
+        let jobs = dir.appendingPathComponent("gravdex/\(wire.id)/jobs")
+        try Data().write(to: jobs) // A file blocking the directory.
+        let engine = CodexEngine(jobStore: JobFileStore(dir: dir.appendingPathComponent("unbound-jobs")),
+                                 telemetryStore: TelemetryStore(fileURL: dir.appendingPathComponent("t")),
+                                 bindingStore: store, quotaURL: dir.appendingPathComponent("q"),
+                                 configURL: dir.appendingPathComponent("c"), binaryLookup: { nil })
+        defer { engine.shutdown() }
+        #expect(throws: Error.self) { try engine.startTask(prompt: "test", cwd: dir.path, agyId: "a") }
+        #expect(engine.listActiveJobs().isEmpty)
+        #expect(engine.buildRuntimeSnapshot().activeWriters.isEmpty)
+        #expect(store.listMessages().isEmpty)
+    }
+
+    @Test func runningJobSurvivesHistoryLimitAndExternalUpdates() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = JobFileStore(dir: dir)
+        let live = dir.appendingPathComponent("live.json")
+        try Data(#"{"job_id":"live","status":"running","server_pid":\#(getpid()),"started_at_ts":1}"#.utf8).write(to: live)
+        for i in 2...150 {
+            try Data(#"{"job_id":"job\#(i)","status":"completed","started_at_ts":\#(i)}"#.utf8)
+                .write(to: dir.appendingPathComponent("job\(i).json"))
+        }
+        #expect(store.listJobs(limit: 1).first?.job_id == "live")
+        let start = DispatchTime.now().uptimeNanoseconds
+        var total = 0
+        for _ in 0..<200 { total += store.listJobs(limit: 60).count }
+        print("BENCH job_list_150_running ns/op=\((DispatchTime.now().uptimeNanoseconds - start) / 200)")
+        #expect(total == 12_000)
+        try Data(#"{"job_id":"live","status":"completed","started_at_ts":1}"#.utf8).write(to: live, options: .atomic)
+        #expect(store.listJobs(limit: 1).first?.job_id == "job150")
+    }
+
     @Test func jobFileStoreOrphanStampExternalDirCreationAndHiddenPrune() throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -629,7 +668,7 @@ import Testing
         try FileManager.default.createDirectory(at: jobsDir, withIntermediateDirectories: true)
         let seedJobs = JobFileStore(dir: jobsDir)
         for i in 0..<100 {
-            seedJobs.writeJob(JobRecord(
+            try seedJobs.writeJob(JobRecord(
                 job_id: "job_\(i)", status: "completed", phase: "completed", cwd: projectDirs[0].path,
                 sandbox: "read-only", model: "gpt-6.2-astra", reasoning_effort: "low", service_tier: "priority",
                 thread_id: "t\(i)", turn_id: "turn-\(i)", prompt_preview: "prompt \(i)", progress_note: "done",

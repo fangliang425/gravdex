@@ -858,6 +858,7 @@ enum OrbPhase: String, Equatable {
 struct JobRecord: Codable, Equatable, Identifiable {
     var id: String { job_id }
     var job_id: String
+    var binding_id: String? = nil
     var status: String // running | completed | failed | cancelled | interrupted | orphaned
     var phase: String
     var cwd: String
@@ -889,6 +890,30 @@ struct JobRecord: Codable, Equatable, Identifiable {
         ["completed", "failed", "cancelled", "interrupted", "orphaned"].contains(status)
     }
 
+    // A detached task can still be stopped and must count towards quit warnings.
+    var withoutHistory: Self {
+        var copy = self
+        copy.binding_id = nil
+        copy.thread_id = nil
+        copy.turn_id = nil
+        copy.cwd = ""
+        copy.prompt_preview = ""
+        copy.progress_note = GravdexL10n.text("连线已断开", "Wire disconnected")
+        copy.summary_text = ""
+        copy.steps = []
+        copy.changed_files = []
+        copy.diff_stat = ""
+        copy.error = nil
+        copy.wait_command = ""
+        return copy
+    }
+
+    static func runningFirst(_ a: Self, _ b: Self) -> Bool {
+        if (a.status == "running") != (b.status == "running") { return a.status == "running" }
+        if a.started_at_ts == b.started_at_ts { return a.job_id < b.job_id }
+        return a.started_at_ts > b.started_at_ts
+    }
+
     var orbPhase: OrbPhase {
         if status == "running", phase == "waiting" { return .waiting }
         return OrbPhase.resolve(isRunning: status == "running", status: status, steps: steps)
@@ -897,7 +922,7 @@ struct JobRecord: Codable, Equatable, Identifiable {
     func toDict() -> [String: Any] {
         var d: [String: Any] = [
             "job_id": job_id,
-            "effective_sandbox": effective_sandbox ?? (sandbox == "read-only" ? "read-only" : "danger-full-access"),
+            "effective_sandbox": effective_sandbox ?? (sandbox == "read-only" ? "read-only" : "unknown"),
             "status": status,
             "phase": phase,
             "cwd": cwd,
@@ -1038,6 +1063,13 @@ struct SessionBinding: Codable, Equatable, Identifiable {
     var last_activity_at: String?
     var message_count: Int?
     var collaboration: WireRules? = nil
+    var last_hook_at: Double? = nil
+    var historyHash: Data? = nil
+
+    func sameConnection(as other: Self) -> Bool {
+        id == other.id && cwd == other.cwd && agy_conversation_id == other.agy_conversation_id &&
+            codex_thread_id == other.codex_thread_id
+    }
 
     var rules: WireRules { collaboration ?? WireRules() }
 }
@@ -1045,6 +1077,7 @@ struct SessionBinding: Codable, Equatable, Identifiable {
 struct BindingsDocument: Codable {
     var version: Int = 1
     var bindings: [SessionBinding] = []
+    var pendingRemoval: WireHistory.Removal? = nil
     var disabled_conversations: [String] = []
     var disabled_workspaces: [String] = []
     var updated_at: String?
@@ -1186,6 +1219,7 @@ extension JobRecord {
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         job_id = try fields.decodeIfPresent(String.self, forKey: .job_id) ?? ""
+        binding_id = try fields.decodeIfPresent(String.self, forKey: .binding_id)
         status = try fields.decodeIfPresent(String.self, forKey: .status) ?? ""
         phase = try fields.decodeIfPresent(String.self, forKey: .phase) ?? ""
         cwd = try fields.decodeIfPresent(String.self, forKey: .cwd) ?? ""
@@ -1221,6 +1255,7 @@ extension BindingsDocument {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         version = try fields.decodeIfPresent(Int.self, forKey: .version) ?? 1
         bindings = try fields.decodeIfPresent([SessionBinding].self, forKey: .bindings) ?? []
+        pendingRemoval = try fields.decodeIfPresent(WireHistory.Removal.self, forKey: .pendingRemoval)
         disabled_conversations = try fields.decodeIfPresent([String].self, forKey: .disabled_conversations) ?? []
         disabled_workspaces = try fields.decodeIfPresent([String].self, forKey: .disabled_workspaces) ?? []
         updated_at = try fields.decodeIfPresent(String.self, forKey: .updated_at)
@@ -1245,6 +1280,8 @@ extension SessionBinding {
         last_activity_at = try fields.decodeIfPresent(String.self, forKey: .last_activity_at)
         message_count = try fields.decodeIfPresent(Int.self, forKey: .message_count)
         collaboration = try fields.decodeIfPresent(WireRules.self, forKey: .collaboration)
+        last_hook_at = try fields.decodeIfPresent(Double.self, forKey: .last_hook_at)
+        historyHash = try fields.decodeIfPresent(Data.self, forKey: .historyHash)
     }
 }
 

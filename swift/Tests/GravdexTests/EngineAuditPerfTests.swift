@@ -533,9 +533,28 @@ private final class RawHTTPClient {
         #expect(quotaCalls2.count == 1)
 
         // B21: sendDirectMessage preserves binding service_tier and completes cleanly.
-        let dmJob = try engine.sendDirectMessage(bindingId: wire.id, prompt: "hello", sandbox: "read-only")
+        let dmJob = try engine.sendDirectMessage(bindingId: wire.id, prompt: "hello password=fixture-only", sandbox: "read-only")
         let dmDone = try engine.waitTask(jobId: dmJob.job_id, maxWaitSec: 5)
         #expect(dmDone.status == "completed" && dmDone.service_tier == "priority")
+        #expect(dmJob.prompt_preview == "hello password=***")
+        #expect(try String(contentsOf: rpcLog).contains("hello password=fixture-only"))
+        #expect(try !String(contentsOf: proj.appendingPathComponent("gravdex/\(wire.id)/telemetry.jsonl")).contains("fixture-only"))
+        #expect(jobs.readJob(dmJob.job_id)?.prompt_preview == "hello password=***")
+
+        let detached = try engine.startTask(prompt: "slow-cancel", cwd: proj.path, agyId: "agy-1")
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        while try engine.taskStatus(jobId: detached.job_id).turn_id == nil && ProcessInfo.processInfo.systemUptime < deadline {
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        try bindings.deleteBinding(id: wire.id)
+        let remaining = try #require(engine.listActiveJobs().first { $0.job_id == detached.job_id })
+        #expect(remaining.prompt_preview.isEmpty && remaining.cwd.isEmpty && remaining.thread_id == nil)
+        #expect(try engine.cancelTask(jobId: detached.job_id).status == "cancelled")
+        #expect(throws: Error.self) { try engine.cancelTask(jobId: detached.job_id) }
+        #expect(!FileManager.default.fileExists(atPath: proj.appendingPathComponent("gravdex/\(wire.id)").path))
+        _ = try bindings.upsertBinding(agyId: wire.agy_conversation_id, agyTitle: wire.agy_title,
+                                       codexId: wire.codex_thread_id, codexTitle: wire.codex_title,
+                                       cwd: wire.cwd, model: wire.model, effort: wire.reasoning_effort)
 
         // B17: Unexpected subprocess crash clears persistentThreads (no ghost resident threads) and wakes callers.
         do {

@@ -12,12 +12,12 @@ private struct TranscriptRow {
     let start: Int
     let last: Bool
 
-    static func measure(_ message: BridgeMessage, width: CGFloat, color: NSColor) -> [Self] {
+    static func measure(_ message: BridgeMessage, width: CGFloat) -> [Self] {
         let body = NSMutableAttributedString(attributedString: NSAttributedString(MarkdownInlineCache.attributed(for: message.content)))
         let range = NSRange(location: 0, length: body.length)
         let style = NSMutableParagraphStyle()
         style.lineSpacing = 3
-        body.addAttributes([.font: NSFont.systemFont(ofSize: 13), .foregroundColor: color, .paragraphStyle: style], range: range)
+        body.addAttributes([.font: NSFont.systemFont(ofSize: 13), .paragraphStyle: style], range: range)
         body.enumerateAttribute(.inlinePresentationIntent, in: range) { value, span, _ in
             guard let value = value as? NSNumber else { return }
             let intent = InlinePresentationIntent(rawValue: value.uintValue)
@@ -75,7 +75,6 @@ final class TranscriptScrollView: NSScrollView, NSTableViewDataSource, NSTableVi
     private var restoring = false
     private var measuredWidth: CGFloat = 0
     private var renderedWidth: CGFloat = 0
-    private var renderedColor: Bool?
     private var work: Task<Void, Never>?
     private var onPosition: ((Bool) -> Void)?
     private var copied: (() -> Void)?
@@ -112,15 +111,31 @@ final class TranscriptScrollView: NSScrollView, NSTableViewDataSource, NSTableVi
         let restyle = self.palette != palette || self.language != language
         self.palette = palette
         self.language = language
-        if self.revision != revision || restyle {
+        if restyle {
+            // Neither color nor the localized header affects body layout.
+            // Keep the current selection and let recycled cells pick up the new theme.
+            table.enumerateAvailableRowViews { rowView, index in
+                guard self.rows.indices.contains(index), let cell = rowView.view(atColumn: 0) as? MessageCell else { return }
+                cell.restyle(self.rows[index], palette: palette, language: language)
+            }
+        }
+        if self.revision != revision {
             self.revision = revision
-            self.messages = messages
-            prepare(reuse: !restyle)
+            if self.messages != messages {
+                self.messages = messages
+                prepare(reuse: true)
+            }
         }
         if self.jump != jump {
             self.jump = jump
             scrollToEnd()
         }
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        let follow = !reading && !restoring && !rows.isEmpty && newSize.height != frame.height
+        super.setFrameSize(newSize)
+        if follow { scrollToEnd() }
     }
 
     override func layout() {
@@ -156,9 +171,8 @@ final class TranscriptScrollView: NSScrollView, NSTableViewDataSource, NSTableVi
         let width = floor(contentSize.width)
         guard width > 60 else { return }
         work?.cancel()
-        let old = reuse && renderedWidth == width && renderedColor == palette.isDark ? rows : []
+        let old = reuse && renderedWidth == width ? rows : []
         measuredWidth = width
-        let color = NSColor(palette.text)
         let items = messages
         work = Task.detached(priority: .userInitiated) { [weak self] in
             let cache = Dictionary(grouping: old, by: { $0.message.id })
@@ -169,7 +183,7 @@ final class TranscriptScrollView: NSScrollView, NSTableViewDataSource, NSTableVi
                 if let hit = cache[message.id], hit.first?.message == message {
                     ready.append(contentsOf: hit.reversed())
                 } else {
-                    let parts = autoreleasepool { TranscriptRow.measure(message, width: width, color: color) }
+                    let parts = autoreleasepool { TranscriptRow.measure(message, width: width) }
                     ready.append(contentsOf: parts.reversed())
                 }
                 // Present the newest screen first. Backfill long histories without
@@ -189,21 +203,36 @@ final class TranscriptScrollView: NSScrollView, NSTableViewDataSource, NSTableVi
         let anchor = reading && rows.indices.contains(first) ? rows[first] : nil
         let offset = anchor == nil ? 0 : y - table.rect(ofRow: first).minY
         let count = rows.count
-        let append = count > 0 && next.count > count && zip(rows, next).allSatisfy { $0.text === $1.text }
+        // At the history limit an incoming reply also evicts rows at the top.
+        // Preserve the existing AppKit cells (including the text selection).
+        let dropped = next.first.flatMap { head in rows.firstIndex { $0.text === head.text } } ?? count
+        let retained = count - dropped
+        let incremental = retained > 0 && retained <= next.count &&
+            zip(rows.dropFirst(dropped), next).allSatisfy { $0.text === $1.text && $0.message.id == $1.message.id }
+        var selection: (row: TranscriptRow, range: NSRange)?
+        if !incremental || dropped > 0 {
+            table.enumerateAvailableRowViews { view, index in
+                guard self.rows.indices.contains(index), let cell = view.view(atColumn: 0) as? MessageCell,
+                      cell.selection.length > 0 else { return }
+                selection = (self.rows[index], cell.selection)
+            }
+        }
         restoring = true
         renderedWidth = measuredWidth
-        renderedColor = palette.isDark
         rows = next
-        if append {
+        if incremental {
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0
-                table.insertRows(at: IndexSet(integersIn: count..<next.count), withAnimation: [])
+                table.beginUpdates()
+                if dropped > 0 { table.removeRows(at: IndexSet(integersIn: 0..<dropped), withAnimation: []) }
+                if next.count > retained { table.insertRows(at: IndexSet(integersIn: retained..<next.count), withAnimation: []) }
+                table.endUpdates()
             }
         } else {
             table.reloadData()
         }
         table.layoutSubtreeIfNeeded()
-        if append && reading {
+        if incremental && dropped == 0 && reading {
             contentView.scroll(to: CGPoint(x: 0, y: y))
             reflectScrolledClipView(contentView)
         } else if let anchor {
@@ -216,6 +245,11 @@ final class TranscriptScrollView: NSScrollView, NSTableViewDataSource, NSTableVi
         }
         restoring = false
         scrolled()
+        if let selection, let index = rows.firstIndex(where: {
+            $0.start == selection.row.start && $0.message == selection.row.message && $0.text.isEqual(to: selection.row.text)
+        }), let cell = table.view(atColumn: 0, row: index, makeIfNecessary: true) as? MessageCell {
+            cell.selection = selection.range
+        }
         // AppKit can tile a legacy scroller synchronously on reload without a
         // layout callback. Reflow now, not on the next incoming message.
         if floor(contentSize.width) != measuredWidth { prepare(reuse: false) }
@@ -241,6 +275,10 @@ private final class MessageCell: NSTableCellView {
     private let marker = NSView()
     private let line = NSView()
     private var content = ""
+    var selection: NSRange {
+        get { body.selectedRange() }
+        set { body.setSelectedRange(newValue) }
+    }
     private var copied: (() -> Void)?
     override var isFlipped: Bool { true }
 
@@ -291,6 +329,14 @@ private final class MessageCell: NSTableCellView {
     }
 
     func apply(_ row: TranscriptRow, palette: GravdexPalette, language: AppLanguage, copied: (() -> Void)?) {
+        body.textStorage?.setAttributedString(row.text)
+        body.setSelectedRange(NSRange(location: 0, length: 0))
+        content = row.message.content
+        self.copied = copied
+        restyle(row, palette: palette, language: language)
+    }
+
+    func restyle(_ row: TranscriptRow, palette: GravdexPalette, language: AppLanguage) {
         let msg = row.message
         for item in [marker, sender, copyButton, detail] { item.isHidden = row.start != 0 }
         line.isHidden = !row.last
@@ -313,10 +359,7 @@ private final class MessageCell: NSTableCellView {
         copyButton.contentTintColor = NSColor(palette.muted)
         copyButton.toolTip = t("复制消息", "Copy message")
         copyButton.setAccessibilityLabel(t("复制消息", "Copy message"))
-        body.textStorage?.setAttributedString(row.text)
-        body.setSelectedRange(NSRange(location: 0, length: 0))
-        content = msg.content
-        self.copied = copied
+        body.textColor = NSColor(palette.text)
         needsLayout = true
     }
 

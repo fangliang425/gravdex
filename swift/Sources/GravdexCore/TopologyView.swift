@@ -67,7 +67,7 @@ enum FastTextSearch {
         private let asciiLowerNeedle: [UInt8]?
 
         init(_ query: String) {
-            let trimmed = query.trimmingCharacters(in: .whitespaces)
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
             self.raw = trimmed
             if trimmed.isEmpty {
                 self.asciiLowerNeedle = []
@@ -166,14 +166,12 @@ enum TopologyFiltering {
 
     @inline(__always)
     private static func matchesCodex(_ thread: CodexThreadInfo, query q: FastTextSearch.Query) -> Bool {
-        q.matches(thread.name) || q.matches(thread.project_name) || q.matches(thread.preview) || q.matches(thread.id)
+        q.matches(thread.name) || q.matches(thread.project_name) || q.matches(thread.preview) || q.matches(thread.id) || q.matches(thread.branch)
     }
 
     static func filterMessages(_ messages: [BridgeMessage], activeBinding: SessionBinding?) -> [BridgeMessage] {
-        guard let b = activeBinding else { return Array(messages.suffix(20)) }
-        return messages.filter {
-            $0.binding_id == b.id || ($0.binding_id == nil && $0.codex_thread_id == b.codex_thread_id)
-        }
+        guard let b = activeBinding else { return [] }
+        return messages.filter { $0.binding_id == b.id }
     }
 }
 
@@ -527,7 +525,7 @@ struct TopologyStudioView: View, Equatable {
                                     .font(.system(size: 11.5, weight: .medium))
                                     .foregroundColor(palette.text)
                                 Button {
-                                    vm.deleteBinding(wire.id)
+                                    vm.requestDisconnect(wire.id)
                                 } label: {
                                     Image(systemName: "xmark")
                                         .font(.system(size: 9, weight: .bold)).frame(width: 18, height: 18).contentShape(Rectangle())
@@ -563,7 +561,7 @@ struct TopologyStudioView: View, Equatable {
                     vm.pairingAgyId = nil
                 },
                 onDeleteWire: { wireId in
-                    vm.deleteBinding(wireId)
+                    vm.requestDisconnect(wireId)
                 }
             ) {
                 HStack(alignment: .top, spacing: 0) {
@@ -747,7 +745,7 @@ struct TopologyStudioView: View, Equatable {
                     NSPasteboard.general.setString(wire.codex_thread_id, forType: .string)
                     vm.showToast(t("已复制 Codex ID", "Codex ID copied"))
                 }
-                Button(t("断开连线", "Disconnect"), role: .destructive) { vm.deleteBinding(wire.id) }
+                Button(t("断开连线", "Disconnect"), role: .destructive) { vm.requestDisconnect(wire.id) }
             } label: { Image(systemName: "ellipsis.circle") }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             .accessibilityLabel(t("连线操作", "Wire actions"))

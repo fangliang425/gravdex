@@ -145,6 +145,95 @@ import Testing
         #expect(self.store(dir).listAgySessions().isEmpty)
     }
 
+    @Test func eachConnectionHasItsOwnHistoryAndReconnectStartsEmpty() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = store(dir)
+        let project = dir.appendingPathComponent("同一项目")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        try #require(GitAudit.runGit(["init", "-q"], cwd: project.path).0 == 0)
+        let first = try bind(store, project)
+        let folder = project.appendingPathComponent("gravdex/\(first.id)")
+        let metadata = folder.appendingPathComponent("binding.json")
+        let log = folder.appendingPathComponent("messages.jsonl")
+        let fm = FileManager.default
+        #expect(fm.fileExists(atPath: metadata.path) && fm.fileExists(atPath: log.path))
+        _ = try store.appendMessage(bindingId: first.id, agyId: "a", codexId: "t", direction: "agy_to_codex", content: "question")
+        _ = try store.appendMessage(bindingId: first.id, agyId: "a", codexId: "t", direction: "codex_to_agy", content: "answer")
+        #expect(!fm.fileExists(atPath: store.messagesURL.path))
+        try store.setConversationDisabled(agyId: "a", disabled: true)
+        let snapshot = try JSONDecoder().decode(SessionBinding.self, from: Data(contentsOf: metadata))
+        #expect(snapshot.id == first.id && !snapshot.enabled && snapshot.message_count == 2)
+        #expect(try Data(contentsOf: log).split(separator: 10).count == 2)
+        #expect(GitAudit.runGit(["check-ignore", "-q", "--", "gravdex/\(first.id)/messages.jsonl"], cwd: project.path).0 == 0)
+        #expect(self.store(dir).listMessages(bindingId: first.id).map(\.content) == ["question", "answer"])
+        let sibling = try bind(store, project, agy: "b", codex: "other")
+        try Data("keep".utf8).write(to: project.appendingPathComponent("gravdex/user.txt"))
+        try store.deleteBinding(id: first.id)
+        #expect(!fm.fileExists(atPath: folder.path))
+        #expect(fm.fileExists(atPath: project.appendingPathComponent("gravdex/\(sibling.id)/binding.json").path))
+        #expect(try String(contentsOf: project.appendingPathComponent("gravdex/user.txt")) == "keep")
+        let next = try bind(store, project)
+        #expect(next.id != first.id)
+        #expect(throws: Error.self) { try store.appendMessage(bindingId: first.id, agyId: "a", codexId: "t", direction: "codex_to_agy", content: "late") }
+        #expect(!fm.fileExists(atPath: folder.path))
+        #expect(store.listMessages(bindingId: next.id).isEmpty)
+        #expect(store.listMessages(bindingId: first.id).isEmpty)
+    }
+
+    @Test func restartFinishesOnlyTheInterruptedDisconnect() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = store(dir)
+        let first = try bind(store, dir)
+        let sibling = try bind(store, dir, agy: "b", codex: "second")
+        let folder = dir.appendingPathComponent("gravdex/\(first.id)")
+        let other = dir.appendingPathComponent("gravdex/\(sibling.id)")
+        var index = try JSONDecoder().decode(BindingsDocument.self, from: Data(contentsOf: store.bindingsURL))
+        index.pendingRemoval = try WireHistory().removal(first)
+        #expect(index.pendingRemoval != nil)
+        index.bindings.removeAll { $0.id == first.id }
+        try GravdexPaths.atomicWriteJSON(index, to: store.bindingsURL)
+        let reopened = self.store(dir)
+        #expect(!FileManager.default.fileExists(atPath: folder.path))
+        #expect(FileManager.default.fileExists(atPath: other.path))
+        #expect(reopened.loadDocument().pendingRemoval == nil)
+        #expect(reopened.loadDocument().bindings == [sibling])
+        #expect(try !String(contentsOf: store.bindingsURL).contains(first.id))
+        let meta = other.appendingPathComponent("binding.json")
+        var altered = sibling
+        altered.model = "untrusted"
+        try GravdexPaths.atomicWriteJSON(altered, to: meta)
+        let fresh = self.store(dir)
+        #expect(throws: Error.self) { try fresh.resolveBinding(agyId: "b", cwd: dir.path) }
+    }
+
+    @Test func interruptedLogAndUnsafeDirectoryDoNotLoseOrRedirectMessages() throws {
+        let dir = try tempDir(), external = try tempDir()
+        defer { for d in [dir, external] { try? FileManager.default.removeItem(at: d) } }
+        let store = store(dir), fm = FileManager.default
+        let wire = try bind(store, dir)
+        let root = dir.appendingPathComponent("gravdex")
+        let file = root.appendingPathComponent("\(wire.id)/messages.jsonl")
+        try Data("{partial".utf8).write(to: file)
+        _ = try store.appendMessage(bindingId: wire.id, agyId: "a", codexId: "t", direction: "agy_to_codex", content: "saved")
+        #expect(self.store(dir).listMessages(bindingId: wire.id).map(\.content) == ["saved"])
+        try fm.removeItem(at: file)
+        let engine = CodexEngine(jobStore: JobFileStore(dir: dir.appendingPathComponent("unbound")),
+                                 telemetryStore: TelemetryStore(fileURL: dir.appendingPathComponent("t")),
+                                 bindingStore: store, quotaURL: dir.appendingPathComponent("q"),
+                                 configURL: dir.appendingPathComponent("config"), binaryLookup: { nil })
+        defer { engine.shutdown() }
+        #expect(throws: Error.self) { try engine.sendDirectMessage(bindingId: wire.id, prompt: "unsaved", sandbox: "read-only") }
+        #expect(engine.listActiveJobs().isEmpty)
+        let moved = external.appendingPathComponent("moved")
+        try fm.moveItem(at: root, to: moved)
+        try fm.createSymbolicLink(at: root, withDestinationURL: moved)
+        #expect(throws: Error.self) { try store.deleteBinding(id: wire.id) }
+        #expect(fm.fileExists(atPath: moved.appendingPathComponent(wire.id).path))
+        #expect(store.loadDocument().bindings.count == 1)
+    }
+
     @Test func oneToOneIncludingPausedWires() throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -300,6 +389,7 @@ import Testing
             #expect(result["decision"] as? String == "allow" && arguments["thread_id"] == "t")
             #expect(arguments["model"] == "gpt-6.2-sol" && arguments["reasoning_effort"] == "high" && arguments["service_tier"] == "ultrafast")
             #expect(arguments["agy_conversation_id"] == "a")
+            #expect((try? String(contentsOf: store.runtimeCtxURL))?.contains("\"conversation_id\":\"a\"") != true)
             #expect(hook("b", dir, tool)["decision"] as? String == "deny")
             denied { _ = try store.resolveBinding(cwd: dir.path) }
             #expect(hook("a", other, tool)["decision"] as? String == "deny")
@@ -328,6 +418,8 @@ import Testing
         var rules = WireRules(delegate: false, discuss: true)
         rules.discussionText += "\n- 保留证据甲。"
         _ = try store.updateRules(id: wire.id, rules: rules)
+        #expect(try !String(contentsOf: store.bindingsURL).contains("保留证据甲"))
+        #expect(self.store(dir).loadDocument().bindings.first?.collaboration == rules)
         let only = try String(contentsOf: file)
         #expect(only.hasPrefix(header) && only.hasSuffix("\r\n\r\n其他约定\r\n"))
         #expect(only.contains("codex_ask") && only.contains("不限回合") && !only.contains("#### 分工执行"))
@@ -512,8 +604,30 @@ import Testing
         #expect(turns.compactMap { $0["serviceTier"] as? String } == ["ultrafast", "default"])
         #expect(turns.compactMap { $0["effort"] as? String } == ["high", "medium"])
         #expect(turns.compactMap { $0["threadId"] as? String } == ["t", "t"])
-        let records = try Data(contentsOf: telemetry).split(separator: 10).map { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let policies = turns.compactMap { $0["sandboxPolicy"] as? [String: Any] }
+        #expect(policies.compactMap { $0["type"] as? String } == ["readOnly", "workspaceWrite"])
+        #expect(policies.last?["networkAccess"] as? Bool == false)
+        #expect(job.effective_sandbox == "workspace-write" && finished.effective_sandbox == "workspace-write")
+        let folder = dir.appendingPathComponent("gravdex/\(wire.id)")
+        #expect(!FileManager.default.fileExists(atPath: telemetry.path))
+        #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("jobs/\(job.job_id).json").path))
+        let persisted = folder.appendingPathComponent("jobs/\(job.job_id).json")
+        for _ in 0..<100 where !FileManager.default.fileExists(atPath: persisted.path) { Thread.sleep(forTimeInterval: 0.005) }
+        #expect(FileManager.default.fileExists(atPath: persisted.path))
+        let records = try Data(contentsOf: folder.appendingPathComponent("telemetry.jsonl")).split(separator: 10).map { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        #expect(records.compactMap { $0?["effective_sandbox"] as? String } == ["read-only", "workspace-write"])
         #expect(records.compactMap { $0?["service_tier"] as? String } == ["ultrafast", "default"])
+
+        #expect(engine.listMergedJobs().0.totalCalls == 2)
+        let cli = Process(), output = Pipe()
+        cli.executableURL = try builtCLI()
+        cli.arguments = ["--wait", job.job_id, "--timeout", "2"]
+        cli.environment = ["GRAVDEX_CONFIG_DIR": dir.path, "GRAVDEX_BINDINGS_FILE": store.bindingsURL.path]
+        cli.standardOutput = output
+        try cli.run()
+        let waited = try output.fileHandleForReading.readToEnd() ?? Data()
+        cli.waitUntilExit()
+        #expect(cli.terminationStatus == 0 && String(decoding: waited, as: UTF8.self).contains(job.job_id))
 
         let request: [String: Any] = ["jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": [
             "name": "codex_run_task", "arguments": ["cwd": dir.path, "prompt": "fixture", "service_tier": "priority",
@@ -522,6 +636,18 @@ import Testing
         let rpcResult = try #require(response["result"] as? [String: Any])
         let header = try #require((rpcResult["content"] as? [[String: Any]])?.first?["text"] as? String)
         #expect(rpcResult["isError"] as? Bool == false && header.contains("Tier: default") && header.contains("Thread: t") && header.contains(astra.id))
+        #expect(header.contains("effective_sandbox: workspace-write"))
+
+        for change: [String: Any] in [["sandbox": false], ["prompt": " \r\n\t"]] {
+            var invalid = request
+            var parameters = try #require(request["params"] as? [String: Any])
+            var arguments = try #require(parameters["arguments"] as? [String: Any])
+            arguments.merge(change) { _, new in new }
+            parameters["arguments"] = arguments
+            invalid["params"] = parameters
+            let reply = MCPDispatcher.handleMessage(engine: engine, message: invalid).response
+            #expect((reply?["result"] as? [String: Any])?["isError"] as? Bool == true)
+        }
 
         _ = try store.updateRules(id: wire.id, rules: WireRules(delegate: false, discuss: true))
         let review = try engine.ask(prompt: "检查取舍", cwd: dir.path, model: nil, effort: nil, threadId: nil, agyId: "a")
@@ -536,6 +662,18 @@ import Testing
         try Data(#"{"use_gravdex_bindings":false}"#.utf8).write(to: local)
         let standalone = try engine.ask(prompt: "test", cwd: dir.path, model: "manual", effort: "low", serviceTier: "priority", threadId: "t", agyId: "unwired")
         #expect(standalone["model"] as? String == "manual" && standalone["service_tier"] as? String == "priority")
+        _ = try engine.ask(prompt: "wired hook", cwd: dir.path, model: nil, effort: nil, threadId: "t", agyId: "a")
+        #expect(store.listMessages(bindingId: wire.id).contains { $0.content == "wired hook" })
+        let direct = try engine.sendDirectMessage(bindingId: wire.id, prompt: "pinned", sandbox: "read-only")
+        #expect(direct.binding_id == wire.id)
+        _ = try engine.waitTask(jobId: direct.job_id, maxWaitSec: 5)
+        #expect(store.listMessages(bindingId: wire.id).contains { $0.content == "pinned" })
+        try store.deleteBinding(id: wire.id)
+        #expect(!FileManager.default.fileExists(atPath: folder.path))
+        #expect(engine.listMergedJobs().0.totalCalls == 1)
+        #expect(!engine.listMergedJobs().1.contains { $0.job_id == job.job_id })
+        #expect(throws: Error.self) { try engine.taskStatus(jobId: job.job_id) }
+        #expect(throws: Error.self) { try engine.cancelTask(jobId: job.job_id) }
     }
 
     @Test func worktreeExcludeAndMalformedMarkers() throws {

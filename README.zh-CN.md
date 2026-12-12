@@ -133,7 +133,14 @@ flowchart LR
 - **直连本机官方二进制**：直接拉起你本机安装的 OpenAI 官方 `codex` 执行 `codex app-server --stdio`，与官方 IDE 插件和 Codex 桌面端使用完全一致的本地 JSON-RPC 接口。
 - **零凭证接触**：代码不读取、不解析、不上传 `~/.codex` 中的任何 Cookie 或登录态，鉴权完全交由官方客户端自行维护（如需按量 API Key 计费，可显式设置 `CODEX_ALLOW_API_KEY=1`）。
 - **本地网络与文件安全加固**：严格绑定 `127.0.0.1`，对 `Host` / `Origin` 实施 Fail-Closed DNS 重绑定校验（拒绝 `null` 及跨源请求返回 `403`），校验 `job_id` 防止路径穿越，使用 POSIX `flock` 保证多进程写安全，并自动脱敏日志中的 Bearer Token、JWT、API Key 等敏感凭据。
-- **数据纯本机留存**：所有任务记录、连线配置与遥测日志仅保存在本机 `~/.gemini/config/`，不向任何外部服务器发送数据。
+
+### 连线记录存在哪里
+
+每次连接都在双方共同的项目根目录创建 `gravdex/<连线编号>/`。其中 `binding.json` 保存连线配置，`messages.jsonl` 保存双方经 Gravdex 交换的消息，`jobs/` 保存异步任务，`telemetry.jsonl` 保存统计明细。对话面板显示当前连线最近 1,000 条消息。目录自带 Git 忽略规则。如果项目文件夹通过云盘共享，记录也可能被同步。
+
+暂停会保留记录。点击断开后，弹窗会显示将删除的目录。取消会保留连线和数据。确认后永久删除整个编号目录，包括手动放进去的文件。正在执行的任务不会自动停止。重连会生成新编号。Codex 和 Antigravity 的原始会话不受影响。
+
+本机 `~/.gemini/config/` 保存跨项目路由索引、会话列表缓存和全局偏好。索引中仅保留活动连线的路径、编号、两端 ID、启用状态和校验值。断开后移除对应条目。项目的 `GEMINI.md` 按现有机制同步协作规则。未使用连线的独立任务仍使用全局任务和统计目录。
 
 ---
 
@@ -247,9 +254,9 @@ open /Applications/Gravdex.app
 | `CODEX_LIVE_PORT` | `18923` | 内置 MCP Streamable HTTP 服务端口（`1024`–`65535`） |
 | `CODEX_BIN` | 自动探测 | 显式指定本机官方 `codex` 可执行文件路径 |
 | `CODEX_ALLOW_API_KEY` | 未开启 | 设为 `1` / `true` 时使用官方 `OPENAI_API_KEY` / `CODEX_API_KEY` 按量计费 |
-| `GRAVDEX_CONFIG_DIR` | `~/.gemini/config` | 自定义连线、遥测与运行状态存储目录 |
-| `CODEX_JOBS_DIR` | `~/.gemini/config/codex-jobs` | 自定义异步任务落盘目录 |
-| `CODEX_TELEMETRY_FILE` | `~/.gemini/config/codex-mcp-telemetry.jsonl` | 自定义本地遥测 JSONL 文件路径 |
+| `GRAVDEX_CONFIG_DIR` | `~/.gemini/config` | 全局索引、缓存和运行状态目录 |
+| `CODEX_JOBS_DIR` | `~/.gemini/config/codex-jobs` | 独立任务的记录目录 |
+| `CODEX_TELEMETRY_FILE` | `~/.gemini/config/codex-mcp-telemetry.jsonl` | 独立任务的统计文件 |
 | `BUNDLE_ID`（构建时） | `com.fangliang.gravdex` | 执行 `swift/build_gravdex.sh` 时自定义 macOS Bundle ID |
 | `INSTALL_DEST`（构建时） | `/Applications/Gravdex.app` | 执行 `swift/build_gravdex.sh --install` 时自定义安装路径 |
 

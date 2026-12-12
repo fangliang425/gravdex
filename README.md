@@ -133,7 +133,14 @@ flowchart LR
 - **Official Local Binary**: Gravdex spawns your locally installed official OpenAI `codex` binary in `codex app-server --stdio` mode — the exact JSON-RPC transport used by OpenAI's official IDE extensions and Codex Desktop.
 - **Zero Credential Handling**: Gravdex never reads, extracts, or transmits ChatGPT cookies, OAuth sessions, or tokens from `~/.codex`. Authentication stays 100% inside official Codex. (Set `CODEX_ALLOW_API_KEY=1` if you explicitly want API-key billing.)
 - **Strict Localhost Isolation**: Binds strictly to `127.0.0.1` with fail-closed `Host` and `Origin` validation (`null` and cross-origin requests receive `403 Forbidden`), `job_id` path traversal rejection, POSIX `flock` multi-process locking, and automatic secret redaction for Bearer tokens, JWTs, API keys, and basic-auth URLs.
-- **Local-Only Telemetry**: Job states and telemetry stay locally under `~/.gemini/config/` and never leave your machine.
+
+### Where wire history lives
+
+Each connection creates `gravdex/<wire-id>/` in the shared project root. It contains settings in `binding.json`, messages exchanged through Gravdex in `messages.jsonl`, async tasks in `jobs/` and statistics in `telemetry.jsonl`. The conversation panel shows the latest 1,000 messages for the selected wire. Each folder has its own Git ignore rules. File sharing and cloud sync services may still copy it.
+
+Pausing keeps the history. Disconnecting shows the exact folder to be deleted. Cancel keeps the connection and data. Confirm permanently removes that entire folder, including files you added yourself. Running tasks may continue. Reconnecting allocates a new ID. The original Codex and Antigravity sessions are preserved.
+
+The global directory `~/.gemini/config/` holds the routing index, session catalog cache and global preferences. Active routes contain the path, wire and endpoint IDs, enabled state and a checksum. Disconnecting removes the corresponding entry. The project’s `GEMINI.md` continues to reflect active collaboration rules. Standalone tasks keep their own global job and statistics paths.
 
 ---
 
@@ -247,9 +254,9 @@ Use **Chat** or ⇧⌘D to toggle the right panel. Scrolling up pauses automatic
 | `CODEX_LIVE_PORT` | `18923` | Localhost port for the built-in MCP Streamable HTTP server (`1024`–`65535`) |
 | `CODEX_BIN` | Auto-detected | Explicit path to the official `codex` binary |
 | `CODEX_ALLOW_API_KEY` | Disabled | Set to `1` / `true` to authenticate Codex using `OPENAI_API_KEY` / `CODEX_API_KEY` |
-| `GRAVDEX_CONFIG_DIR` | `~/.gemini/config` | Override directory for bindings, telemetry, and runtime state |
-| `CODEX_JOBS_DIR` | `~/.gemini/config/codex-jobs` | Override directory for persisted async job records |
-| `CODEX_TELEMETRY_FILE` | `~/.gemini/config/codex-mcp-telemetry.jsonl` | Override path for local telemetry JSONL log |
+| `GRAVDEX_CONFIG_DIR` | `~/.gemini/config` | Global index, cache and runtime directory |
+| `CODEX_JOBS_DIR` | `~/.gemini/config/codex-jobs` | Directory for standalone async jobs |
+| `CODEX_TELEMETRY_FILE` | `~/.gemini/config/codex-mcp-telemetry.jsonl` | Statistics file for standalone tasks |
 | `BUNDLE_ID` *(build time)* | `com.fangliang.gravdex` | Custom macOS bundle identifier when running `swift/build_gravdex.sh` |
 | `INSTALL_DEST` *(build time)* | `/Applications/Gravdex.app` | Custom install target for `swift/build_gravdex.sh --install` |
 

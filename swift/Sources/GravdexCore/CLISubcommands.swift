@@ -53,7 +53,7 @@ public enum CLISubcommands {
     static func runWait(
         jobId: String,
         timeout: Double,
-        store: JobFileStore = JobFileStore(),
+        store: JobFileStore = JobFileStore(bindings: BindingStore()),
         notFoundTimeout: Double = 10,
         output: (String) -> Void = { print($0) }
     ) -> Int32 {
@@ -63,17 +63,29 @@ public enum CLISubcommands {
             return code
         }
         guard JobFileStore.validID(jobId) else { return report("invalid", "Invalid job_id", 2) }
-        do { try FileManager.default.createDirectory(at: store.dir, withIntermediateDirectories: true) }
-        catch { return report("failed", error.localizedDescription, 1) }
-        let watcher: JobDirectoryWatcher
-        do { watcher = try JobDirectoryWatcher(dir: store.dir) }
+        var watched = store.storeForJob(jobId).dir
+        if watched == store.dir {
+            do { try FileManager.default.createDirectory(at: store.dir, withIntermediateDirectories: true) }
+            catch { return report("failed", error.localizedDescription, 1) }
+        }
+        var watcher: JobDirectoryWatcher
+        do { watcher = try JobDirectoryWatcher(dir: watched) }
         catch { return report("failed", error.localizedDescription, 1) }
         let start = ProcessInfo.processInfo.systemUptime
         while true {
             let elapsed = ProcessInfo.processInfo.systemUptime - start
             var found = false
-            if let job = store.readJob(jobId) {
+            let record: JobRecord?
+            do { record = try store.readValidatedJob(jobId) }
+            catch { return report("failed", "Invalid job record", 1) }
+            if let job = record {
                 found = true
+                let actual = store.storeForJob(jobId).dir
+                if actual != watched, let next = try? JobDirectoryWatcher(dir: actual) {
+                    watcher = next
+                    watched = actual
+                    continue
+                }
                 if job.isTerminal {
                     let dict = job.toDict()
                     guard JSONSerialization.isValidJSONObject(dict),
@@ -231,12 +243,9 @@ public enum CLISubcommands {
                     let pid = (meta["projectId"] as? String) ?? ""
                     let proj = projects[pid]
                     let annTitle = (ann["title"] as? String) ?? ""
-                    let summary = (st["summary"] as? String) ?? ""
-                    let title = annTitle.isEmpty ? (summary.isEmpty ? String(cid.prefix(8)) : summary) : annTitle
                     localRows.append([
                         "id": cid,
-                        "title": title,
-                        "summary": summary,
+                        "title": annTitle.nonempty ?? String(cid.prefix(8)),
                         "project_id": pid,
                         "project_name": proj?.name ?? "",
                         "workspace_path": proj?.path ?? "",
@@ -260,6 +269,14 @@ public enum CLISubcommands {
                 convs = doc["conversations"] as? [[String: Any]] ?? []
             }
             var changed = !fetched.isEmpty
+            // Earlier catalog versions used the message preview as a fallback title.
+            for i in convs.indices {
+                guard let preview = convs[i].removeValue(forKey: "summary") as? String else { continue }
+                if convs[i]["title"] as? String == preview {
+                    convs[i]["title"] = String((convs[i]["id"] as? String ?? "").prefix(8))
+                }
+                changed = true
+            }
             if let id = (payload["conversationId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
                 let index = convs.firstIndex { $0["id"] as? String == id }
                 var row = index.map { convs[$0] } ?? ["id": id, "title": String(id.prefix(8))]
@@ -272,7 +289,7 @@ public enum CLISubcommands {
             }
             if changed {
                 let out: [String: Any] = ["updated_at": GravdexFmt.nowISO(), "conversations": convs]
-                try GravdexPaths.atomicWrite(JSONSerialization.data(withJSONObject: out), to: targetURL)
+                try GravdexPaths.atomicWrite(JSONSerialization.data(withJSONObject: out), to: targetURL, mode: 0o600)
             }
         }
     }
@@ -292,24 +309,9 @@ public enum CLISubcommands {
         let cwd = [inner["cwd"], payload["cwd"]].compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty } ?? ""
         let norm = GravdexFmt.normPath(cwd)
 
-        if !cid.isEmpty && !norm.isEmpty {
-            try? GravdexPaths.withFileLock(url: store.runtimeCtxURL) {
-                let now = Date().timeIntervalSince1970
-                var byCwd: [String: Any] = [:]
-                if let d = try? Data(contentsOf: store.runtimeCtxURL),
-                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-                   let prev = obj["by_cwd"] as? [String: Any] {
-                    byCwd = prev.filter { now - (($0.value as? [String: Any])?["updated_at_ts"] as? Double ?? 0) <= 3600 }
-                }
-                byCwd[norm] = ["conversation_id": cid, "updated_at_ts": now]
-                if let data = try? JSONSerialization.data(withJSONObject: ["by_cwd": byCwd]) {
-                    try? GravdexPaths.atomicWrite(data, to: store.runtimeCtxURL)
-                }
-            }
-        }
-
         do {
             if let wire = try store.resolveBinding(agyId: cid.nonempty, cwd: norm.nonempty, requireWire: true) {
+                if !cid.isEmpty && !norm.isEmpty { try store.recordHook(for: wire) }
                 if wire.rules.discussionOnly && toolName != "codex_ask" {
                     return ["decision": "deny", "reason": WireRules.discussionRestriction]
                 }
@@ -322,6 +324,7 @@ public enum CLISubcommands {
                 return ["decision": "allow", "overwrite": ["Arguments": inner]]
             }
         } catch {
+            if !cid.isEmpty && !norm.isEmpty { store.recordDeniedHook(cwd: norm) }
             return ["decision": "deny", "reason": error.localizedDescription]
         }
         return ["decision": "allow"]

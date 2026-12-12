@@ -65,7 +65,7 @@ final class ProcessStoreTests: TestCase {
         let messages = store.listMessages(bindingId: wire.id, limit: 1000)
         try check(messages.count == 72 && Set(messages.map(\.id)).count == 72)
         try check(store.loadDocument().bindings.first?.message_count == 72)
-        let lines = try Data(contentsOf: dir.appendingPathComponent("codex-mcp-telemetry.jsonl")).split(separator: 10)
+        let lines = try Data(contentsOf: dir.appendingPathComponent("gravdex/\(wire.id)/telemetry.jsonl")).split(separator: 10)
         try check(lines.count == 36)
         for line in lines {
             let rec = try JSONSerialization.jsonObject(with: Data(line)) as? [String: Any]

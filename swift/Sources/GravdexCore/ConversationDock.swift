@@ -45,7 +45,8 @@ struct ConversationDock: View {
             .padding(.horizontal, 16).padding(.vertical, 11)
             .help("\(vm.agyTitle(for: wire)) ↔ \(wire.codex_title)")
             Divider()
-            ConversationFeed(vm: vm, wire: wire, palette: palette, revision: vm.feedRevision, language: vm.language)
+            ConversationFeed(vm: vm, wire: wire, palette: palette, revision: vm.feedRevision,
+                             loading: vm.loadingConversation, language: vm.language)
                 .equatable()
                 .id(wire.id)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -120,19 +121,23 @@ private struct ConversationFeed: View, Equatable {
     let wire: SessionBinding
     let palette: GravdexPalette
     let revision: Int
+    let loading: Bool
     let language: AppLanguage
     @ViewState private var jump = 0
     @ViewState private var reading = false
     @ViewState private var unread = false
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.wire == rhs.wire && lhs.palette == rhs.palette && lhs.revision == rhs.revision && lhs.language == rhs.language
+        lhs.wire == rhs.wire && lhs.palette == rhs.palette && lhs.revision == rhs.revision &&
+            lhs.language == rhs.language && lhs.loading == rhs.loading
     }
 
     var body: some View {
         let messages = TopologyFiltering.filterMessages(vm.bridgeMessages, activeBinding: wire)
         ZStack(alignment: .bottom) {
-            if messages.isEmpty {
+            if loading {
+                ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if messages.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "bubble.left.and.bubble.right").font(.system(size: 26)).foregroundColor(palette.accent)
                     Text(vm.t("还没有对话", "No messages yet")).font(.headline)

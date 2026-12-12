@@ -278,6 +278,16 @@ struct UIAuditPerfTests {
         #expect(okCode == 0)
         #expect(lines.last?.contains("\"completed\"") == true)
 
+        // A copied or corrupt file must not report another task as successful.
+        let wrong = dir.appendingPathComponent("wrong.json")
+        try Data(#"{"job_id":"other","status":"completed"}"#.utf8).write(to: wrong)
+        lines.removeAll()
+        let wrongCode = CLISubcommands.runWait(jobId: "wrong", timeout: 0, store: store) { lines.append($0) }
+        #expect(wrongCode == 1 && lines.last?.contains("Invalid job record") == true)
+        #expect(store.listJobs().map(\.job_id) == ["done_job"])
+        try Data(#"{"job_id":"wrong","status":"completed"}"#.utf8).write(to: wrong, options: .atomic)
+        #expect(store.readJob("wrong")?.status == "completed")
+
         // Running job with timeout == 0 times out immediately.
         try GravdexPaths.atomicWrite(Data(#"{"job_id":"run_job","status":"running"}"#.utf8), to: dir.appendingPathComponent("run_job.json"))
         lines.removeAll()
@@ -319,6 +329,13 @@ struct UIAuditPerfTests {
         #expect(convs.count == 1)
         #expect(convs.first?["id"] as? String == "conv-recover-1")
         #expect(convs.first?["workspace_path"] as? String == dir.path)
+
+        // A session sync must not reimport a historical conversation preview.
+        let old = #"{"conversations":[{"id":"old-1","title":"private preview","summary":"private preview"}]}"#
+        try Data(old.utf8).write(to: sessionsURL)
+        CLISubcommands.syncAgySessions(payload: ["conversationId": "other"], force: true,
+                                      targetURL: sessionsURL, store: store, env: [:])
+        #expect(try !String(contentsOf: sessionsURL).contains("private preview"))
 
         // Verify loopback URLSession disables proxies and disk caches.
         let cfg = CLISubcommands.loopbackSession.configuration
@@ -532,6 +549,123 @@ struct UIAuditPerfTests {
         #expect(vm.runningThreadIds.contains("t"))
     }
 
+    @MainActor @Test func switchingAndDisconnectingOnlyAffectTheSelectedWire() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (vm, store) = isolatedModel(in: dir)
+        defer { vm.stopObserving() }
+        let wires = try ["A", "B"].map { name in
+            try store.upsertBinding(agyId: name, agyTitle: name, codexId: "c" + name, codexTitle: name, cwd: dir.path, model: nil, effort: nil)
+        }
+        for wire in wires {
+            _ = try store.appendMessage(bindingId: wire.id, agyId: wire.agy_conversation_id, codexId: wire.codex_thread_id,
+                                    direction: "codex_to_agy", content: wire.agy_title)
+        }
+        vm.refreshLocalState()
+        for _ in 0..<200 where vm.bridgeMessages.isEmpty { try await Task.sleep(nanoseconds: 10_000_000) }
+        #expect(vm.bridgeMessages.map(\.content) == ["B"])
+        vm.composerSandbox = "workspace-write"
+        vm.activeBindingId = wires[0].id
+        #expect(vm.composerSandbox == "read-only")
+        for _ in 0..<200 where vm.bridgeMessages.first?.content != "A" { try await Task.sleep(nanoseconds: 10_000_000) }
+        #expect(vm.bridgeMessages.map(\.content) == ["A"])
+        var unscoped = try #require(vm.bridgeMessages.first)
+        unscoped.binding_id = nil
+        #expect(TopologyFiltering.filterMessages([unscoped], activeBinding: wires[0]).isEmpty)
+        vm.conversationDrafts[wires[0].id] = "draft"
+        vm.requestDisconnect(wires[0].id)
+        #expect(vm.pendingDisconnect?.id == wires[0].id)
+        vm.pendingDisconnect = nil
+        #expect(store.listMessages(bindingId: wires[0].id).count == 1)
+        vm.requestDisconnect(wires[0].id)
+        vm.confirmDisconnect(try #require(vm.pendingDisconnect))
+        for _ in 0..<200 where vm.bridgeMessages.first?.content != "B" { try await Task.sleep(nanoseconds: 10_000_000) }
+        #expect(vm.selectedWire?.id == wires[1].id && vm.conversationDrafts.isEmpty)
+        #expect(vm.bridgeMessages.map(\.content) == ["B"])
+        #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("gravdex/\(wires[0].id)").path))
+    }
+
+    @MainActor @Test func longConversationRestylesVisibleMessagesWithoutLosingSelection() async throws {
+        _ = NSApplication.shared
+        let view = TranscriptScrollView(frame: NSRect(x: 0, y: 0, width: 360, height: 480))
+        defer { view.stop() }
+        let table = try #require(view.documentView as? NSTableView)
+        let messages = (0..<1000).map { i in
+            BridgeMessage(id: "m\(i)", ts: "", ts_ms: i, binding_id: "b", direction: "user_to_codex",
+                          status: "sent", content: "消息 \(i) **状态** 和 *代码* " + String(repeating: "继续阅读。", count: 10))
+        }
+        func show(_ language: AppLanguage, _ palette: GravdexPalette) {
+            view.configure(messages: messages, revision: 1, palette: palette, language: language,
+                           jump: 0, position: { _ in }, copied: {})
+            view.layoutSubtreeIfNeeded()
+        }
+        show(.zh, .dark)
+        for _ in 0..<800 where table.numberOfRows < messages.count { try await Task.sleep(nanoseconds: 5_000_000) }
+        try #require(table.numberOfRows == messages.count)
+        func cell() -> NSView? { table.view(atColumn: 0, row: 999, makeIfNecessary: true) }
+        func hasSender(_ text: String) -> Bool {
+            cell()?.subviews.contains { ($0 as? NSTextField)?.stringValue == text } == true
+        }
+        try #require(hasSender("你 → Codex"))
+        let selection = NSRange(location: 2, length: 3)
+        let body = try #require(cell()?.subviews.compactMap { $0 as? NSTextView }.first)
+        body.setSelectedRange(selection)
+        let start = DispatchTime.now().uptimeNanoseconds
+        show(.en, .light)
+        let immediate = hasSender("You → Codex")
+        for _ in 0..<800 {
+            if hasSender("You → Codex") { break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        let elapsed = DispatchTime.now().uptimeNanoseconds - start
+        print("BENCH transcript_1000_restyle ns=\(elapsed)")
+        #expect(hasSender("You → Codex"))
+        #expect(immediate)
+        #expect(cell()?.subviews.compactMap { $0 as? NSTextView }.first?.selectedRange() == selection)
+        #expect(abs(view.contentView.bounds.maxY - table.bounds.height) < 2)
+        view.setFrameSize(NSSize(width: 360, height: 320))
+        view.layoutSubtreeIfNeeded()
+        #expect(abs(view.contentView.bounds.maxY - table.bounds.height) < 2)
+    }
+
+    @MainActor @Test func readingSelectionSurvivesRollingHistoryLimit() async throws {
+        _ = NSApplication.shared
+        let view = TranscriptScrollView(frame: NSRect(x: 0, y: 0, width: 360, height: 400))
+        view.autohidesScrollers = false
+        defer { view.stop() }
+        let table = try #require(view.documentView as? NSTableView)
+        var messages = (0..<60).map { i in
+            BridgeMessage(id: "m\(i)", ts: "", ts_ms: i, binding_id: "b", direction: "codex_to_agy",
+                          status: "completed", content: "message \(i)")
+        }
+        func show(_ revision: Int) {
+            view.configure(messages: messages, revision: revision, palette: .dark, language: .zh,
+                           jump: 0, position: { _ in }, copied: {})
+            view.layoutSubtreeIfNeeded()
+        }
+        show(1)
+        for _ in 0..<300 where table.numberOfRows < 60 { try await Task.sleep(nanoseconds: 5_000_000) }
+        try #require(table.numberOfRows == 60)
+        view.layoutSubtreeIfNeeded()
+        view.contentView.scroll(to: CGPoint(x: 0, y: table.rect(ofRow: 20).minY + 8))
+        view.reflectScrolledClipView(view.contentView)
+        func body(_ row: Int) -> NSTextView? {
+            table.view(atColumn: 0, row: row, makeIfNecessary: true)?.subviews.compactMap { $0 as? NSTextView }.first
+        }
+        let selected = NSRange(location: 1, length: 3)
+        try #require(body(21)).setSelectedRange(selected)
+        try #require(abs(view.contentView.bounds.minY - table.rect(ofRow: 20).minY - 8) < 2)
+        messages.removeFirst()
+        messages.append(BridgeMessage(id: "next", ts: "", ts_ms: 60, binding_id: "b", direction: "codex_to_agy",
+                                      status: "completed", content: String(repeating: "新消息\n", count: 60)))
+        show(2)
+        for _ in 0..<300 where table.numberOfRows == 60 { try await Task.sleep(nanoseconds: 5_000_000) }
+        #expect(table.numberOfRows > 60)
+        #expect(abs(view.contentView.bounds.minY - table.rect(ofRow: 19).minY - 8) < 2)
+        #expect(body(20)?.string == "message 21")
+        #expect(body(20)?.selectedRange() == selected)
+    }
+
     @MainActor @Test func readingHistoryStaysPutDuringIncomingMessages() async throws {
         _ = NSApplication.shared
         let view = TranscriptScrollView(frame: NSRect(x: 0, y: 0, width: 360, height: 400))
@@ -615,6 +749,9 @@ struct UIAuditPerfTests {
 
         let searched = TopologyFiltering.filterCodex([tOther, tOccupied, tFree], query: "FREEMATCH", selectedAgy: selected, bindingsByCodexId: byCodex, sameProjectOnly: false)
         #expect(searched.map(\.id) == ["cx-free"])
+        var branched = tFree
+        branched.branch = "fix/canvas"
+        #expect(TopologyFiltering.filterCodex([branched], query: "\nFIX/canvas ", selectedAgy: selected, bindingsByCodexId: byCodex, sameProjectOnly: true).count == 1)
 
         // FastTextSearch handles ASCII case-folding, mixed CJK + ASCII, and non-ASCII fallback.
         let asciiQ = FastTextSearch.Query("  FeAtUrE  ")

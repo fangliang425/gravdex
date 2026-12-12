@@ -95,7 +95,7 @@ final class CoreTests: TestCase {
         }
         let first = store(), other = store()
         for i in 0...1000 {
-            _ = first.appendMessage(bindingId: nil, agyId: nil, codexId: nil, direction: "test", content: String(i))
+            _ = try first.appendMessage(bindingId: nil, agyId: nil, codexId: nil, direction: "test", content: String(i))
             if i == 300 { try check(other.listMessages(limit: 1000).count == 301) }
         }
         let kept = other.listMessages(limit: 1001)

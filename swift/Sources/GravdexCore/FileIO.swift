@@ -418,11 +418,27 @@ extension GravdexPaths {
         }
     }
 
+    // Caller serializes writers. Separate a torn final row before appending.
+    static func appendJSONLine(_ data: Data, to url: URL, knownBoundary: Bool = false) throws {
+        var line = Data()
+        if !knownBoundary, let stamp = FileStamp(url), stamp.size > 0 {
+            let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+            defer { close(fd) }
+            var last: UInt8 = 0
+            guard pread(fd, &last, 1, stamp.size - 1) == 1 else { throw POSIXError(.EIO) }
+            if last != 10 { line.append(10) }
+        }
+        line.append(data)
+        line.append(10)
+        try appendLine(line, to: url)
+    }
+
     static func appendLine(_ data: Data, to url: URL) throws {
-        var fd = open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o644)
+        var fd = open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0o600)
         if fd < 0 && errno == ENOENT {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            fd = open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o644)
+            fd = open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0o600)
         }
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         defer { close(fd) }
@@ -642,35 +658,19 @@ final class LineCache<Value> {
     func append(_ data: Data, to url: URL, maximum: Int) throws {
         let cap = max(0, maximum)
         try GravdexPaths.withFileLock(url: url) {
-            var needsLeadingNewline = false
-            if let curStamp = FileStamp(url), curStamp.size > 0,
-               (stamp == nil || curStamp != stamp || UInt64(curStamp.size) != offset) {
-                let fd = open(url.path, O_RDONLY | O_CLOEXEC)
-                if fd >= 0 {
-                    defer { close(fd) }
-                    var lastByte: UInt8 = 0
-                    if pread(fd, &lastByte, 1, off_t(curStamp.size - 1)) == 1 && lastByte != 10 {
-                        needsLeadingNewline = true
-                    }
-                }
-            }
-            var payload = Data()
-            payload.reserveCapacity(data.count + (needsLeadingNewline ? 2 : 1))
-            if needsLeadingNewline { payload.append(10) }
-            payload.append(data)
-            payload.append(10)
-            try GravdexPaths.appendLine(payload, to: url)
+            let boundary = stamp.map { UInt64($0.size) == offset && FileStamp(url) == $0 } ?? false
+            try GravdexPaths.appendJSONLine(data, to: url, knownBoundary: boundary)
             _ = try readWithStamp(url)
             if lineStarts.count > cap {
                 if cap == 0 {
-                    try GravdexPaths.atomicWrite(Data(), to: url)
+                    try GravdexPaths.atomicWrite(Data(), to: url, mode: 0o600)
                     reset()
                     stamp = FileStamp(url)
                 } else {
                     let dropLines = lineStarts.count - cap
                     let cutByte = lineStarts[dropLines]
                     let compact = Data(buffer[cutByte..<buffer.count])
-                    try GravdexPaths.atomicWrite(compact, to: url)
+                    try GravdexPaths.atomicWrite(compact, to: url, mode: 0o600)
                     var droppedValues = 0
                     for i in 0..<dropLines where lineValid[i] { droppedValues += 1 }
                     if droppedValues > 0 { values.removeFirst(droppedValues) }
