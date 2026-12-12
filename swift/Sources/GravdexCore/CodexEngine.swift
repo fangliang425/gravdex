@@ -1328,9 +1328,20 @@ final class CodexEngine: @unchecked Sendable {
         }
         onProgress?(activeTid, turnId, GravdexL10n.text("Codex 正在执行…", "Codex is running…"))
 
-        do { try checkJob(jobId) } catch {
-            if let turnId { _ = try? sendRequest(method: "turn/interrupt", params: ["threadId": activeTid, "turnId": turnId], timeout: 5) }
-            throw error
+        if let jobId {
+            guard let job = stateLock.withLock({ jobs[jobId] }) else { throw CancellationError() }
+            if job.status == "cancelled" {
+                // cancelTask sends the interrupt if it saw the turn ID. When
+                // cancellation predated publication, only this thread knows it.
+                guard let turnId else { throw CancellationError() }
+                if job.turn_id == nil {
+                    _ = try? sendRequest(method: "turn/interrupt", params: ["threadId": activeTid, "turnId": turnId], timeout: 5)
+                }
+                // An interrupt acknowledgement is not a stopped turn. Keep
+                // the writer and thread locks through the completion event.
+            } else if job.status != "running" {
+                throw CancellationError()
+            }
         }
 
         var streamedText = ""

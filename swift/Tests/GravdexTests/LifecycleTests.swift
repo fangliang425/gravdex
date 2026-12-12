@@ -17,6 +17,8 @@ final class LifecycleTests: TestCase {
         let program = #"""
         #!/usr/bin/python3
         import json, sys, time
+        from pathlib import Path
+        root = Path(__file__).parent
         def emit(value):
             print(json.dumps(value), flush=True)
         for raw in sys.stdin:
@@ -26,11 +28,20 @@ final class LifecycleTests: TestCase {
             result = {}
             if method == "account/read": result = {"account":{"type":"chatgpt"}}
             if method == "thread/start": result = {"thread":{"id":"thread"}}
-            if method == "turn/start": result = {"turn":{"id":"turn"}}
+            if method == "turn/start":
+                turn = "early" if msg["params"]["input"][0]["text"] == "early" else "turn"
+                if turn == "early":
+                    (root / "starting").touch()
+                    deadline = time.monotonic() + 8
+                    while not (root / "resume").exists() and time.monotonic() < deadline:
+                        time.sleep(0.005)
+                result = {"turn":{"id":turn}}
             emit({"id":msg["id"],"result":result})
             if method == "turn/interrupt":
                 time.sleep(0.35)
-                emit({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"interrupted"}}})
+                interrupted = msg["params"]["turnId"]
+                (root / (interrupted + ".stopped")).touch()
+                emit({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":interrupted,"status":"interrupted"}}})
         """#
         try Data(program.utf8).write(to: stub)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stub.path)
@@ -56,6 +67,14 @@ final class LifecycleTests: TestCase {
         try check(!engine.buildRuntimeSnapshot().activeWriters.isEmpty)
         try until { engine.buildRuntimeSnapshot().activeWriters.isEmpty }
         try check(try engine.cancelTask(jobId: first.job_id).status == "cancelled")
+        // Cancellation can also win while the server is still assigning a turn ID.
+        let early = try engine.startTask(prompt: "early", cwd: dir.path)
+        try until { FileManager.default.fileExists(atPath: dir.appendingPathComponent("starting").path) }
+        try check(try engine.cancelTask(jobId: early.job_id).status == "cancelled")
+        try Data().write(to: dir.appendingPathComponent("resume"))
+        try until { engine.buildRuntimeSnapshot().activeWriters.isEmpty }
+        try check(FileManager.default.fileExists(atPath: dir.appendingPathComponent("early.stopped").path),
+                  "writer released before Codex finished stopping the cancelled turn")
         let next = try start()
         engine.shutdown()
         try until { engine.buildRuntimeSnapshot().activeWriters.isEmpty }
