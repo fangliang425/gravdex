@@ -8,6 +8,9 @@ struct CodexDesktop {
     let requestQuit: () -> Bool
     let hasQuit: () -> Bool
     let reopen: () async throws -> Void
+    var quitNotice: Duration = .seconds(20)
+    var claimLimit: Duration = .seconds(8)
+    var openLimit: Duration = .seconds(12)
 
     static func running(identifier: String = "com.openai.codex") -> Self? {
         func instances() -> [NSRunningApplication] {
@@ -31,14 +34,28 @@ struct CodexDesktop {
         })
     }
 
-    func quit(timeout: Duration = .seconds(20)) async -> Bool {
-        guard requestQuit() else { return false }
+    func waitForExit(timeout: Duration, keepWaiting: () -> Bool = { true }) async -> Bool {
         let deadline = ContinuousClock.now + timeout
         while !hasQuit() {
-            guard ContinuousClock.now < deadline else { return false }
-            do { try await Task.sleep(for: min(.milliseconds(150), ContinuousClock.now.duration(to: deadline))) }
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            guard keepWaiting(), remaining > .zero else { return false }
+            do { try await Task.sleep(for: min(.milliseconds(150), remaining)) }
             catch { return hasQuit() }
         }
         return true
+    }
+
+    // AppKit launch callbacks and a synchronous Codex RPC can outlive a timeout.
+    // Stop waiting without blocking the main actor on cancellation of either.
+    static func within<T>(_ limit: Duration, _ operation: @escaping @MainActor () async -> T) async -> T? {
+        let (results, sender) = AsyncStream<T>.makeStream()
+        let work = Task { sender.yield(await operation()); sender.finish() }
+        let timer = Task {
+            try await Task.sleep(for: limit)
+            sender.finish()
+        }
+        defer { timer.cancel(); work.cancel() }
+        var iterator = results.makeAsyncIterator()
+        return await iterator.next()
     }
 }

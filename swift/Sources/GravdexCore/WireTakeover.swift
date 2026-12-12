@@ -2,7 +2,8 @@ import Foundation
 
 /// One confirmation pins the pair and settings even if the user switches projects.
 struct WireTakeover: Identifiable {
-    enum RestartStep: Int { case verifying, quitting, claiming, reopening }
+    enum RestartStep: Int, CaseIterable { case verifying, quitting, claiming, reopening }
+    enum RestartIssue { case unknownApp, quitRejected, slowQuit, stoppedWaiting, stillBusy }
     enum Phase: Equatable {
         case checking, blocked, interrupting, waiting, confirmRestart, restarting(RestartStep)
         var restarting: Bool {
@@ -18,7 +19,7 @@ struct WireTakeover: Identifiable {
     let effort: String
     let tier: String?
     var phase = Phase.checking
-    var restartIssue: String?
+    var restartIssue: RestartIssue?
     var conflict = CodexEngine.ThreadConflict.external
     var turn: CodexEngine.TakeoverTurn? {
         if case .local(let turn) = conflict { return turn }
@@ -56,6 +57,17 @@ struct WireTakeover: Identifiable {
                 continuation.resume(returning: Result { try self.attempt(using: engine) })
             }
         }
+    }
+
+    func claimAfterQuit(using engine: CodexEngine) async -> Result<Outcome, Error> {
+        var result = await attemptOffMain(using: engine)
+        for delay in [150, 350, 650, 1100, 1750, 2000] {
+            guard case .success(.occupied(.external)) = result else { break }
+            do { try await Task.sleep(for: .milliseconds(delay)) }
+            catch { return .failure(error) }
+            result = await attemptOffMain(using: engine)
+        }
+        return result
     }
 
     func attempt(using engine: CodexEngine) throws -> Outcome {

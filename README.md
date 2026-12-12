@@ -60,7 +60,7 @@ Pair sessions from the same project, edit their collaboration rules and watch ac
 </div>
 
 ### Native Menu Bar Popover (Dark & Light)
-Closing the main window tucks Gravdex quietly into the macOS menu bar while keeping the MCP server alive. Quitting (`⌘Q`) displays a native `NSAlert` safety confirmation (escalating to critical if Codex jobs are actively running).
+Closing the main window keeps Gravdex and its MCP server running in the menu bar. Quitting (`⌘Q`) displays a native confirmation that becomes critical when Codex jobs are running. During a Codex restart, `⌘Q` shows progress. Wait for the restart to finish before quitting Gravdex.
 
 <div align="center">
   <img src="./docs/images/en/menubar-popover.png" alt="Gravdex Menu Bar Popover (Dark & Light)" width="78%" />
@@ -140,6 +140,7 @@ Gravdex resumes the selected thread before saving a new wire. While Gravdex hold
 
 - If another app holds the thread, choose **Wait** to retry in the background. You can locate the thread, retry or cancel. Switching windows may leave the thread open. Other wires remain available. Quitting Gravdex cancels unsaved requests.
 - If the desktop app keeps the thread open, choose **Restart Codex…** and check the thread and application name (sometimes ChatGPT). Save your work first. Closing the entire app can interrupt other tasks. Confirm **Restart and connect** to check again. If the thread is free, Gravdex connects immediately. Otherwise it requests a normal quit, tries to claim the selected thread and attempts to reopen the app even if the claim fails. Gravdex stops if it cannot identify a single app or confirm the quit in time. It never force-quits the app. Another client may still hold the thread.
+- If a save prompt delays quitting, **Stop waiting** appears after 20 seconds. Gravdex waits up to two minutes in total. Reopen the app manually if it quits after the wait ends. After a confirmed quit, Gravdex allows up to eight seconds to claim the thread before reopening the app and up to 12 seconds to confirm launch. A saved wire survives a launch failure.
 - No terminal is needed. The optional `Gravdex --restart-codex` command can only show the same confirmation while Gravdex displays an external conflict. Exit code 0 means the prompt opened.
 - If a disconnected Gravdex wire still has a turn in progress, **Force takeover** requires confirmation. Gravdex checks the original wire, thread and turn before interrupting that turn, then waits for it to stop. Existing file changes remain. This action leaves the desktop app running.
 

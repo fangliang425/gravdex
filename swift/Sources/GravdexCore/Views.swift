@@ -89,7 +89,12 @@ final class GravdexViewModel: ObservableObject {
     private(set) var feedRevision = 0
     @Published var wireEditor: WireEditor?
     @Published private(set) var takeovers: [WireTakeover] = []
-    @Published var desktopWarning: String?
+    @Published var failedToReopen: String?
+    var desktopWarning: String? {
+        guard let name = failedToReopen else { return nil }
+        return t("未确认 \(name) 已重开。如果没有打开，请手动打开。",
+                 "Couldn’t confirm that \(name) reopened. If it’s closed, please open it manually.")
+    }
     private let desktopLookup: @MainActor () -> CodexDesktop?
     private var restartTarget: CodexDesktop?
     var restartAppName: String { restartTarget?.name ?? "Codex" }
@@ -700,8 +705,7 @@ final class GravdexViewModel: ObservableObject {
         guard !isRestartingDesktop, let id = wireEditor?.id,
               let i = takeovers.firstIndex(where: { $0.id == id && $0.phase == .blocked && $0.conflict == .external }) else { return false }
         guard let target = desktopLookup() else {
-            takeovers[i].restartIssue = t("无法确认唯一运行的 Codex 桌面端。请检查其他应用，或选择等待接管。",
-                                          "Couldn’t identify a single running Codex desktop app. Check other clients or choose Wait.")
+            takeovers[i].restartIssue = .unknownApp
             return false
         }
         restartTarget = target
@@ -724,6 +728,29 @@ final class GravdexViewModel: ObservableObject {
         Task { await restartDesktop(target, for: request) }
     }
 
+    func stopWaitingForQuit(_ id: String) {
+        guard let i = takeovers.firstIndex(where: { $0.id == id && $0.restartIssue == .slowQuit }) else { return }
+        takeovers[i].restartIssue = .stoppedWaiting
+    }
+
+    private func quitDesktop(_ desktop: CodexDesktop, for id: String) async -> Bool {
+        guard desktop.requestQuit() else {
+            if let i = takeovers.firstIndex(where: { $0.id == id }) { takeovers[i].restartIssue = .quitRejected }
+            return false
+        }
+        if await desktop.waitForExit(timeout: desktop.quitNotice) { return true }
+        guard let i = takeovers.firstIndex(where: { $0.id == id }) else { return false }
+        takeovers[i].restartIssue = .slowQuit
+        // A save dialog can delay a normal quit. Keep watching the original app
+        // without sending a second quit or acting on a replacement instance.
+        let exited = await desktop.waitForExit(timeout: .seconds(100)) {
+            self.takeovers.contains { $0.id == id && $0.restartIssue == .slowQuit }
+        }
+        guard let j = takeovers.firstIndex(where: { $0.id == id }), takeovers[j].restartIssue == .slowQuit else { return false }
+        takeovers[j].restartIssue = exited ? nil : .stoppedWaiting
+        return exited
+    }
+
     private func restartDesktop(_ desktop: CodexDesktop, for request: WireTakeover) async {
         defer { restartTarget = nil }
         let id = request.id
@@ -742,34 +769,36 @@ final class GravdexViewModel: ObservableObject {
             return
         }
         step(.quitting)
-        guard await desktop.quit() else {
+        guard await quitDesktop(desktop, for: id) else {
             if let i = takeovers.firstIndex(where: { $0.id == id }) {
-                takeovers[i].restartIssue = t("未确认桌面端退出。请检查是否有未处理的窗口，再重试。", "Quit was not confirmed. Check the desktop for open dialogs and retry.")
                 takeovers[i].phase = .blocked
             }
             return
         }
         step(.claiming)
-        var result = await request.attemptOffMain(using: engine)
-        for delay in [150, 350, 650, 1100, 1750, 2000] {
-            guard case .success(.occupied(.external)) = result else { break }
-            try? await Task.sleep(for: .milliseconds(delay))
-            result = await request.attemptOffMain(using: engine)
+        let claim = Task { [engine] in await request.claimAfterQuit(using: engine) }
+        var result = await CodexDesktop.within(desktop.claimLimit) { await claim.value }
+        if result == nil {
+            claim.cancel()
+            if request.cancel() {
+                let message = t("接管超时，请重新连线。", "Connection timed out. Please try connecting again.")
+                result = .failure(NSError(domain: "GravdexBinding", code: 504, userInfo: [NSLocalizedDescriptionKey: message]))
+            }
         }
         // Once quit succeeds, reopen even after a failed save or a lost race.
         step(.reopening)
-        var warning: String?
-        do { try await desktop.reopen() }
-        catch {
-            warning = t("未能重新打开 \(desktop.name)，请手动打开。", "Couldn’t reopen \(desktop.name). Please open it manually.")
+        let reopened = await CodexDesktop.within(desktop.openLimit) {
+            do { try await desktop.reopen(); return true }
+            catch { return false }
         }
-        desktopWarning = warning
-        if case .success(.occupied(.external)) = result, let i = takeovers.firstIndex(where: { $0.id == id }) {
-            let busy = t("会话仍被占用。请检查其他客户端或等待接管。",
-                         "Still in use. Check other clients or choose Wait.")
-            takeovers[i].restartIssue = [warning, busy].compactMap { $0 }.joined(separator: " ")
+        failedToReopen = reopened == true ? nil : desktop.name
+        // If the disk commit had already begun at the deadline, its result wins.
+        let final: Result<WireTakeover.Outcome, Error>
+        if let result { final = result } else { final = await claim.value }
+        if case .success(.occupied(.external)) = final, let i = takeovers.firstIndex(where: { $0.id == id }) {
+            takeovers[i].restartIssue = .stillBusy
         }
-        finishTakeover(request, result)
+        finishTakeover(request, final)
     }
 
     private func finishTakeover(_ request: WireTakeover, _ result: Result<WireTakeover.Outcome, Error>) {
@@ -1021,7 +1050,7 @@ struct GravdexRootView: View {
                     HStack {
                         Label(warning, systemImage: "exclamationmark.triangle").foregroundColor(palette.warn)
                         Spacer()
-                        Button(t("知道了", "Dismiss")) { vm.desktopWarning = nil }
+                        Button(t("知道了", "Dismiss")) { vm.failedToReopen = nil }
                     }.padding(.horizontal, 18).padding(.vertical, 8).background(palette.warn.opacity(0.08))
                 }
                 let waiting = vm.takeovers.filter { $0.phase == .waiting }

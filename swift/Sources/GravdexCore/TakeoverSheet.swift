@@ -26,7 +26,7 @@ struct TakeoverSheet: View {
     private func t(_ zh: String, _ en: String) -> String { vm.t(zh, en) }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var blocked: Bool { request.phase == .blocked }
-    private var verifying: Bool { request.phase == .confirmRestart }
+    private var isConfirmingRestart: Bool { request.phase == .confirmRestart }
     private var header: (title: String, detail: String) {
         switch request.phase {
         case .checking:
@@ -57,7 +57,36 @@ struct TakeoverSheet: View {
             case .claiming: activity = t("优先接管所选会话", "Connecting to the selected thread")
             case .reopening: activity = t("正在重新打开 \(vm.restartAppName)", "Reopening \(vm.restartAppName)")
             }
-            return (activity, t("请保持 Gravdex 打开。若桌面端提示保存，请先处理。", "Keep Gravdex open and respond to any save prompts in the desktop app."))
+            return (activity, t("请先处理桌面端的保存提示。重启结束后可退出 Gravdex。", "Respond to any save prompts. You can quit Gravdex after the restart."))
+        }
+    }
+
+    private var restartHint: String {
+        switch request.restartIssue {
+        case nil:
+            return t("如果 Codex 一直占用会话，可以重启整个桌面端。", "If Codex keeps the thread open, try restarting it.")
+        case .unknownApp:
+            return t("无法确认唯一运行的 Codex 桌面端。请检查其他应用，或选择等待接管。",
+                     "Couldn’t identify a single running Codex desktop app. Check other clients or choose Wait.")
+        case .quitRejected:
+            return t("无法请求退出，桌面端可能已更换。请重试连线。", "Couldn’t request a quit. The app may have changed. Retry the connection.")
+        case .slowQuit:
+            return t("还会等待最多 100 秒。如果停止等待后桌面端才退出，需要手动重开。",
+                     "Waiting up to 100 more seconds. If the app quits after you stop waiting, reopen it manually.")
+        case .stoppedWaiting:
+            return t("已停止等待。如果桌面端稍后退出，请手动重开。", "Stopped waiting. If the app quits later, reopen it manually.")
+        case .stillBusy:
+            let busy = t("会话仍被占用。请检查其他客户端或等待接管。", "Still in use. Check other clients or choose Wait.")
+            return [vm.desktopWarning, busy].compactMap { $0 }.joined(separator: " ")
+        }
+    }
+
+    private func stepTitle(_ step: WireTakeover.RestartStep) -> String {
+        switch step {
+        case .verifying: return t("复查", "Check")
+        case .quitting: return t("退出", "Quit")
+        case .claiming: return t("接管", "Connect")
+        case .reopening: return t("重开", "Reopen")
         }
     }
 
@@ -94,7 +123,7 @@ struct TakeoverSheet: View {
     }
 
     @ViewBuilder private var restartOptions: some View {
-        if verifying {
+        if isConfirmingRestart {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundColor(palette.warn)
                 VStack(alignment: .leading, spacing: 5) {
@@ -107,7 +136,7 @@ struct TakeoverSheet: View {
                 .background(RoundedRectangle(cornerRadius: 10).fill(palette.warn.opacity(0.09)))
         } else if blocked && request.conflict == .external {
             HStack(spacing: 12) {
-                Text(request.restartIssue ?? t("如果 Codex 一直占用会话，可以重启整个桌面端。", "If Codex keeps the thread open, try restarting it."))
+                Text(restartHint)
                     .font(.callout).foregroundColor(request.restartIssue == nil ? palette.muted : palette.warn)
                     .lineSpacing(2).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
@@ -116,15 +145,21 @@ struct TakeoverSheet: View {
                 }.fixedSize()
             }
         } else if case .restarting(let step) = request.phase {
-            let labels = [t("复查", "Check"), t("退出", "Quit"), t("接管", "Connect"), t("重开", "Reopen")]
             HStack(spacing: 6) {
-                ForEach(labels.indices, id: \.self) { index in
+                ForEach(WireTakeover.RestartStep.allCases, id: \.self) { item in
                     VStack(alignment: .leading, spacing: 8) {
-                        Capsule().fill(index <= step.rawValue ? palette.accent : palette.borderStrong).frame(height: 3)
-                        Text(labels[index]).font(.callout).foregroundColor(index == step.rawValue ? palette.text : palette.muted)
+                        Capsule().fill(item.rawValue <= step.rawValue ? palette.accent : palette.borderStrong).frame(height: 3)
+                        Text(stepTitle(item)).font(.callout).foregroundColor(item == step ? palette.text : palette.muted)
                     }
                 }
             }.accessibilityElement(children: .ignore).accessibilityLabel(header.title)
+            if request.restartIssue == .slowQuit {
+                HStack(spacing: 12) {
+                    Text(restartHint).foregroundColor(palette.warn).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button(t("停止等待", "Stop waiting")) { vm.stopWaitingForQuit(request.id) }.fixedSize()
+                }
+            }
         }
     }
 
@@ -134,7 +169,7 @@ struct TakeoverSheet: View {
                 Button(t("强制接管", "Force takeover"), role: .destructive) { confirming = true }
             }
             Spacer()
-            if verifying {
+            if isConfirmingRestart {
                 Button(t("返回", "Back")) { vm.dismissDesktopRestart(request.id) }.keyboardShortcut(.cancelAction)
                 Button(t("重启并接管", "Restart and connect"), role: .destructive) {
                     vm.confirmDesktopRestart(request.id)
@@ -156,14 +191,14 @@ struct TakeoverSheet: View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(alignment: .top, spacing: 13) {
                 Group {
-                    if blocked || verifying {
-                        Image(systemName: verifying ? "arrow.clockwise" : "lock.fill")
+                    if blocked || isConfirmingRestart {
+                        Image(systemName: isConfirmingRestart ? "arrow.clockwise" : "lock.fill")
                             .font(.system(size: 18, weight: .semibold)).foregroundColor(palette.warn)
                     } else {
                         ProgressView().controlSize(.small)
                     }
                 }.frame(width: 40, height: 40)
-                    .background(Circle().fill((blocked || verifying ? palette.warn : palette.accent).opacity(0.12)))
+                    .background(Circle().fill((blocked || isConfirmingRestart ? palette.warn : palette.accent).opacity(0.12)))
                 VStack(alignment: .leading, spacing: 6) {
                     Text(copy.title).font(.system(size: 20, weight: .bold)).accessibilityAddTraits(.isHeader)
                     Text(copy.detail).foregroundColor(palette.muted).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
