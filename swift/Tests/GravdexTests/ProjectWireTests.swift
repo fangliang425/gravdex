@@ -498,6 +498,38 @@ import Testing
         denied { _ = try store.resolveBinding(agyId: "a", cwd: dir.path) }
     }
 
+    @Test func identicalRulesStayWithEachWireInOneProject() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = store(dir), file = dir.appendingPathComponent("GEMINI.md")
+        let original = "# 手写项目约定\n"
+        try Data(original.utf8).write(to: file)
+        let wires = try ["a", "b"].map { id in
+            try store.upsertBinding(agyId: id, agyTitle: "相同标题", codexId: "c-" + id, codexTitle: "同名",
+                                    cwd: dir.path, model: nil, effort: nil, rules: WireRules(delegationText: "共同规则"))
+        }
+        func sections() throws -> [String] {
+            let body = try String(contentsOf: file)
+            #expect(body.components(separatedBy: GeminiSync.start).count == 2)
+            #expect(body.components(separatedBy: GeminiSync.end).count == 2)
+            return Array(body.components(separatedBy: "\n### Antigravity ").dropFirst())
+        }
+        let both = try sections()
+        #expect(both.count == 2 && both.allSatisfy { $0.contains("共同规则") })
+        _ = try store.updateRules(id: wires[0].id, rules: WireRules(delegationText: "甲专属"))
+        let changed = try sections()
+        for (id, rule) in [("a", "甲专属"), ("b", "共同规则")] {
+            let section = try #require(changed.first { $0.contains("Antigravity ID: \(id)\n") })
+            #expect(section.contains("Codex ID: c-\(id)\n") && section.contains(rule))
+            #expect(!section.contains(id == "a" ? "共同规则" : "甲专属"))
+        }
+        try store.deleteBinding(id: wires[0].id)
+        let rest = try sections()
+        #expect(rest.count == 1 && rest.first?.contains("共同规则") == true)
+        try store.deleteBinding(id: wires[1].id)
+        #expect(try String(contentsOf: file) == original)
+    }
+
     @Test func collaborationIsScopedAndRoundTrips() throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

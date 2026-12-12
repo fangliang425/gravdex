@@ -136,7 +136,10 @@ flowchart LR
 
 ### Who owns the Codex thread
 
-Gravdex resumes the thread before saving a new wire. While Gravdex holds it, a second Codex client using the same local store cannot write to that thread. If Codex already has it open, close the conversation there and retry. Gravdex leaves the other client's work intact.
+Gravdex resumes the selected thread before saving a new wire. While Gravdex holds it, a second Codex client using the same local store cannot write to that thread.
+
+- If another app holds the thread, choose **Wait** to retry in the background. Use **Show in Codex** to find the exact thread and close just that one. Other wires remain available. You can also retry manually or cancel. Quitting Gravdex cancels unsaved requests.
+- If a disconnected Gravdex wire still has a turn in progress, **Force takeover** requires confirmation. Gravdex checks the original wire, thread and turn before interrupting that turn, then waits for it to stop. Existing file changes remain. Gravdex cannot evict another app's writer and never terminates a shared Codex process to take over a thread.
 
 Pausing keeps ownership. Disconnecting unsubscribes immediately or after the current turn finishes. Quitting or crashing releases the thread. On startup Gravdex tries to resume saved wires. “Waiting for Codex” means the wire is saved but ownership has not been recovered yet.
 
@@ -212,7 +215,7 @@ In **Wiring**, pick an Antigravity session and a Codex thread from the same proj
 - **Challenge the plan** invites Codex through `codex_ask` only for complex decisions or an explicit request. Exchange evidence and counterexamples until both parties agree. Resolve deadlocks with a testable condition or a missing user decision. With this mode alone, task dispatch is blocked and direct messages are read-only.
 - With both enabled, finish any necessary discussion before delegating authorized work. A request for discussion alone ends with the plan.
 
-Reopen the editor below the canvas or in the conversation header. Gravdex uses plain Markdown and its own HTML comments, `<!-- GRAVDEX:AUTO-WIRE:START -->` and `<!-- GRAVDEX:AUTO-WIRE:END -->`, around one project section with separate instructions per conversation ID. If the markers are damaged, fix them and retry with the GEMINI.md button.
+Reopen the editor below the canvas or in the conversation header. Gravdex uses plain Markdown and its own HTML comments, `<!-- GRAVDEX:AUTO-WIRE:START -->` and `<!-- GRAVDEX:AUTO-WIRE:END -->`, around one project section. Each enabled wire has its own subsection containing both IDs, model settings and its own instructions, even when two wires use identical rules. Editing or disconnecting one leaves the other intact. If the markers are damaged, fix them and retry with the GEMINI.md button.
 
 Use **Chat** or ⇧⌘D to toggle the right panel. Scrolling up pauses automatic following until you return to the bottom.
 

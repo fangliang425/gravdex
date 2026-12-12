@@ -88,6 +88,7 @@ final class GravdexViewModel: ObservableObject {
     }
     private(set) var feedRevision = 0
     @Published var wireEditor: WireEditor?
+    @Published private(set) var takeovers: [WireTakeover] = []
     @Published var pendingDisconnect: SessionBinding?
     @Published var conversationVisible = true
     var conversationDrafts: [String: String] = [:]
@@ -312,6 +313,9 @@ final class GravdexViewModel: ObservableObject {
     }
 
     func stopObserving() {
+        let saving = takeovers.filter { !$0.cancel() }
+        for request in saving { request.finishSavingBeforeExit() }
+        takeovers.removeAll()
         observing = false
         timer?.invalidate()
         timer = nil
@@ -575,6 +579,10 @@ final class GravdexViewModel: ObservableObject {
     }
 
     func connectWire(agy: AgySession, codex: CodexThreadInfo) {
+        guard !takeovers.contains(where: { $0.pair.agy.id == agy.id || $0.pair.codex.id == codex.id }) else {
+            showToast(t("该会话已在等待接管。可先取消等待，再重新选择。", "Already waiting for this session. Cancel the pending connection to choose again."))
+            return
+        }
         if agy.disabled {
             if pairingAgyId == agy.id { pairingAgyId = nil }
             showToast(t("该会话已停用，请先启用后再连线。", "This session is disabled. Enable it before wiring."))
@@ -603,10 +611,11 @@ final class GravdexViewModel: ObservableObject {
     }
 
     func saveRules(_ rules: WireRules, for editor: WireEditor) {
-        guard wireEditor?.id == editor.id, rules.validationError(language) == nil else { return }
-        wireEditor = nil
+        guard wireEditor?.id == editor.id, rules.validationError(language) == nil,
+              !takeovers.contains(where: { $0.id == editor.id }) else { return }
         switch editor {
         case .edit(let existing):
+            wireEditor = nil
             editBindings({ try $0.updateRules(id: existing.id, rules: rules) }) { [weak self] updated in
                 guard let self else { return }
                 if let i = self.bindings.firstIndex(where: { $0.id == updated.id }) { self.bindings[i] = updated }
@@ -615,26 +624,95 @@ final class GravdexViewModel: ObservableObject {
         case .connect(let pair):
             let agy = pair.agy, codex = pair.codex
             guard agySession(for: agy.id)?.disabled != true, binding(forAgy: agy.id) == nil else {
+                wireEditor = nil
                 showToast(t("会话状态已改变，请重新选择。", "Session changed. Please select it again."))
                 return
             }
             let model = codex.model.isEmpty ? runtime.defaultModel : codex.model
             let effort = codex.reasoning_effort.isEmpty ? runtime.defaultEffort : codex.reasoning_effort
             let choice = modelOptionsById[model]?.selection(effort: effort, tier: runtime.serviceTier)
-            let tier = choice?.tier ?? runtime.serviceTier
-            showToast(t("正在接管 Codex 会话…", "Opening the Codex thread…"))
-            editBindings({ [engine] store in
-                try engine.connectWire(threadId: codex.id, cwd: agy.workspace_path) {
-                    try store.upsertBinding(agyId: agy.id, agyTitle: agy.title, codexId: codex.id, codexTitle: codex.name,
-                                            cwd: agy.workspace_path, model: model, effort: choice?.effort ?? effort,
-                                            codexCwd: codex.cwd, serviceTier: tier, rules: rules)
+            let request = WireTakeover(pair: pair, rules: rules, model: model, effort: choice?.effort ?? effort,
+                                       tier: choice?.tier ?? runtime.serviceTier)
+            takeovers.append(request)
+            attemptTakeover(request)
+        }
+    }
+
+    func cancelTakeover(_ id: String) {
+        guard let request = takeovers.first(where: { $0.id == id }), request.phase != .interrupting else { return }
+        guard request.cancel() else {
+            showToast(t("正在保存连线。", "Saving the connection."))
+            return
+        }
+        removeTakeover(id)
+    }
+
+    private func removeTakeover(_ id: String) {
+        takeovers.removeAll { $0.id == id }
+        if wireEditor?.id == id { wireEditor = nil }
+    }
+
+    func waitForTakeover(_ id: String) {
+        guard let index = takeovers.firstIndex(where: { $0.id == id && $0.phase == .blocked }) else { return }
+        beginWaiting(at: index)
+        attemptTakeover(takeovers[index])
+    }
+
+    private func beginWaiting(at index: Int) {
+        takeovers[index].phase = .waiting
+        if wireEditor?.id == takeovers[index].id { wireEditor = nil }
+        if pairingAgyId == takeovers[index].pair.agy.id { pairingAgyId = nil }
+    }
+
+    func retryTakeover(_ id: String) {
+        guard let index = takeovers.firstIndex(where: { $0.id == id && $0.phase == .blocked }) else { return }
+        takeovers[index].phase = .checking
+        attemptTakeover(takeovers[index])
+    }
+
+    func forceTakeover(_ id: String) {
+        guard let index = takeovers.firstIndex(where: { $0.id == id && $0.phase == .blocked }),
+              takeovers[index].turn != nil else { return }
+        takeovers[index].phase = .interrupting
+        attemptTakeover(takeovers[index])
+    }
+
+    private func attemptTakeover(_ request: WireTakeover) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, engine] in
+            let result = Result { try request.attempt(using: engine) }
+            DispatchQueue.main.async { self?.finishTakeover(request, result) }
+        }
+    }
+
+    private func finishTakeover(_ request: WireTakeover, _ result: Result<WireTakeover.Outcome, Error>) {
+        guard let i = takeovers.firstIndex(where: { $0.id == request.id }) else { return }
+        switch result {
+        case .success(.occupied(let conflict)):
+            if takeovers[i].conflict != conflict { takeovers[i].conflict = conflict }
+            if request.phase == .waiting || request.phase == .interrupting {
+                if request.phase == .interrupting { beginWaiting(at: i) }
+                // Chain one retry at a time. A cancelled or superseded request cannot restart.
+                DispatchQueue.main.asyncAfter(deadline: .now() + (request.phase == .interrupting ? 0.25 : 2)) { [weak self] in
+                    guard let next = self?.takeovers.first(where: { $0.id == request.id && $0.phase == .waiting }) else { return }
+                    self?.attemptTakeover(next)
                 }
-            }) { [weak self] wire in
-                guard let self else { return }
-                self.activeBindingId = wire.id
-                self.pairingAgyId = nil
-                self.showToast(self.t("已连线 · ", "Connected · ") + rules.title(self.language))
+            } else {
+                takeovers[i].phase = .blocked
             }
+        case .success(.connected(let wire)):
+            removeTakeover(request.id)
+            if request.phase != .waiting || activeBindingId == nil { activeBindingId = wire.id }
+            if pairingAgyId == request.pair.agy.id { pairingAgyId = nil }
+            if engine.ownsThread(wire.codex_thread_id) {
+                showToast(t("已连线 · ", "Connected · ") + wire.codex_title + " · " + request.rules.title(language))
+            } else {
+                showToast(t("连线已保存，正在重新接管 · ", "Wire saved, reconnecting · ") + wire.codex_title)
+            }
+            refreshLocalState()
+        case .failure(let error):
+            removeTakeover(request.id)
+            refreshLocalState()
+            showToast(error.localizedDescription)
         }
     }
 
@@ -851,6 +929,10 @@ struct GravdexRootView: View {
 
             VStack(spacing: 0) {
                 topBar
+                let waiting = vm.takeovers.filter { $0.phase == .waiting }
+                if !waiting.isEmpty {
+                    WaitingWires(vm: vm, requests: waiting, palette: palette)
+                }
                 GeometryReader { geometry in
                     let width = geometry.size.width
                     let dock = min(440, max(320, (width * 0.32).rounded()))
@@ -897,9 +979,7 @@ struct GravdexRootView: View {
                 secondaryButton: .cancel(Text(t("取消", "Cancel"))))
         }
         .sheet(item: $vm.wireEditor) { editor in
-            WireRulesSheet(editor: editor, palette: palette, language: vm.language) { rules in
-                vm.saveRules(rules, for: editor)
-            }
+            WireEditorFlow(vm: vm, editor: editor, palette: palette)
         }
         .onAppear { visited.insert(vm.activeTab) }
         .onChange(of: vm.activeTab) { visited.insert($0) }

@@ -2004,18 +2004,23 @@ final class BindingStore {
         }
     }
 
-    func upsertBinding(
-        agyId: String,
-        agyTitle: String,
-        codexId: String,
-        codexTitle: String,
-        cwd: String,
-        model: String?,
-        effort: String?,
-        enabled: Bool = true, codexCwd: String? = nil, serviceTier: String? = nil,
-        rules: WireRules? = nil
-    ) throws -> SessionBinding {
-        if let reason = rules?.validationError(languageProvider()) { throw Self.denied(reason) }
+    // Background retries must not re-enable a paused session or change a newer wire.
+    func checkAvailable(_ pair: WireProposal) throws {
+        try validateProject(agyId: pair.agy.id, codexId: pair.codex.id,
+                            cwd: pair.agy.workspace_path, codexCwd: pair.codex.cwd)
+        try lock.withLock {
+            try checkAvailable(agy: pair.agy.id, codex: pair.codex.id, in: readSnapshotLocked())
+        }
+    }
+
+    private func checkAvailable(agy: String, codex: String, in doc: BindingsDocument) throws {
+        guard !doc.disabled_conversations.contains(agy),
+              !doc.bindings.contains(where: { $0.agy_conversation_id == agy || $0.codex_thread_id == codex }) else {
+            throw Self.denied(t("会话状态已改变，请重新选择。", "Session changed. Please select it again."))
+        }
+    }
+
+    private func validateProject(agyId: String, codexId: String, cwd: String, codexCwd: String?) throws {
         guard !agyId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !codexId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               GravdexFmt.isProjectDirectory(cwd) else {
@@ -2058,9 +2063,25 @@ final class BindingStore {
                 ))
             }
         }
+    }
+
+    func upsertBinding(
+        agyId: String,
+        agyTitle: String,
+        codexId: String,
+        codexTitle: String,
+        cwd: String,
+        model: String?,
+        effort: String?,
+        enabled: Bool = true, codexCwd: String? = nil, serviceTier: String? = nil,
+        rules: WireRules? = nil, commitNewWire: (() throws -> Void)? = nil
+    ) throws -> SessionBinding {
+        if let reason = rules?.validationError(languageProvider()) { throw Self.denied(reason) }
+        try validateProject(agyId: agyId, codexId: codexId, cwd: cwd, codexCwd: codexCwd)
         lock.lock()
         defer { lock.unlock() }
         return try editDocument(projects: { $0.bindings.filter { $0.agy_conversation_id == agyId }.map(\.cwd) }) { doc in
+            if commitNewWire != nil { try checkAvailable(agy: agyId, codex: codexId, in: doc) }
             if let existing = doc.bindings.first(where: { $0.agy_conversation_id == agyId && $0.codex_thread_id != codexId }) {
                 throw Self.denied(t(
                     "仅支持 1 对 1 连线：左侧「\(existing.agy_title)」已连线至「\(existing.codex_title)」，请先断开旧连线。",
@@ -2117,6 +2138,9 @@ final class BindingStore {
             if enabled {
                 doc.disabled_conversations.removeAll { $0 == agyId }
             }
+            // The document is still a local copy. Only now do we hold the file
+            // lock and know the new wire can commit without replacing another.
+            try commitNewWire?()
             return result
         }
     }

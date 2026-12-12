@@ -2,6 +2,12 @@
 
 All notable changes to **Gravdex** (originally evolved from [`poliucode/antigravity-codex-mcp`](https://github.com/poliucode/antigravity-codex-mcp)) are documented in this file.
 
+## [4.3.0] - 2026-12-12
+
+- When a Codex thread is busy, locate it by ID, retry, cancel or wait in the background. New wires are saved only after the selected thread is available.
+- Allow a confirmed interruption of a previous disconnected Gravdex turn only when the selected thread, turn and original subscription still match. Leave other clients and their work running.
+- Cover concurrent same-project conversations, per-wire rules, delayed replies, cancellation and exclusive ownership with regression tests.
+
 ## [4.2.1] - 2026-12-12
 
 - Claim a local Codex thread when wiring and unsubscribe on disconnect. Route stdio requests through the desktop owner when available.

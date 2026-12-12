@@ -7,27 +7,46 @@ struct ThreadOwnershipTests {
         let file = dir.appendingPathComponent("fixture-codex")
         let script = #"""
         #!/usr/bin/python3
-        import json, sys, pathlib
+        import json, sys, pathlib, time, threading
         root = pathlib.Path(__file__).parent
+        def wait(name):
+            for _ in range(1500):
+                if not (root/name).exists(): return
+                time.sleep(.01)
+        def finish(tid):
+            wait("hold-"+tid)
+            if (root/("interrupted-"+tid)).exists(): return
+            print(json.dumps({"method":"item/completed","params":{"threadId":tid,"item":{"type":"agentMessage","text":"via owner","phase":"final_answer"}}}),flush=True)
+            print(json.dumps({"method":"turn/completed","params":{"threadId":tid,"turn":{"id":"turn-"+tid,"status":"completed"}}}),flush=True)
         for raw in sys.stdin:
             req = json.loads(raw)
             if "id" not in req: continue
             m = req["method"]
             tid = req["params"].get("threadId")
             with (root/"methods").open("a") as log: print(m, file=log)
+            if tid:
+                with (root/"targets").open("a") as log: print(m, tid, req["params"].get("turnId","-"), file=log)
             r = {}
             if m == "account/read": r = {"account":{"type":"chatgpt"}}
             if m == "thread/resume":
-                if (root/"busy").exists():
+                wait("delay-"+tid)
+                if (root/"busy").exists() or (root/("busy-"+tid)).exists():
                     print(json.dumps({"id":req["id"],"error":{"code":-32600,"message":"thread already has an active writer"}}),flush=True)
                     continue
                 r = {"thread":{"id":tid,"cwd":str(root)}}
             if m == "thread/unsubscribe": r = {"status":"unsubscribed"}
-            if m == "turn/start": r = {"turn":{"id":"turn-id"}}
+            if m == "turn/start": r = {"turn":{"id":"turn-"+tid}}
             print(json.dumps({"id":req["id"],"result":r}),flush=True)
             if m == "turn/start":
-                print(json.dumps({"method":"item/completed","params":{"threadId":tid,"item":{"type":"agentMessage","text":"via owner","phase":"final_answer"}}}),flush=True)
-                print(json.dumps({"method":"turn/completed","params":{"threadId":tid,"turn":{"id":"turn-id","status":"completed"}}}),flush=True)
+                if (root/("hold-"+tid)).exists(): threading.Thread(target=finish,args=(tid,),daemon=True).start()
+                else: finish(tid)
+            if m == "thread/resume" and (root/"close-once").exists():
+                wait("close-once")
+                print(json.dumps({"method":"thread/closed","params":{"threadId":tid}}),flush=True)
+            if m == "turn/interrupt":
+                (root/("interrupted-"+tid)).touch()
+                wait("delay-interrupt")
+                print(json.dumps({"method":"turn/completed","params":{"threadId":tid,"turn":{"id":req["params"]["turnId"],"status":"interrupted"}}}),flush=True)
             if m == "thread/unsubscribe":
                 print(json.dumps({"method":"thread/closed","params":{"threadId":tid}}),flush=True)
         """#
@@ -52,6 +71,223 @@ struct ThreadOwnershipTests {
             try engine.bindingStore.upsertBinding(agyId: "a", agyTitle: "A", codexId: tid, codexTitle: "T",
                                                   cwd: dir.path, model: nil, effort: nil)
         }
+    }
+
+    @MainActor private func propose(_ vm: GravdexViewModel, _ dir: URL, _ tid: String, agyID: String = "a") throws -> String {
+        let agy = AgySession(normCwd: dir.path, id: agyID, title: "A", summary: "", project_id: "p", project_name: "Project",
+                             workspace_path: dir.path, run_state: "", update_time: "")
+        let codex = CodexThreadInfo(normCwd: dir.path, id: tid, name: "Same name", preview: "", cwd: dir.path, project_name: "Project",
+                                    model: "m", reasoning_effort: "high", branch: "", updated_at: 0, active_in_memory: false)
+        vm.agySessions = vm.agySessions.filter { $0.id != agyID } + [agy]
+        vm.connectWire(agy: agy, codex: codex)
+        let editor = try #require(vm.wireEditor)
+        vm.saveRules(WireRules(delegate: false, discuss: true, discussionText: "Only \(tid)"), for: editor)
+        return editor.id
+    }
+
+    @MainActor private func until(_ check: () -> Bool) async throws {
+        for _ in 0..<600 {
+            if check() { return }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        try #require(check())
+    }
+
+    @MainActor @Test func busyDesktopWaitsForExactThreadWithoutSavingOrInterrupting() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let owner = engine(dir, "A", binary: try Self.stub(in: dir))
+        defer { owner.shutdown() }
+        let busy = dir.appendingPathComponent("busy")
+        try Data().write(to: busy)
+        let vm = GravdexViewModel(engine: owner)
+        let tid = UUID().uuidString.lowercased()
+        let id = try propose(vm, dir, tid)
+        try await until { vm.takeovers.first?.phase == .blocked }
+        let request = try #require(vm.takeovers.first)
+        #expect(request.desktopURL?.absoluteString == "codex://threads/\(tid)")
+        #expect(request.turn == nil && request.id == id)
+        vm.forceTakeover(id)
+        #expect(vm.takeovers.first?.phase == .blocked)
+        #expect(owner.bindingStore.loadDocument().bindings.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("gravdex").path))
+        vm.waitForTakeover(id)
+        #expect(vm.wireEditor == nil && vm.takeovers.first?.phase == .waiting)
+        try FileManager.default.removeItem(at: busy)
+        try await until { vm.takeovers.isEmpty }
+        let wire = try #require(owner.bindingStore.loadDocument().bindings.first)
+        #expect(wire.codex_thread_id == tid && wire.rules.discussionText == "Only \(tid)")
+        #expect(wire.model == "m" && wire.reasoning_effort == "high" && wire.rules.discussionOnly)
+        let log = try String(contentsOf: dir.appendingPathComponent("methods"))
+        #expect(!log.contains("interrupt") && !log.contains("turn/start") && !log.contains("unsubscribe"))
+    }
+
+    @MainActor @Test func forceStopsOnlyTheSelectedDetachedTurnAndWaitsForItsCompletion() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let owner = engine(dir, "A", binary: try Self.stub(in: dir))
+        defer { owner.shutdown() }
+        let old = try connect(owner, "target", dir)
+        let sibling = try owner.connectWire(threadId: "sibling", cwd: dir.path) {
+            try owner.bindingStore.upsertBinding(agyId: "b", agyTitle: "A", codexId: "sibling", codexTitle: "T",
+                                                 cwd: dir.path, model: nil, effort: nil)
+        }
+        for name in ["hold-target", "hold-sibling", "delay-interrupt"] {
+            try Data().write(to: dir.appendingPathComponent(name))
+        }
+        func ask(_ wire: SessionBinding) -> Task<String, Error> {
+            Task.detached {
+                let result = try owner.ask(prompt: "fixture", cwd: dir.path, model: nil, effort: nil,
+                                           threadId: wire.codex_thread_id, agyId: wire.agy_conversation_id, timeoutSec: 15)
+                return result["text"] as? String ?? ""
+            }
+        }
+        let one = ask(old), two = ask(sibling)
+        try await until { owner.listActiveJobs().compactMap(\.turn_id).count == 2 }
+        try owner.disconnectWire(old)
+        let vm = GravdexViewModel(engine: owner)
+        let id = try propose(vm, dir, "target")
+        try await until { vm.takeovers.first?.phase == .blocked }
+        let request = try #require(vm.takeovers.first)
+        let turn = try #require(request.turn)
+        let sessions = dir.appendingPathComponent("agy")
+        let moved = dir.appendingPathComponent("new-project")
+        try FileManager.default.createDirectory(at: moved, withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: ["conversations": [["id":"a", "project_id":"new", "workspace_path":moved.path]]]).write(to: sessions)
+        #expect(throws: Error.self) { try owner.interruptForTakeover(turn, pair: request.pair) }
+        try FileManager.default.removeItem(at: sessions)
+        var wrong = request.pair.codex
+        wrong.id = "other"
+        try owner.interruptForTakeover(turn, pair: WireProposal(agy: request.pair.agy, codex: wrong))
+        #expect(try !String(contentsOf: dir.appendingPathComponent("targets")).contains("interrupt"))
+        vm.forceTakeover(id)
+        vm.forceTakeover(id)
+        try await until { FileManager.default.fileExists(atPath: dir.appendingPathComponent("interrupted-target").path) }
+        #expect(owner.bindingStore.activeIDs == [sibling.id])
+        try FileManager.default.removeItem(at: dir.appendingPathComponent("delay-interrupt"))
+        try await until { vm.takeovers.isEmpty }
+        let current = try #require(owner.bindingStore.loadDocument().bindings.first { $0.codex_thread_id == "target" })
+        #expect(current.id != old.id)
+        #expect(owner.buildRuntimeSnapshot().activeThreadIds == ["sibling"])
+        #expect(await (try? one.value) == nil)
+        try FileManager.default.removeItem(at: dir.appendingPathComponent("hold-sibling"))
+        #expect(try await two.value == "via owner")
+        #expect(owner.bindingStore.listMessages(bindingId: sibling.id).last?.content == "via owner")
+        #expect(owner.bindingStore.listMessages(bindingId: current.id).isEmpty)
+        let targets = try String(contentsOf: dir.appendingPathComponent("targets")).split(separator: "\n")
+        #expect(targets.filter { $0.hasPrefix("turn/interrupt") } == ["turn/interrupt target turn-target"])
+        #expect(!targets.contains("thread/unsubscribe sibling -"))
+    }
+
+    @MainActor @Test func cancellingDuringResumeReleasesOnlyTheLateClaim() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let owner = engine(dir, "A", binary: try Self.stub(in: dir))
+        defer { owner.shutdown() }
+        let keep = try connect(owner, "keep", dir)
+        let vm = GravdexViewModel(engine: owner)
+        let delay = dir.appendingPathComponent("delay-late")
+        try Data().write(to: delay)
+        let id = try propose(vm, dir, "late", agyID: "b")
+        let log = dir.appendingPathComponent("targets")
+        try await until { (try? String(contentsOf: log).contains("thread/resume late")) == true }
+        vm.cancelTakeover(id)
+        try FileManager.default.removeItem(at: delay)
+        try await until { (try? String(contentsOf: log).contains("thread/unsubscribe late")) == true }
+        #expect(vm.takeovers.isEmpty && vm.wireEditor == nil)
+        #expect(owner.bindingStore.activeIDs == [keep.id])
+        #expect(try !String(contentsOf: log).contains("thread/unsubscribe keep"))
+    }
+
+    @MainActor @Test func waitingDoesNotBlockAnotherConnectionOrResurrectACancelledOne() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let owner = engine(dir, "A", binary: try Self.stub(in: dir))
+        defer { owner.shutdown() }
+        let busy = dir.appendingPathComponent("busy-t")
+        try Data().write(to: busy)
+        let vm = GravdexViewModel(engine: owner)
+        let first = try propose(vm, dir, "t")
+        try await until { vm.takeovers.first?.phase == .blocked }
+        vm.waitForTakeover(first)
+        let log = dir.appendingPathComponent("targets")
+        try await until { (try? String(contentsOf: log).components(separatedBy: "thread/resume t -").count) == 3 }
+        _ = try propose(vm, dir, "other", agyID: "b")
+        try await until { vm.selectedWire?.codex_thread_id == "other" }
+        vm.cancelTakeover(first)
+        try FileManager.default.removeItem(at: busy)
+        try await Task.sleep(nanoseconds: 2_200_000_000)
+        #expect(vm.takeovers.isEmpty)
+        #expect(try String(contentsOf: log).components(separatedBy: "thread/resume t -").count == 3)
+        #expect(owner.bindingStore.loadDocument().bindings.map(\.codex_thread_id) == ["other"])
+    }
+
+    @MainActor @Test func aLateClaimCannotOverwriteANewerWireOrUndoPause() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let owner = engine(dir, "A", binary: try Self.stub(in: dir))
+        defer { owner.shutdown() }
+        let vm = GravdexViewModel(engine: owner)
+        for tid in ["pause", "replace"] {
+            let delay = dir.appendingPathComponent("delay-" + tid)
+            try Data().write(to: delay)
+            _ = try propose(vm, dir, tid, agyID: tid)
+            try await until { (try? String(contentsOf: dir.appendingPathComponent("targets")).contains("thread/resume " + tid)) == true }
+            if tid == "pause" {
+                try owner.bindingStore.setConversationDisabled(agyId: tid, disabled: true)
+            } else {
+                _ = try owner.bindingStore.upsertBinding(agyId: tid, agyTitle: "New", codexId: tid, codexTitle: "New",
+                                                          cwd: dir.path, model: "new", effort: nil)
+            }
+            try FileManager.default.removeItem(at: delay)
+            try await until { vm.takeovers.isEmpty }
+        }
+        let current = owner.bindingStore.loadDocument()
+        #expect(current.disabled_conversations.contains("pause"))
+        #expect(current.bindings.count == 1 && current.bindings.first?.model == "new")
+        #expect(current.bindings.first?.rules.delegate == true)
+    }
+
+    @MainActor @Test func quitCancelsAClaimStillWaitingForTheRegistryLock() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let owner = engine(dir, "A", binary: try Self.stub(in: dir))
+        defer { owner.shutdown() }
+        let vm = GravdexViewModel(engine: owner)
+        let fd = open(owner.bindingStore.bindingsURL.path + ".lock", O_CREAT | O_RDWR, 0o600)
+        try #require(fd >= 0)
+        defer { close(fd) }
+        try #require(flock(fd, LOCK_EX) == 0)
+        _ = try propose(vm, dir, "t")
+        try await until { !owner.buildRuntimeSnapshot(sampleProcess: false).persistentThreads.isEmpty }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        vm.stopObserving()
+        try #require(flock(fd, LOCK_UN) == 0)
+        try await until { owner.buildRuntimeSnapshot(sampleProcess: false).persistentThreads.isEmpty || !owner.bindingStore.activeIDs.isEmpty }
+        #expect(owner.bindingStore.activeIDs.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("gravdex").path))
+    }
+
+    @Test func ownershipLostDuringSaveGetsAnotherRecoveryPass() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let owner = engine(dir, "A", binary: try Self.stub(in: dir))
+        defer { owner.shutdown() }
+        owner.setMCPListening(true)
+        let close = dir.appendingPathComponent("close-once")
+        try Data().write(to: close)
+        func held() -> Bool { !owner.buildRuntimeSnapshot(sampleProcess: false).persistentThreads.isEmpty }
+        _ = try owner.connectWire(threadId: "t", cwd: dir.path) {
+            try FileManager.default.removeItem(at: close)
+            for _ in 0..<200 where held() { Thread.sleep(forTimeInterval: 0.01) }
+            try #require(!held())
+            // The first recovery scan sees no wire while persistence is delayed.
+            Thread.sleep(forTimeInterval: 1.25)
+            return try owner.bindingStore.upsertBinding(agyId: "a", agyTitle: "A", codexId: "t", codexTitle: "T",
+                                                        cwd: dir.path, model: nil, effort: nil)
+        }
+        for _ in 0..<300 where !held() { Thread.sleep(forTimeInterval: 0.01) }
+        #expect(held())
     }
 
     @Test func ownershipPrecedesSavingAndOutlivesPause() throws {
@@ -125,7 +361,7 @@ struct ThreadOwnershipTests {
 
     // Set only for an isolated, credential-free real CLI check. No model turns are started.
     @Test(.enabled(if: ProcessInfo.processInfo.environment["GRAVDEX_NATIVE_TEST"] == "1"))
-    func twoNativeServersEnforceExclusiveWriter() throws {
+    @MainActor func twoNativeServersEnforceExclusiveWriter() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let cli = try #require(CodexDiscovery.findCodexBinary())
@@ -142,17 +378,34 @@ struct ThreadOwnershipTests {
         let tid = try a.createCodexThread(cwd: dir.path, name: "Fixture").id
         #expect(a.buildRuntimeSnapshot().persistentThreads.isEmpty)
         let first = try connect(a, tid, dir)
-        func requireBusy(_ engine: CodexEngine) {
-            do { _ = try connect(engine, tid, dir); Issue.record("Two writers acquired the same thread") }
+        func requireBusy(_ engine: CodexEngine, _ target: String) {
+            do { _ = try connect(engine, target, dir); Issue.record("Two writers acquired the same thread") }
             catch { #expect((error as NSError).code == 409) }
         }
-        requireBusy(b)
+        let other = try a.createCodexThread(cwd: dir.path, name: "Fixture").id
+        let sibling = try a.connectWire(threadId: other, cwd: dir.path) {
+            try a.bindingStore.upsertBinding(agyId: "b", agyTitle: "A", codexId: other, codexTitle: "T",
+                                             cwd: dir.path, model: nil, effort: nil)
+        }
+        requireBusy(b, tid)
+        let vm = GravdexViewModel(engine: b)
+        let id = try propose(vm, dir, tid)
+        try await until { vm.takeovers.first?.phase == .blocked }
+        #expect(vm.takeovers.first?.turn == nil)
+        vm.forceTakeover(id)
+        vm.waitForTakeover(id)
+        requireBusy(b, other)
         try a.disconnectWire(first)
-        let second = try connect(b, tid, dir)
-        requireBusy(a)
+        try await until { vm.takeovers.isEmpty }
+        let second = try #require(b.bindingStore.loadDocument().bindings.first)
+        #expect(second.codex_thread_id == tid)
+        requireBusy(a, tid)
+        requireBusy(b, other)
         try b.disconnectWire(second)
         let third = try connect(a, tid, dir)
         #expect(first.id != third.id)
         try a.disconnectWire(third)
+        requireBusy(b, other)
+        try a.disconnectWire(sibling)
     }
 }

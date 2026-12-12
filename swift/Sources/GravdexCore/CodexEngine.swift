@@ -1103,10 +1103,55 @@ final class CodexEngine: @unchecked Sendable {
 
     // MARK: - Native Codex thread ownership
 
-    private var busyThread: NSError {
-        NSError(domain: "GravdexBinding", code: 409, userInfo: [NSLocalizedDescriptionKey:
-            GravdexL10n.text("这条会话正在其他窗口使用。请先在 Codex 关闭该会话，再重试连线。",
-                             "This thread is already in use. Close it in Codex and retry the connection.")])
+    // A capability for one specific, locally owned turn. Never infer ownership
+    // from a shared server PID, project path, window title or desktop focus.
+    struct TakeoverTurn: Equatable {
+        fileprivate let thread: String
+        fileprivate let turn: String
+        fileprivate let wire: String
+        fileprivate let channel: ObjectIdentifier
+    }
+
+    private func localTurnLocked(_ thread: String) -> TakeoverTurn? {
+        guard let id = turnIDs[thread]?.nonempty, let wire = activeWireIDs[thread],
+              let channel = threadChannels[thread], procReady else { return nil }
+        return TakeoverTurn(thread: thread, turn: id, wire: wire, channel: ObjectIdentifier(channel))
+    }
+
+    private func takeoverTurn(_ tid: String, project: String) -> TakeoverTurn? {
+        let (turn, cwd) = stateLock.withLock { (localTurnLocked(tid), persistentThreads[tid]?.cwd) }
+        guard let cwd, GravdexFmt.normPath(cwd) == GravdexFmt.normPath(project) else { return nil }
+        return turn
+    }
+
+    func interruptForTakeover(_ turn: TakeoverTurn, pair: WireProposal) throws {
+        try bindingStore.checkAvailable(pair)
+        let project = pair.agy.workspace_path
+        guard turn.thread == pair.codex.id,
+              codexCatalog.matchThreadProject(threadId: turn.thread, targetNormCwd: GravdexFmt.normPath(project)).match != .assignedMismatch,
+              takeoverTurn(turn.thread, project: project) == turn,
+              let process = stateLock.withLock({ localTurnLocked(turn.thread) == turn ? proc : nil }) else {
+            // The original turn finished. The next attempt can only claim or wait.
+            return
+        }
+        _ = try sendRequest(method: "turn/interrupt", params: ["threadId": turn.thread, "turnId": turn.turn],
+                            timeout: 5, expected: process)
+    }
+
+    enum ThreadConflict: CustomNSError, Equatable {
+        case external, local(TakeoverTurn?)
+        static var errorDomain: String { "GravdexBinding" }
+        var errorCode: Int { 409 }
+        var errorUserInfo: [String: Any] {
+            let message = self == .external
+                ? GravdexL10n.text("这条会话正在其他应用中使用。请关闭该会话后重试。", "Close this thread in the other app and retry.")
+                : GravdexL10n.text("Gravdex 正在使用这条会话，请稍后重试。", "Gravdex is using this thread. Retry shortly.")
+            return [NSLocalizedDescriptionKey: message]
+        }
+    }
+
+    func ownsThread(_ tid: String) -> Bool {
+        stateLock.withLock { procReady && !shuttingDown && persistentThreads[tid] != nil }
     }
 
     // The caller holds the per-thread lock. Resuming subscribes our app-server
@@ -1129,7 +1174,7 @@ final class CodexEngine: @unchecked Sendable {
         let result: [String: Any]
         do { result = try sendRequest(method: "thread/resume", params: params, timeout: timeout, expected: process) }
         catch {
-            if error.localizedDescription.contains("already has an active writer") { throw busyThread }
+            if error.localizedDescription.contains("already has an active writer") { throw ThreadConflict.external }
             if (error as NSError).code == 504 {
                 _ = try? sendRequest(method: "thread/unsubscribe", params: ["threadId": tid], timeout: 5, expected: process)
             }
@@ -1179,9 +1224,12 @@ final class CodexEngine: @unchecked Sendable {
     func connectWire(threadId: String, cwd: String, save: () throws -> SessionBinding) throws -> SessionBinding {
         let lock = threadLock(for: threadId)
         defer { releaseThreadLock(threadId) }
-        guard lock.try() else { throw busyThread }
+        guard lock.try() else { throw ThreadConflict.local(takeoverTurn(threadId, project: cwd)) }
         defer { lock.unlock() }
         try claimThread(threadId, cwd: cwd)
+        // A close notification may have triggered recovery before the save
+        // became visible. Make sure the persisted wire gets a fresh attempt.
+        defer { if !ownsThread(threadId) { scheduleOwnershipRecovery() } }
         do { return try save() }
         catch {
             if !bindingStore.loadDocument().bindings.contains(where: { $0.codex_thread_id == threadId }) {
@@ -1268,7 +1316,7 @@ final class CodexEngine: @unchecked Sendable {
             }
             let lock = threadLock(for: tid)
             defer { releaseThreadLock(tid) }
-            guard lock.try() else { throw busyThread }
+            guard lock.try() else { throw ThreadConflict.local(nil) }
             defer { lock.unlock() }
             guard !bindingStore.loadDocument().bindings.contains(where: { $0.codex_thread_id == tid }) else {
                 throw NSError(domain: "GravdexBinding", code: 409, userInfo: [NSLocalizedDescriptionKey:
