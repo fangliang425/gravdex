@@ -262,6 +262,69 @@ import Testing
         denied { _ = try store.resolveBinding(agyId: "a", cwd: dir.path) }
     }
 
+    @Test func collaborationIsScopedAndRoundTrips() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = store(dir), file = dir.appendingPathComponent("GEMINI.md")
+        let header = "# 项目约定\r\n\r\nGravdex codex_start_task\r\n"
+        let original = header + GeminiSync.start + "\r\n旧版内容\r\n" + GeminiSync.end + "\r\n\r\n其他约定\r\n"
+        try Data(original.utf8).write(to: file)
+        let wire = try bind(store, dir)
+        #expect(wire.collaboration == nil && wire.rules.delegate && !wire.rules.discuss)
+        var rules = WireRules(delegate: false, discuss: true)
+        rules.discussionText += "\n- 保留证据甲。"
+        _ = try store.updateRules(id: wire.id, rules: rules)
+        let only = try String(contentsOf: file)
+        #expect(only.hasPrefix(header) && only.hasSuffix("\r\n\r\n其他约定\r\n"))
+        #expect(only.contains("codex_ask") && only.contains("不限回合") && !only.contains("#### 分工执行"))
+        #expect(!only.contains("旧版内容") && !only.contains("--wait"))
+        #expect(try store.syncBinding(id: wire.id) == .unchanged)
+        _ = try store.updateBindingConfig(id: wire.id, model: "m", effort: "high", serviceTier: nil)
+        let reopened = try #require(self.store(dir).loadDocument().bindings.first)
+        #expect(reopened.rules == rules)
+        let other = try store.upsertBinding(agyId: "b", agyTitle: "其他", codexId: "other", codexTitle: "并行", cwd: dir.path,
+                                           model: nil, effort: nil, rules: WireRules(discuss: true, delegationText: "执行乙"))
+        let both = try String(contentsOf: file)
+        #expect(both.components(separatedBy: GeminiSync.start).count == 2)
+        #expect(both.components(separatedBy: "保留证据甲").count == 2 && both.contains("执行乙"))
+        #expect(both.contains("用户只要求讨论") && both.contains("#### 分工执行"))
+        try store.deleteBinding(id: other.id)
+        #expect(try !String(contentsOf: file).contains("执行乙"))
+        let saved = try Data(contentsOf: file)
+        for invalid in [WireRules(delegate: false), WireRules(delegationText: " \n"),
+                        WireRules(delegationText: GeminiSync.end), WireRules(discuss: true, discussionText: GeminiSync.start)] {
+            denied { _ = try store.updateRules(id: wire.id, rules: invalid) }
+        }
+        #expect(try Data(contentsOf: file) == saved)
+        #expect(store.loadDocument().bindings.first?.rules == rules)
+        try store.deleteBinding(id: wire.id)
+        #expect(try String(contentsOf: file) == header + "\r\n其他约定\r\n")
+    }
+
+    @Test func discussionBlocksTasksBeforeStartingAnEngine() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = store(dir)
+        let wire = try store.upsertBinding(agyId: "a", agyTitle: "A", codexId: "t", codexTitle: "C", cwd: dir.path,
+                                           model: nil, effort: nil, rules: WireRules(delegate: false, discuss: true))
+        for tool in ["codex_run_task", "codex_start_task", "codex_ask"] {
+            let call: [String: Any] = ["name": "call_mcp_tool", "args": ["ServerName": "codex", "ToolName": tool]]
+            let result = CLISubcommands.handlePreToolAutoWire(payload: ["conversationId": "a", "cwd": dir.path, "toolCall": call], store: store)
+            #expect(result["decision"] as? String == (tool == "codex_ask" ? "allow" : "deny"))
+        }
+        let engine = CodexEngine(jobStore: JobFileStore(dir: dir.appendingPathComponent("jobs")),
+                                 telemetryStore: TelemetryStore(fileURL: dir.appendingPathComponent("telemetry")),
+                                 bindingStore: store, quotaURL: dir.appendingPathComponent("quota"), configURL: dir.appendingPathComponent("config"),
+                                 binaryLookup: { Issue.record("讨论连线启动了执行任务"); return nil })
+        denied { _ = try engine.startTask(prompt: "test", cwd: dir.path, agyId: "a") }
+        denied { _ = try engine.runTask(prompt: "test", cwd: dir.path, model: nil, effort: nil, sandbox: "read-only", threadId: nil, agyId: "a") }
+        denied { _ = try engine.sendDirectMessage(bindingId: wire.id, prompt: "test", sandbox: "workspace-write") }
+        try Data(#"{"use_gravdex_bindings":false}"#.utf8).write(to: dir.appendingPathComponent(".codex-mcp-policy.json"))
+        denied { _ = try engine.startTask(prompt: "test", cwd: dir.path, agyId: "a") }
+        denied { _ = try engine.startTask(prompt: "test", cwd: dir.path, threadId: "t") }
+        #expect(store.listMessages().isEmpty)
+    }
+
     @Test func generatedInstructionsAndGitExclude() throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -306,13 +369,13 @@ import Testing
         let dir = try tempDir(), other = try tempDir()
         defer { for d in [dir, other] { try? FileManager.default.removeItem(at: d) } }
         let store = store(dir), file = dir.appendingPathComponent("GEMINI.md")
-        for original in ["普通规则  ", "普通规则\r\n\r\n", "Gravdex 手写规范：使用 codex_start_task。\n\n", "Antigravity × Codex\n"] {
+        for original in ["", "  \n", "普通规则  ", "普通规则\r\n\r\n", "Gravdex 手写规范：使用 codex_start_task。\n\n", "Antigravity × Codex\n"] {
             let bytes = Data(original.utf8)
             try bytes.write(to: file)
             let wire = try bind(store, dir)
             let complete = try String(contentsOf: file)
             #expect(complete.hasPrefix(original))
-            #expect(complete.contains("Git/PR") == original.hasPrefix("普通"))
+            #expect(complete.contains("Git/PR")) // Handwritten keywords must not suppress the selected mode.
             let (_, outcome) = try store.updateBindingConfig(id: wire.id, model: "gpt-6.2-astra", effort: "max", serviceTier: "priority")
             let updated = try String(contentsOf: file)
             #expect(outcome == .updated && updated.contains("priority") && updated.contains("gpt-6.2-astra"))
@@ -405,6 +468,13 @@ import Testing
         let rpcResult = try #require(response["result"] as? [String: Any])
         let header = try #require((rpcResult["content"] as? [[String: Any]])?.first?["text"] as? String)
         #expect(rpcResult["isError"] as? Bool == false && header.contains("Tier: default") && header.contains("Thread: t") && header.contains(astra.id))
+
+        _ = try store.updateRules(id: wire.id, rules: WireRules(delegate: false, discuss: true))
+        let review = try engine.ask(prompt: "检查取舍", cwd: dir.path, model: nil, effort: nil, threadId: nil, agyId: "a")
+        #expect(review["effective_sandbox"] as? String == "read-only" && review["thread_id"] as? String == "t")
+        let deniedResponse = try #require(MCPDispatcher.process(data: JSONSerialization.data(withJSONObject: request), engine: engine) as? [String: Any])
+        #expect((deniedResponse["result"] as? [String: Any])?["isError"] as? Bool == true)
+        _ = try store.updateRules(id: wire.id, rules: WireRules(discuss: true))
 
         let local = dir.appendingPathComponent(".codex-mcp-policy.json")
         try Data(#"{"use_gravdex_bindings":false}"#.utf8).write(to: dir.appendingPathComponent("codex-mcp-policy.json"))

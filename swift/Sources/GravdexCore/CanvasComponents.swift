@@ -123,6 +123,7 @@ struct ParticleOrbView: View {
     let palette: GravdexPalette
 
     var isVisible = true
+    @Environment(\.isActiveGravdexPage) private var activePage
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ViewState private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
 
@@ -139,7 +140,7 @@ struct ParticleOrbView: View {
     }()
 
     private var shouldAnimate: Bool {
-        Self.animates(phase, visible: isVisible, reduced: reduceMotion, lowPower: lowPower)
+        Self.animates(phase, visible: isVisible && activePage, reduced: reduceMotion, lowPower: lowPower)
     }
 
     static func animates(_ phase: OrbPhase, visible: Bool, reduced: Bool, lowPower: Bool) -> Bool {

@@ -1,7 +1,7 @@
 // Gravdex — Pure SwiftUI + Metal Canvas Session Wiring Studio & Bidirectional Bridge
-// Apple 2-click simplicity: Click left Antigravity session -> Click right Codex session -> Instant luminous wire.
 
 import AppKit
+import os
 import SwiftUI
 
 // MARK: - Live Port Anchor Coordinate PreferenceKey
@@ -23,10 +23,9 @@ private extension View {
 
 // MARK: - Bounded Inline Markdown Cache & Single-Pass Session Filtering
 
-@MainActor
 enum MarkdownInlineCache {
     private static let maxEntries = 256
-    private static var cache: [String: AttributedString] = [:]
+    private static let cache = OSAllocatedUnfairLock(initialState: [String: AttributedString]())
 
     private static func hasMarkdownSyntax(_ text: String) -> Bool {
         for byte in text.utf8 {
@@ -42,7 +41,7 @@ enum MarkdownInlineCache {
 
     static func attributed(for content: String) -> AttributedString {
         guard !content.isEmpty else { return AttributedString() }
-        if let hit = cache[content] { return hit }
+        if let hit = cache.withLock({ $0[content] }) { return hit }
         let parsed: AttributedString
         if hasMarkdownSyntax(content) {
             parsed = (try? AttributedString(markdown: content, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
@@ -50,13 +49,15 @@ enum MarkdownInlineCache {
         } else {
             parsed = AttributedString(content)
         }
-        if cache.count >= maxEntries { cache.removeAll(keepingCapacity: true) }
-        cache[content] = parsed
+        cache.withLock { entries in
+            if entries.count >= maxEntries { entries.removeAll(keepingCapacity: true) }
+            entries[content] = parsed
+        }
         return parsed
     }
 
     static func reset() {
-        cache.removeAll(keepingCapacity: false)
+        cache.withLock { $0.removeAll(keepingCapacity: false) }
     }
 }
 
@@ -176,7 +177,7 @@ enum TopologyFiltering {
     }
 }
 
-private struct WireCurve: Shape {
+private struct WireCurve: Shape, Equatable {
     let start: CGPoint
     let end: CGPoint
     private var reach: CGFloat { max(CGFloat(1), abs(end.x - start.x) * CGFloat(0.48)) }
@@ -190,6 +191,58 @@ private struct WireCurve: Shape {
             p.move(to: start)
             p.addCurve(to: end, control1: CGPoint(x: start.x + reach, y: start.y), control2: CGPoint(x: end.x - reach, y: end.y))
         }
+    }
+}
+
+// The compositor moves the highlight without a SwiftUI update on every frame.
+// Keep a shared time origin when a port moves during scrolling or resizing.
+private struct WirePulse: NSViewRepresentable {
+    let curve: WireCurve
+    let dark: Bool
+    @Environment(\.isActiveGravdexPage) private var active
+
+    final class Surface: NSView {
+        let dot = CALayer()
+        var curve: WireCurve?
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    func makeNSView(context: Context) -> Surface {
+        let view = Surface()
+        view.wantsLayer = true
+        let dot = view.dot
+        dot.bounds = CGRect(x: 0, y: 0, width: 7, height: 7)
+        dot.cornerRadius = 3.5
+        dot.shadowRadius = 4
+        dot.shadowOffset = .zero
+        dot.shadowOpacity = 1
+        dot.shadowColor = NSColor.systemMint.cgColor
+        view.layer?.addSublayer(dot)
+        return view
+    }
+
+    func updateNSView(_ view: Surface, context: Context) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        view.dot.backgroundColor = dark ? NSColor.white.cgColor : NSColor.systemTeal.cgColor
+        view.dot.isHidden = !active
+        if !active {
+            view.dot.removeAnimation(forKey: "flow")
+            view.curve = nil
+            return
+        }
+        guard view.curve != curve else { return }
+        view.curve = curve
+        let flow = CAKeyframeAnimation(keyPath: "position")
+        flow.path = curve.path(in: .zero).cgPath
+        flow.calculationMode = .paced
+        flow.duration = 1.5
+        flow.repeatCount = .infinity
+        flow.timeOffset = CACurrentMediaTime().truncatingRemainder(dividingBy: flow.duration)
+        view.dot.position = curve.start
+        view.dot.add(flow, forKey: "flow")
     }
 }
 
@@ -292,18 +345,12 @@ private struct PairingColumnsSurface<Content: View>: View {
                 ForEach(curves) { wire in
                     wireControl(wire, selected: activeBindingId == wire.id)
                 }
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !moving)) { clock in
-                    if moving {
-                        let rem = clock.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.5)
-                        let phase = CGFloat((rem < 0 ? rem + 1.5 : rem) / 1.5)
-                        Canvas { ctx, _ in
-                            for wire in busy {
-                                let p = wire.curve.point(phase)
-                                ctx.fill(Path(ellipseIn: CGRect(x: p.x - 3.5, y: p.y - 3.5, width: 7, height: 7)), with: .color(palette.ok.opacity(wire.opacity)))
-                            }
-                        }
+                if moving {
+                    ForEach(busy) { wire in
+                        WirePulse(curve: wire.curve, dark: palette.isDark)
+                            .opacity(wire.opacity).allowsHitTesting(false).accessibilityHidden(true)
                     }
-                }.allowsHitTesting(false)
+                }
                 if let id = pairingAgyId, let a = anchors["agy:" + id], let pointer {
                     WireCurve(start: endpoint(geo[a], inside: leftRect), end: pointer)
                         .stroke(palette.accent, style: StrokeStyle(lineWidth: 1.5, dash: [5, 4])).allowsHitTesting(false)
@@ -354,9 +401,42 @@ private struct PairingColumnsSurface<Content: View>: View {
 
 // MARK: - Main Session Wiring & Bidirectional Bridge View
 
-struct TopologyStudioView: View {
-    @ObservedObject var vm: GravdexViewModel
+struct TopologyStudioView: View, Equatable {
+    let vm: GravdexViewModel
     let palette: GravdexPalette
+
+    // Snapshot only what the canvas consumes. Elapsed job time, diagnostics,
+    // composer input and message contents cannot invalidate the session trees.
+    private struct Inputs: Equatable {
+        let sessions: [AgySession]
+        let threads: [CodexThreadInfo]
+        let bindings: [SessionBinding]
+        let running: Set<String>
+        let language: AppLanguage
+        let active: String?
+        let pairing: String?
+        let defaultModel, defaultEffort, tier: String
+        let visible, loading, creating, saving, docked: Bool
+        let models: [CodexModelOption]
+        let synced: Set<String>
+    }
+    private let inputs: Inputs
+
+    init(vm: GravdexViewModel, palette: GravdexPalette) {
+        self.vm = vm
+        self.palette = palette
+        inputs = Inputs(sessions: vm.agySessions, threads: vm.codexThreads, bindings: vm.bindings,
+                        running: vm.runningThreadIds, language: vm.language,
+                        active: vm.activeBindingId, pairing: vm.pairingAgyId, defaultModel: vm.runtime.defaultModel,
+                        defaultEffort: vm.runtime.defaultEffort, tier: vm.runtime.serviceTier,
+                        visible: vm.isMainWindowVisible, loading: vm.loadingTopology,
+                        creating: vm.creatingThread, saving: vm.savingConfiguration, docked: vm.showsConversation,
+                        models: vm.modelOptions, synced: vm.syncedProjects)
+    }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.vm === rhs.vm && lhs.palette == rhs.palette && lhs.inputs == rhs.inputs
+    }
 
     @ViewState private var agySearch = ""
     @ViewState private var codexSearch = ""
@@ -364,23 +444,15 @@ struct TopologyStudioView: View {
     @ViewState private var newCodexName = ""
     @ViewState private var newCodexCwd = ""
     @ViewState private var validatedDirectory: String?
-    @ViewState private var drafts: [String: String] = [:]
     @ViewState private var sameProjectOnly = false
     @ViewState private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
 
     private func t(_ zh: String, _ en: String) -> String { vm.t(zh, en) }
 
-    private func channelTitle(for wire: SessionBinding?) -> String {
-        guard let wire else { return t("双向对话信道", "Bidirectional Bridge") }
-        let project = vm.projectName(for: wire), title = vm.agyTitle(for: wire)
-        let source = project == title ? title : "\(project) · \(title)"
-        return t("双向对话信道 · \(source) ⇄ \(wire.codex_title)", "Bridge · \(source) ⇄ \(wire.codex_title)")
-    }
-
     var body: some View {
         let runningThreadIds = vm.runningThreadIds
         let selected: AgySession? = vm.pairingAgyId.flatMap { vm.agySession(for: $0) }
-        let active: SessionBinding? = vm.activeBindingId.flatMap { vm.binding(for: $0) } ?? vm.bindings.first
+        let active: SessionBinding? = vm.selectedWire
         let agyList = TopologyFiltering.filterAgy(vm.agySessions, query: agySearch)
         let codexList = TopologyFiltering.filterCodex(
             vm.codexThreads,
@@ -389,299 +461,133 @@ struct TopologyStudioView: View {
             bindingsByCodexId: vm.bindingsByCodexId,
             sameProjectOnly: sameProjectOnly
         )
-        let messages = TopologyFiltering.filterMessages(vm.bridgeMessages, activeBinding: active)
-        let lastMessageId = messages.last?.id
 
-        return VStack(spacing: 14) {
-            // 1. Calm 1-Line Apple Guidance & Active Wires Ribbon
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) {
-                    if let sel = selected {
-                        Image(systemName: "link.badge.plus").foregroundColor(palette.accent)
-                        Text(t("已选中主控「\(sel.title)」— 点击右侧同项目 Codex 会话完成连线", "Selected \"\(sel.title)\" — click a same-project Codex thread on the right to connect"))
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundColor(palette.text)
-                        Spacer()
-                        Button(t("取消选择", "Cancel")) { vm.pairingAgyId = nil }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                    } else {
-                        Image(systemName: "point.3.connected.trianglepath.dotted").foregroundColor(palette.accent)
-                        Text(t("项目级 1 对 1 连线：① 点选左侧项目会话 → ② 点选右侧同项目 Codex，自动同步该项目 GEMINI.md；未连线会话默认禁用 Codex。", "1-to-1 Project Wiring: (1) Pick an Antigravity session on the left → (2) Pick a same-project Codex thread on the right. Syncs GEMINI.md automatically; unwired sessions default-deny Codex."))
-                            .font(.system(size: 12))
-                            .foregroundColor(palette.muted)
-                        Spacer()
-                        Button {
-                            vm.refreshTopology(force: true)
-                        } label: {
-                            Label(t("刷新两端", "Refresh Both"), systemImage: "arrow.clockwise")
-                        }.disabled(vm.loadingTopology)
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
-                .padding(.horizontal, 13)
-                .padding(.vertical, 9)
-                .background(
-                    RoundedRectangle(cornerRadius: 10)
-                        .fill(selected != nil ? palette.accent.opacity(0.12) : palette.surfaceSoft)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .stroke(selected != nil ? palette.accent.opacity(0.42) : palette.border, lineWidth: 1)
-                )
-
-                if !vm.bindings.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(vm.bindings) { wire in
-                                let isAct = active?.id == wire.id
-                                let isRunning = runningThreadIds.contains(wire.codex_thread_id)
-                                let project = vm.projectName(for: wire)
-                                let title = vm.agyTitle(for: wire)
-                                HStack(spacing: 6) {
-                                    Circle()
-                                        .fill(!wire.enabled ? palette.subtle : (isRunning ? palette.warn : palette.ok))
-                                        .frame(width: 6.5, height: 6.5)
-                                    if !wire.enabled { Text(t("已暂停", "Paused")).font(.caption2).foregroundColor(palette.subtle) }
-                                    if project != title {
-                                        Text(project).font(.caption2).foregroundColor(palette.muted).lineLimit(1)
-                                        Text("·").foregroundColor(palette.subtle)
-                                    }
-                                    Text(title).lineLimit(1).frame(maxWidth: 150)
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                        .foregroundColor(palette.text)
-                                    Image(systemName: "arrow.right")
-                                        .font(.system(size: 9.5, weight: .bold))
-                                        .foregroundColor(palette.accent)
-                                    Text(wire.codex_title).lineLimit(1).frame(maxWidth: 150)
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundColor(palette.text)
-                                    Button {
-                                        vm.deleteBinding(wire.id)
-                                    } label: {
-                                        Image(systemName: "xmark")
-                                            .font(.system(size: 9, weight: .bold)).frame(width: 18, height: 18).contentShape(Rectangle())
-                                            .foregroundColor(palette.subtle)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help(t("断开此连线", "Disconnect wire"))
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(Capsule().fill(isAct ? palette.accent.opacity(0.14) : palette.surfaceSoft))
-                                .overlay(Capsule().stroke(isAct ? palette.accent : palette.border, lineWidth: 1))
-                                .onTapGesture {
-                                    vm.activeBindingId = wire.id
-                                    vm.pairingAgyId = nil
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 2. Session columns and their isolated hover/wire overlay
-                PairingColumnsSurface(
-                    pairingAgyId: vm.pairingAgyId,
-                    activeBindingId: active?.id,
-                    activeWires: vm.activeWires,
-                    runningThreadIds: runningThreadIds,
-                    isMainWindowVisible: vm.isMainWindowVisible,
-                    lowPower: lowPower,
-                    palette: palette,
-                    language: vm.language,
-                    onSelectWire: { wireId in
-                        vm.activeBindingId = wireId
-                        vm.pairingAgyId = nil
-                    },
-                    onDeleteWire: { wireId in
-                        vm.deleteBinding(wireId)
-                    }
-                ) {
-                    HStack(alignment: .top, spacing: 0) {
-                        leftAgyColumn(sessions: agyList, active: active)
-                            .frame(maxWidth: .infinity)
-                        Spacer()
-                            .frame(width: 136)
-                        rightCodexColumn(threads: codexList, selected: selected, active: active)
-                            .frame(maxWidth: .infinity)
-                    }
-                }
-            }
-            .padding(16)
-            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(palette.surface))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(palette.border, lineWidth: 1))
-
-            // 3. Bidirectional Communication Feed + Direct Composer
-            VStack(alignment: .leading, spacing: 11) {
-                HStack {
-                    Label(
-                        channelTitle(for: active),
-                        systemImage: "arrow.left.arrow.right.circle.fill"
-                    )
-                    .lineLimit(1).font(.system(size: 13.5, weight: .semibold))
-                    .foregroundColor(palette.text)
-
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                if let sel = selected {
+                    Image(systemName: "link.badge.plus").foregroundColor(palette.accent)
+                    Text(t("已选「\(sel.title)」，请在右侧选择同项目会话", "Pick a thread for \"\(sel.title)\""))
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundColor(palette.text)
                     Spacer()
-                    if let wire = active {
-                        Button(t("复制 Codex ID", "Copy Thread ID")) {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(wire.codex_thread_id, forType: .string)
-                            vm.showToast(t("已复制 Codex Thread ID", "Copied Codex Thread ID"))
-                        }
+                    Button(t("取消选择", "Cancel")) { vm.pairingAgyId = nil }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-
-                        Button(t("断开连线", "Disconnect")) {
-                            vm.deleteBinding(wire.id)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .tint(palette.err)
-                    }
-                }
-
-                if let wire = active { configurationBar(wire) }
-
-                ScrollViewReader { proxy in ScrollView {
-                    if messages.isEmpty {
-                        VStack(spacing: 6) {
-                            Image(systemName: "sparkles")
-                                .font(.system(size: 20))
-                                .foregroundColor(palette.subtle)
-                            Text(active != nil
-                                 ? t("连线已就绪。从 Antigravity 派发任务，或直接在下方发一句话给「\(active!.codex_title)」，双方对话将实时汇总在这里。", "Wire ready. Delegate from Antigravity or message \"\(active!.codex_title)\" directly below — exchanges appear here live.")
-                                 : t("在上方先点左再点右建立一条会话连线，即可开启零轮询双向协作。", "Connect a left Antigravity session to a right Codex thread above to start zero-polling collaboration."))
-                                .font(.system(size: 12))
-                                .foregroundColor(palette.muted)
-                                .multilineTextAlignment(.center)
-                                .frame(maxWidth: 480)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 28)
-                    } else {
-                        LazyVStack(spacing: 9) {
-                            ForEach(messages) { msg in
-                                let fromCodex = msg.direction == "codex_to_agy"
-                                let direct = msg.direction == "user_to_codex"
-                                let tint = direct ? palette.purple : (fromCodex ? palette.ok : palette.accent)
-                                let sender = msg.direction == "user_to_codex"
-                                    ? t("Gravdex 直发 → Codex", "Gravdex Direct → Codex")
-                                    : (fromCodex ? "Codex → Antigravity" : "Antigravity → Codex")
-
-                                HStack {
-                                    if direct { Spacer(minLength: 48) }
-                                    VStack(alignment: .leading, spacing: 5) {
-                                        HStack(spacing: 8) {
-                                            Text(sender)
-                                                .font(.system(size: 11, weight: .bold))
-                                                .foregroundColor(tint)
-                                            if msg.status == "needs_input" {
-                                                StatusPill(text: t("等待确认", "Needs Input"), color: palette.warn)
-                                            } else if msg.status == "failed" {
-                                                StatusPill(text: t("异常", "Failed"), color: palette.err)
-                                            }
-                                            if let files = msg.changed_files_count, files > 0 {
-                                                Text(t("改 \(files) 文件", "\(files) file\(files == 1 ? "" : "s") changed")).font(.system(size: 10.5)).foregroundColor(palette.muted)
-                                            }
-                                            Spacer()
-                                            if let dur = msg.duration_ms, dur > 0 {
-                                                Text(GravdexFmt.duration(dur))
-                                                    .font(.system(size: 10.5, design: .monospaced))
-                                                    .foregroundColor(palette.subtle)
-                                            }
-                                            Button {
-                                                NSPasteboard.general.clearContents()
-                                                NSPasteboard.general.setString(msg.content, forType: .string)
-                                                vm.showToast(t("已复制消息", "Message copied"))
-                                            } label: {
-                                                Image(systemName: "doc.on.doc")
-                                            }.buttonStyle(.plain).help(t("复制消息", "Copy message"))
-                                            Text(GravdexFmt.clockTime(msg.ts))
-                                                .font(.system(size: 10.5, design: .monospaced))
-                                                .foregroundColor(palette.subtle)
-                                        }
-                                        Text(MarkdownInlineCache.attributed(for: msg.content))
-                                            .font(.system(size: 12.5))
-                                            .foregroundColor(palette.text)
-                                            .textSelection(.enabled)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                    }
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 9)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 11)
-                                            .fill(tint.opacity(0.09))
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 11)
-                                            .stroke(
-                                                msg.status == "needs_input"
-                                                    ? palette.warn.opacity(0.55)
-                                                    : tint.opacity(0.28),
-                                                lineWidth: 1
-                                            )
-                                    )
-                                    if !direct { Spacer(minLength: 48) }
-                                }
-                            }
-                        }
-                        .padding(10)
-                    }
-                }
-                .onChange(of: lastMessageId) { if let id = $0 { proxy.scrollTo(id, anchor: .top) } }
-                .onAppear { if let id = lastMessageId { proxy.scrollTo(id, anchor: .top) } } }
-                .frame(minHeight: 72, maxHeight: 165)
-                .background(RoundedRectangle(cornerRadius: 11).fill(palette.surfaceSoft))
-                .overlay(RoundedRectangle(cornerRadius: 11).stroke(palette.border, lineWidth: 1))
-
-                if let wire = active {
-                    HStack(spacing: 8) {
-                        TextField(t("直接给已连线的「\(wire.codex_title)」发消息或指令…", "Send a direct message or instruction to \"\(wire.codex_title)\"…"), text: Binding(get: { drafts[wire.id] ?? "" }, set: { drafts[wire.id] = $0 }), axis: .vertical).lineLimit(1...4)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 12.5))
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 8)
-                            .background(RoundedRectangle(cornerRadius: 9).fill(palette.surfaceSoft))
-                            .overlay(RoundedRectangle(cornerRadius: 9).stroke(palette.borderStrong, lineWidth: 1))
-                            .onSubmit { sendComposer(bindingId: wire.id) }
-
-                        Picker("", selection: $vm.composerSandbox) {
-                            Text(t("只读询问", "Read-only")).tag("read-only")
-                            Text(t("编码执行", "Write")).tag("workspace-write")
-                        }
-                        .pickerStyle(.segmented)
-                        .frame(width: 158)
-
-                        Button {
-                            sendComposer(bindingId: wire.id)
-                        } label: {
-                            Text(t("发送", "Send"))
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 6)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(palette.accent)
-                        .disabled(vm.isSendingMessage || !wire.enabled || (drafts[wire.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
+                } else {
+                    Image(systemName: "point.3.connected.trianglepath.dotted").foregroundColor(palette.accent)
+                    Text(t("先选左侧会话，再选右侧同项目会话，最后设置协作方式。", "Pair sessions in the same project, then choose how to collaborate."))
+                        .font(.system(size: 12))
+                        .foregroundColor(palette.muted)
+                    Spacer()
+                    Button {
+                        vm.refreshTopology(force: true)
+                    } label: {
+                        Label(t("刷新两端", "Refresh Both"), systemImage: "arrow.clockwise")
+                    }.disabled(vm.loadingTopology)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
             }
-            .padding(16)
-            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(palette.surface))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(palette.border, lineWidth: 1))
+            .lineLimit(1)
+            .padding(.horizontal, 13)
+            .padding(.vertical, 9)
+            .background(
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(selected != nil ? palette.accent.opacity(0.12) : palette.surfaceSoft)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(selected != nil ? palette.accent.opacity(0.42) : palette.border, lineWidth: 1)
+            )
+
+            if !vm.bindings.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 8) {
+                        ForEach(vm.bindings) { wire in
+                            let isAct = active?.id == wire.id
+                            let isRunning = runningThreadIds.contains(wire.codex_thread_id)
+                            let project = vm.projectName(for: wire)
+                            let title = vm.agyTitle(for: wire)
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(!wire.enabled ? palette.subtle : (isRunning ? palette.warn : palette.ok))
+                                    .frame(width: 6.5, height: 6.5)
+                                if !wire.enabled { Text(t("已暂停", "Paused")).font(.caption2).foregroundColor(palette.subtle) }
+                                if project != title {
+                                    Text(project).font(.caption2).foregroundColor(palette.muted).lineLimit(1)
+                                    Text("·").foregroundColor(palette.subtle)
+                                }
+                                Text(title).lineLimit(1).frame(maxWidth: 150)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(palette.text)
+                                Image(systemName: "arrow.right")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .foregroundColor(palette.accent)
+                                Text(wire.codex_title).lineLimit(1).frame(maxWidth: 150)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundColor(palette.text)
+                                Button {
+                                    vm.deleteBinding(wire.id)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9, weight: .bold)).frame(width: 18, height: 18).contentShape(Rectangle())
+                                        .foregroundColor(palette.subtle)
+                                }
+                                .buttonStyle(.plain)
+                                .help(t("断开此连线", "Disconnect wire"))
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(isAct ? palette.accent.opacity(0.14) : palette.surfaceSoft))
+                            .overlay(Capsule().stroke(isAct ? palette.accent : palette.border, lineWidth: 1))
+                            .onTapGesture {
+                                vm.activeBindingId = wire.id
+                                vm.pairingAgyId = nil
+                            }
+                        }
+                    }
+                }.frame(height: 32)
+            }
+
+            PairingColumnsSurface(
+                pairingAgyId: vm.pairingAgyId,
+                activeBindingId: active?.id,
+                activeWires: vm.activeWires,
+                runningThreadIds: runningThreadIds,
+                isMainWindowVisible: inputs.visible,
+                lowPower: lowPower,
+                palette: palette,
+                language: vm.language,
+                onSelectWire: { wireId in
+                    vm.activeBindingId = wireId
+                    vm.pairingAgyId = nil
+                },
+                onDeleteWire: { wireId in
+                    vm.deleteBinding(wireId)
+                }
+            ) {
+                HStack(alignment: .top, spacing: 0) {
+                    leftAgyColumn(sessions: agyList, active: active)
+                        .frame(maxWidth: .infinity)
+                    Spacer()
+                        .frame(width: vm.showsConversation ? 50 : 106)
+                    rightCodexColumn(threads: codexList, selected: selected, active: active)
+                        .frame(maxWidth: .infinity)
+                }
+            }
+            if let active { configurationBar(active) }
         }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(palette.surface))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(palette.border, lineWidth: 1))
         .frame(maxHeight: .infinity)
-        .onExitCommand { if showNewCodexSheet { showNewCodexSheet = false } else { vm.pairingAgyId = nil } }
+        .onExitCommand {
+            guard vm.activeTab == .topology else { return }
+            if showNewCodexSheet { showNewCodexSheet = false } else { vm.pairingAgyId = nil }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).receive(on: DispatchQueue.main)) { _ in
             let next = ProcessInfo.processInfo.isLowPowerModeEnabled
             if lowPower != next { lowPower = next }
-        }
-        .onChange(of: vm.bindings) { next in
-            if !drafts.isEmpty {
-                let validIds = Set(next.map(\.id))
-                drafts = drafts.filter { validIds.contains($0.key) }
-            }
         }
         .task(id: showNewCodexSheet ? newCodexCwd : nil) {
             validatedDirectory = nil
@@ -699,8 +605,8 @@ struct TopologyStudioView: View {
     private func leftAgyColumn(sessions: [AgySession], active: SessionBinding?) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
-                StatusPill(text: t("主控", "Master"), color: palette.accent)
-                Text(t("Antigravity 项目会话", "Antigravity Sessions"))
+                Circle().fill(palette.accent).frame(width: 7, height: 7)
+                Text("Antigravity")
                     .font(.system(size: 12.5, weight: .bold))
                     .foregroundColor(palette.text)
                 Spacer()
@@ -716,22 +622,27 @@ struct TopologyStudioView: View {
                 .background(RoundedRectangle(cornerRadius: 8).fill(palette.surface))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.border, lineWidth: 1))
 
-            ScrollView {
-                VStack(spacing: 8) {
-                    if sessions.isEmpty {
-                        Text(t("暂无已发现的 Antigravity 会话", "No Antigravity project sessions found"))
-                            .font(.system(size: 11.5))
-                            .foregroundColor(palette.subtle)
-                            .padding(.vertical, 24)
-                    } else {
-                        ForEach(sessions) { agy in
-                            agySessionCard(agy, active: active)
+            ScrollViewReader { reader in
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        if sessions.isEmpty {
+                            Text(t("暂无已发现的 Antigravity 会话", "No Antigravity project sessions found"))
+                                .font(.system(size: 11.5))
+                                .foregroundColor(palette.subtle)
+                                .padding(.vertical, 24)
+                        } else {
+                            ForEach(sessions) { agy in
+                                agySessionCard(agy, active: active)
+                            }
                         }
                     }
+                    .padding(.trailing, 8)
                 }
-                .padding(.trailing, 8)
+                .portAnchor("leftViewport").frame(minHeight: 150, maxHeight: .infinity)
+                .onChange(of: active?.agy_conversation_id) { id in
+                    if let id { reader.scrollTo(id, anchor: .center) }
+                }
             }
-            .portAnchor("leftViewport").frame(minHeight: 150, maxHeight: .infinity)
         }
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 12).fill(palette.surfaceSoft))
@@ -760,12 +671,30 @@ struct TopologyStudioView: View {
     }
 
     private func configurationBar(_ wire: SessionBinding) -> some View {
+        let settings = modelSettings(wire).disabled(!wire.enabled)
+        let actions = wireActions(wire)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                settings
+                Spacer(minLength: 4)
+                actions
+            }
+            VStack(spacing: 8) {
+                HStack { settings; Spacer(minLength: 0) }
+                actions
+            }
+        }
+        .pickerStyle(.menu).controlSize(.small)
+        .disabled(vm.savingConfiguration)
+        .padding(.horizontal, 5).padding(.vertical, 3)
+    }
+
+    private func modelSettings(_ wire: SessionBinding) -> some View {
         let model = wire.model ?? vm.runtime.defaultModel
         let option = vm.modelOption(for: model)
         let effort = wire.reasoning_effort ?? vm.runtime.defaultEffort
         let tier = CodexServiceTierOption.canonicalID(wire.service_tier ?? vm.runtime.serviceTier)
-        let synced = vm.syncedProjects.contains(wire.cwd) && wire.enabled
-        return HStack(spacing: 10) {
+        return HStack(spacing: 8) {
             configGroup(t("模型", "Model")) {
                 Picker(t("模型", "Model"), selection: Binding(get: { model }, set: { id in
                     if let next = vm.modelOption(for: id) { vm.configure(wire, model: next, effort: effort, tier: tier) }
@@ -794,20 +723,36 @@ struct TopologyStudioView: View {
                     ForEach(values) { Text($0.label(lang: vm.language)).tag($0.id) }
                 }
             }
-            Spacer(minLength: 4)
-            if synced {
-                StatusPill(text: t("✓ GEMINI.md 已同步", "✓ GEMINI.md Synced"), color: palette.ok)
-            } else if wire.enabled {
-                Button(t("↻ 同步 GEMINI.md", "↻ Sync GEMINI.md")) { vm.syncGemini(wire) }
-            } else {
-                Text(t("连线已暂停", "Wire Paused")).font(.caption).foregroundColor(palette.muted)
-            }
         }
-        .help(URL(fileURLWithPath: wire.cwd).appendingPathComponent("GEMINI.md").path)
-        .pickerStyle(.menu).controlSize(.small).disabled(vm.savingConfiguration || !wire.enabled)
-        .padding(.horizontal, 11).frame(height: 36)
-        .background(RoundedRectangle(cornerRadius: 9).fill(palette.surfaceSoft))
-        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(palette.border, lineWidth: 1))
+    }
+
+    private func wireActions(_ wire: SessionBinding) -> some View {
+        HStack(spacing: 8) {
+            if !wire.enabled {
+                Text(t("已暂停", "Paused")).foregroundColor(palette.muted)
+            } else if vm.syncedProjects.contains(wire.cwd) {
+                Label("GEMINI.md", systemImage: "checkmark.circle.fill").foregroundColor(palette.ok)
+                    .help(t("规则已同步", "Rules synced"))
+            } else {
+                Button { vm.syncGemini(wire) } label: {
+                    Label("GEMINI.md", systemImage: "arrow.triangle.2.circlepath")
+                }.help(t("同步规则", "Sync rules"))
+            }
+            Button { vm.wireEditor = .edit(wire) } label: {
+                Label(wire.rules.title(vm.language), systemImage: "slider.horizontal.3")
+            }.help(t("编辑协作方式和规则", "Edit collaboration rules"))
+            Menu {
+                Button(t("复制 Codex ID", "Copy Codex ID")) {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(wire.codex_thread_id, forType: .string)
+                    vm.showToast(t("已复制 Codex ID", "Codex ID copied"))
+                }
+                Button(t("断开连线", "Disconnect"), role: .destructive) { vm.deleteBinding(wire.id) }
+            } label: { Image(systemName: "ellipsis.circle") }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .accessibilityLabel(t("连线操作", "Wire actions"))
+        }
+        .font(.system(size: 11.5, weight: .medium))
     }
 
     private func agySessionCard(_ agy: AgySession, active: SessionBinding?) -> some View {
@@ -870,12 +815,12 @@ struct TopologyStudioView: View {
     private func rightCodexColumn(threads: [CodexThreadInfo], selected: AgySession?, active: SessionBinding?) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
-                StatusPill(text: t("从属", "Worker"), color: palette.ok)
-                Text(t("Codex 项目会话", "Codex Threads"))
+                Circle().fill(palette.ok).frame(width: 7, height: 7)
+                Text("Codex")
                     .font(.system(size: 12.5, weight: .bold))
                     .foregroundColor(palette.text)
                 Spacer()
-                if selected != nil { Button(t("仅看同项目", "Same Project")) { sameProjectOnly.toggle() }.buttonStyle(.bordered).controlSize(.mini).tint(sameProjectOnly ? palette.accent : palette.muted) }
+                if selected != nil { Button(t("同项目", "Match")) { sameProjectOnly.toggle() }.buttonStyle(.bordered).controlSize(.mini).tint(sameProjectOnly ? palette.accent : palette.muted) }
                 Button(t("+ 新建", "+ New")) {
                     newCodexCwd = selected?.workspace_path.isEmpty == false
                         ? selected!.workspace_path
@@ -903,7 +848,7 @@ struct TopologyStudioView: View {
                             if panel.runModal() == .OK, let url = panel.url { newCodexCwd = url.path }
                         }
                         Button(t("创建并就绪", "Create Thread")) {
-                            vm.createCodexThread(name: newCodexName, cwd: newCodexCwd)
+                            vm.createCodexThread(name: newCodexName, cwd: newCodexCwd, connectTo: selected)
                             showNewCodexSheet = false
                         }
                         .buttonStyle(.borderedProminent)
@@ -927,34 +872,39 @@ struct TopologyStudioView: View {
                 .background(RoundedRectangle(cornerRadius: 8).fill(palette.surface))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.border, lineWidth: 1))
 
-            ScrollView {
-                VStack(spacing: 8) {
-                    if let agy = selected, let agyProject = agy.normCwd, !agyProject.isEmpty, !vm.loadingTopology,
-                       !vm.codexThreads.contains(where: { $0.normCwd == agyProject && vm.occupant(of: $0.id, except: agy.id) == nil }) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(t("「\(agy.project_name)」暂无空闲 Codex 会话", "No idle Codex thread in \"\(agy.project_name)\"")).lineLimit(1)
-                            Button(t("新建同项目 Codex", "Create Same-Project Thread")) {
-                                vm.createCodexThread(name: agy.title, cwd: agy.workspace_path, connectTo: agy)
-                            }.buttonStyle(.borderedProminent).controlSize(.small).tint(palette.accent)
-                            .disabled(vm.creatingThread || agy.disabled).help(t("在此项目创建 Codex 会话并完成配对", "Create and wire a new Codex thread in this project"))
-                        }.font(.caption).padding(9).frame(maxWidth: .infinity, alignment: .leading)
-                        .background(RoundedRectangle(cornerRadius: 9).fill(palette.accent.opacity(0.08)))
-                        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(palette.accent.opacity(0.28), lineWidth: 1))
-                    }
-                    if threads.isEmpty {
-                        Text(vm.loadingTopology ? t("正在拉取本机 Codex 会话…", "Loading local Codex threads…") : t("暂无 Codex 会话，点击上方「刷新两端」拉取", "No Codex threads yet. Click \"Refresh Both\" above."))
-                            .font(.system(size: 11.5))
-                            .foregroundColor(palette.subtle)
-                            .padding(.vertical, 24)
-                    } else {
-                        ForEach(threads) { cx in
-                            codexThreadCard(cx, selected: selected, active: active)
+            ScrollViewReader { reader in
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        if let agy = selected, let agyProject = agy.normCwd, !agyProject.isEmpty, !vm.loadingTopology,
+                           !vm.codexThreads.contains(where: { $0.normCwd == agyProject && vm.occupant(of: $0.id, except: agy.id) == nil }) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(t("「\(agy.project_name)」暂无空闲 Codex 会话", "No idle Codex thread in \"\(agy.project_name)\"")).lineLimit(1)
+                                Button(t("新建同项目 Codex", "Create Same-Project Thread")) {
+                                    vm.createCodexThread(name: agy.title, cwd: agy.workspace_path, connectTo: agy)
+                                }.buttonStyle(.borderedProminent).controlSize(.small).tint(palette.accent)
+                                .disabled(vm.creatingThread || agy.disabled).help(t("在此项目创建 Codex 会话并完成配对", "Create and wire a new Codex thread in this project"))
+                            }.font(.caption).padding(9).frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 9).fill(palette.accent.opacity(0.08)))
+                            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(palette.accent.opacity(0.28), lineWidth: 1))
+                        }
+                        if threads.isEmpty {
+                            Text(vm.loadingTopology ? t("正在拉取本机 Codex 会话…", "Loading local Codex threads…") : t("暂无 Codex 会话，点击上方「刷新两端」拉取", "No Codex threads yet. Click \"Refresh Both\" above."))
+                                .font(.system(size: 11.5))
+                                .foregroundColor(palette.subtle)
+                                .padding(.vertical, 24)
+                        } else {
+                            ForEach(threads) { cx in
+                                codexThreadCard(cx, selected: selected, active: active)
+                            }
                         }
                     }
+                    .padding(.leading, 8)
                 }
-                .padding(.leading, 8)
+                .portAnchor("rightViewport").frame(minHeight: 150, maxHeight: .infinity)
+                .onChange(of: active?.codex_thread_id) { id in
+                    if let id { reader.scrollTo(id, anchor: .center) }
+                }
             }
-            .portAnchor("rightViewport").frame(minHeight: 150, maxHeight: .infinity)
         }
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 12).fill(palette.surfaceSoft))
@@ -1028,15 +978,4 @@ struct TopologyStudioView: View {
                 .alignmentGuide(.leading) { $0[HorizontalAlignment.center] }
         }
     }
-
-    private func sendComposer(bindingId: String) {
-        guard !vm.isSendingMessage, vm.binding(for: bindingId)?.enabled == true else { return }
-        let draft = drafts[bindingId] ?? ""
-        let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty else { return }
-        vm.sendDirectMessage(bindingId: bindingId, prompt: prompt, sandbox: vm.composerSandbox) {
-            if drafts[bindingId] == draft { drafts[bindingId] = nil }
-        }
-    }
-
 }

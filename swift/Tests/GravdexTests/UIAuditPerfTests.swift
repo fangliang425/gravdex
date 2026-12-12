@@ -57,18 +57,17 @@ struct UIAuditPerfTests {
 
         let suiteName = "com.gravdex.test.l10n.\(UUID().uuidString)"
         let isolated = try #require(UserDefaults(suiteName: suiteName))
-        let original = GravdexL10n.current
+        let cache = LanguageCache()
         var stressTimedOut = false
         defer {
             if !stressTimedOut {
-                GravdexL10n.setCurrent(original, persist: false)
                 isolated.removePersistentDomain(forName: suiteName)
             }
         }
 
         // Cold read populates cache without mutating UserDefaults.standard.
-        GravdexL10n.resetCache()
-        let firstRead = GravdexL10n.current
+        cache.resetCache()
+        let firstRead = cache.current
         #expect(firstRead == GravdexL10n.storedOrSystem())
 
         // Deterministic verification that `state` is never held across storedOrSystem(defaults:)
@@ -78,13 +77,13 @@ struct UIAuditPerfTests {
             guard key == GravdexMeta.languagePrefKey else { return nil }
             hookCalls += 1
             // Re-entering GravdexL10n while resolving would trap OSAllocatedUnfairLock if `state` were held.
-            GravdexL10n.setCurrent(.en, persist: false)
-            _ = GravdexL10n.current
+            cache.setCurrent(.en, persist: false)
+            _ = cache.current
             return "zh"
         }
-        GravdexL10n.resetCache()
-        #expect(GravdexL10n.current(defaults: concurrentWriteHook) == .en)
-        #expect(GravdexL10n.current == .en)
+        cache.resetCache()
+        #expect(cache.current(defaults: concurrentWriteHook) == .en)
+        #expect(cache.current == .en)
         #expect(hookCalls == 1)
 
         var abaCalls = 0
@@ -93,16 +92,16 @@ struct UIAuditPerfTests {
             abaCalls += 1
             if abaCalls == 1 {
                 // Simulate setCurrent + resetCache racing with an in-flight cold read.
-                GravdexL10n.setCurrent(.en, persist: false)
-                GravdexL10n.resetCache()
+                cache.setCurrent(.en, persist: false)
+                cache.resetCache()
                 return "zh"
             }
             return "en"
         }
-        GravdexL10n.resetCache()
-        _ = GravdexL10n.current(defaults: abaHook)
+        cache.resetCache()
+        _ = cache.current(defaults: abaHook)
         // Because generation changed mid-read, the stale "zh" must NOT have been cached.
-        #expect(GravdexL10n.current(defaults: abaHook) == .en)
+        #expect(cache.current(defaults: abaHook) == .en)
         #expect(abaCalls == 2)
 
         // Concurrent persisting writers using isolated defaults must converge with memory == persisted defaults.
@@ -115,8 +114,8 @@ struct UIAuditPerfTests {
                 defer { group.leave() }
                 for step in 0..<8 {
                     let target: AppLanguage = ((worker + step) % 2 == 0) ? .en : .zh
-                    GravdexL10n.setCurrent(target, persist: true, defaults: isolated)
-                    _ = GravdexL10n.current(defaults: isolated)
+                    cache.setCurrent(target, persist: true, defaults: isolated)
+                    _ = cache.current(defaults: isolated)
                 }
             }
         }
@@ -126,7 +125,7 @@ struct UIAuditPerfTests {
             stressTimedOut = true
             return
         }
-        #expect(GravdexL10n.current == GravdexL10n.storedOrSystem(defaults: isolated))
+        #expect(cache.current == GravdexL10n.storedOrSystem(defaults: isolated))
 
         // Sustained same-domain overlap: persisting writers, external UserDefaults mutations holding an
         // observer mutex while calling setCurrent, and continuous cold-read resetCache() loops must never AB-BA deadlock.
@@ -141,8 +140,8 @@ struct UIAuditPerfTests {
             defer { observerMutex.unlock() }
             let mode = observerState.withLock { $0.reentrantMode }
             if mode == 2 {
-                GravdexL10n.resetCache()
-                let cold = GravdexL10n.current(defaults: isolated)
+                cache.resetCache()
+                let cold = cache.current(defaults: isolated)
                 observerState.withLock {
                     $0.observed = cold
                     $0.coldReadInNotify = cold
@@ -150,7 +149,7 @@ struct UIAuditPerfTests {
                 }
                 return
             }
-            let seen = GravdexL10n.current(defaults: isolated)
+            let seen = cache.current(defaults: isolated)
             let shouldPersistReenter: Bool = observerState.withLock {
                 $0.observed = seen
                 $0.notifyCount += 1
@@ -161,7 +160,7 @@ struct UIAuditPerfTests {
                 return false
             }
             if shouldPersistReenter {
-                GravdexL10n.setCurrent(seen.toggled, persist: true, defaults: isolated)
+                cache.setCurrent(seen.toggled, persist: true, defaults: isolated)
             }
         }
         defer { NotificationCenter.default.removeObserver(token) }
@@ -180,12 +179,12 @@ struct UIAuditPerfTests {
                     if step % 4 == 0 {
                         // Reverse lock order (observerMutex -> setCurrent) against concurrent setCurrent -> didChange -> observerMutex.
                         observerMutex.lock()
-                        GravdexL10n.setCurrent(target, persist: true, defaults: isolated)
+                        cache.setCurrent(target, persist: true, defaults: isolated)
                         observerMutex.unlock()
                     } else if step % 4 == 1 {
                         isolated.set(step, forKey: "unrelated_key_\(worker)")
                     } else {
-                        GravdexL10n.setCurrent(target, persist: true, defaults: isolated)
+                        cache.setCurrent(target, persist: true, defaults: isolated)
                     }
                 }
             }
@@ -195,8 +194,8 @@ struct UIAuditPerfTests {
             Thread.detachNewThread {
                 defer { stressGroup.leave() }
                 while writersRemaining.withLock({ $0 > 0 }) {
-                    GravdexL10n.resetCache()
-                    _ = GravdexL10n.current(defaults: isolated)
+                    cache.resetCache()
+                    _ = cache.current(defaults: isolated)
                 }
             }
         }
@@ -210,12 +209,12 @@ struct UIAuditPerfTests {
         #expect(observerState.withLock { $0.notifyCount } > 0)
 
         // Final serialized writes must match both in-memory cache and persisted defaults.
-        GravdexL10n.setCurrent(.en, persist: true, defaults: isolated)
-        #expect(GravdexL10n.current == .en)
+        cache.setCurrent(.en, persist: true, defaults: isolated)
+        #expect(cache.current == .en)
         #expect(GravdexL10n.storedOrSystem(defaults: isolated) == .en)
         #expect(observerState.withLock { $0.observed } == .en)
-        GravdexL10n.setCurrent(.zh, persist: true, defaults: isolated)
-        #expect(GravdexL10n.current == .zh)
+        cache.setCurrent(.zh, persist: true, defaults: isolated)
+        #expect(cache.current == .zh)
         #expect(GravdexL10n.storedOrSystem(defaults: isolated) == .zh)
         #expect(observerState.withLock { $0.observed } == .zh)
 
@@ -224,9 +223,9 @@ struct UIAuditPerfTests {
             $0.reentrantMode = 1
             $0.reentrantPersistTriggered = false
         }
-        GravdexL10n.setCurrent(.en, persist: true, defaults: isolated)
+        cache.setCurrent(.en, persist: true, defaults: isolated)
         #expect(observerState.withLock { $0.reentrantPersistTriggered } == true)
-        #expect(GravdexL10n.current == .zh)
+        #expect(cache.current == .zh)
         #expect(GravdexL10n.storedOrSystem(defaults: isolated) == .zh)
 
         // Deterministic cold read (resetCache + current(defaults:)) inside didChangeNotification must not deadlock and must read persisted value.
@@ -234,9 +233,9 @@ struct UIAuditPerfTests {
             $0.reentrantMode = 2
             $0.coldReadInNotify = nil
         }
-        GravdexL10n.setCurrent(.en, persist: true, defaults: isolated)
+        cache.setCurrent(.en, persist: true, defaults: isolated)
         #expect(observerState.withLock { $0.coldReadInNotify } == .en)
-        #expect(GravdexL10n.current == .en)
+        #expect(cache.current == .en)
         #expect(GravdexL10n.storedOrSystem(defaults: isolated) == .en)
     }
 
@@ -501,6 +500,72 @@ struct UIAuditPerfTests {
         #expect(vm.appearanceMode == "dark")
         vm.toggleAppearance(currentlyDark: true)
         #expect(vm.appearanceMode == "light")
+    }
+
+    @MainActor @Test func wireConfirmationDefersAllWritesAndPersistsSelection() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (vm, store) = isolatedModel(in: dir)
+        let file = dir.appendingPathComponent("GEMINI.md")
+        let agy = AgySession(normCwd: dir.path, id: "a", title: "A", summary: "", project_id: "p", project_name: "Project",
+                             workspace_path: dir.path, run_state: "", update_time: "")
+        let codex = CodexThreadInfo(normCwd: dir.path, id: "t", name: "C", preview: "", cwd: dir.path, project_name: "Project",
+                                   model: "m", reasoning_effort: "high", branch: "", updated_at: 0, active_in_memory: false)
+        vm.agySessions = [agy]
+        vm.selectAgy(agy)
+        vm.connectWire(agy: agy, codex: codex)
+        let cancelled = try #require(vm.wireEditor)
+        #expect(cancelled.rules.delegate && !cancelled.rules.discuss)
+        vm.wireEditor = nil
+        vm.saveRules(WireRules(), for: cancelled)
+        #expect(store.loadDocument().bindings.isEmpty && !FileManager.default.fileExists(atPath: file.path))
+        vm.connectWire(agy: agy, codex: codex)
+        let proposal = try #require(vm.wireEditor)
+        vm.saveRules(WireRules(delegate: false), for: proposal)
+        #expect(vm.wireEditor != nil && store.loadDocument().bindings.isEmpty)
+        let rules = WireRules(delegate: false, discuss: true, discussionText: "只交换意见。")
+        vm.saveRules(rules, for: proposal)
+        for _ in 0..<200 where vm.selectedWire == nil { try await Task.sleep(nanoseconds: 10_000_000) }
+        #expect(vm.wireEditor == nil && vm.selectedWire?.rules == rules)
+        #expect(try String(contentsOf: file).contains("只交换意见。"))
+        vm.runtime.activeThreadIds = ["t"]
+        #expect(vm.runningThreadIds.contains("t"))
+    }
+
+    @MainActor @Test func readingHistoryStaysPutDuringIncomingMessages() async throws {
+        _ = NSApplication.shared
+        let view = TranscriptScrollView(frame: NSRect(x: 0, y: 0, width: 360, height: 400))
+        defer { view.stop() }
+        let table = try #require(view.documentView as? NSTableView)
+        var messages = (0..<100).map { index in
+            BridgeMessage(id: "m\(index)", ts: "", ts_ms: index, binding_id: "b", direction: "codex_to_agy",
+                          status: "completed", content: "消息 \(index)\n" + String(repeating: "**验证**阅读位置与长段落。", count: 20))
+        }
+        func update(jump: Int = 0) {
+            view.configure(messages: messages, revision: messages.count, palette: .dark, language: .zh,
+                           jump: jump, position: { _ in }, copied: {})
+            view.layoutSubtreeIfNeeded()
+        }
+        func waitForRows(_ count: Int) async throws {
+            for _ in 0..<300 where view.numberOfRows(in: table) < count {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            try #require(view.numberOfRows(in: table) >= count)
+        }
+        update()
+        try await waitForRows(messages.count)
+        #expect(abs(view.contentView.bounds.maxY - table.bounds.height) < 2)
+        view.contentView.scroll(to: CGPoint(x: 0, y: 1200))
+        view.reflectScrolledClipView(view.contentView)
+        let before = view.contentView.bounds.minY
+        let count = view.numberOfRows(in: table)
+        messages.append(BridgeMessage(id: "reply", ts: "", ts_ms: 101, direction: "agy_to_codex", status: "sent",
+                                      content: String(repeating: "长回复 👩‍💻", count: 500)))
+        update()
+        try await waitForRows(count + 1)
+        #expect(abs(view.contentView.bounds.minY - before) < 2)
+        update(jump: 1)
+        #expect(abs(view.contentView.bounds.maxY - table.bounds.height) < 2)
     }
 
     @MainActor @Test func viewModelDeallocatesCleanlyWithoutRetainCycle() async throws {

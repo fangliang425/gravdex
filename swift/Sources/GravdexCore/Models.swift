@@ -1037,6 +1037,9 @@ struct SessionBinding: Codable, Equatable, Identifiable {
     var updated_at: String?
     var last_activity_at: String?
     var message_count: Int?
+    var collaboration: WireRules? = nil
+
+    var rules: WireRules { collaboration ?? WireRules() }
 }
 
 struct BindingsDocument: Codable {
@@ -1140,6 +1143,7 @@ struct RuntimeSnapshot: Equatable {
     var serviceTier: String = "priority"
     var activeWriters: [ActiveWriterLock] = []
     var persistentThreads: [PersistentThreadMeta] = []
+    var activeThreadIds = Set<String>()
     var logs: [DiagLogEntry] = []
 }
 
@@ -1240,6 +1244,7 @@ extension SessionBinding {
         updated_at = try fields.decodeIfPresent(String.self, forKey: .updated_at)
         last_activity_at = try fields.decodeIfPresent(String.self, forKey: .last_activity_at)
         message_count = try fields.decodeIfPresent(Int.self, forKey: .message_count)
+        collaboration = try fields.decodeIfPresent(WireRules.self, forKey: .collaboration)
     }
 }
 

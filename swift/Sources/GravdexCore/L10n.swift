@@ -18,7 +18,9 @@ public enum AppLanguage: String, CaseIterable, Equatable, Sendable {
     public var toggled: AppLanguage { self == .zh ? .en : .zh }
 }
 
-public enum GravdexL10n {
+// Each cache owns its synchronization and pending writes. Tests that exercise
+// a separate defaults suite must not evict the live application's language.
+final class LanguageCache: Sendable {
     private struct PersistState {
         var lang: AppLanguage
         var version: UInt64
@@ -31,22 +33,22 @@ public enum GravdexL10n {
         var pendingPersists: [ObjectIdentifier: PersistState] = [:]
     }
 
-    private static let state = OSAllocatedUnfairLock<State>(initialState: State())
+    private let state = OSAllocatedUnfairLock<State>(initialState: State())
 
     /// Current active UI language, cached in memory after first resolution for lock-fast background reads.
-    public static var current: AppLanguage {
+    var current: AppLanguage {
         current(defaults: .standard)
     }
 
     /// Resolves and caches the active language from `defaults` without ever holding `state` across Foundation calls.
-    static func current(defaults: UserDefaults) -> AppLanguage {
+    func current(defaults: UserDefaults) -> AppLanguage {
         let snapshot = state.withLock { (lang: $0.language, gen: $0.generation) }
         if let cached = snapshot.lang {
             return cached
         }
         // Resolve outside `state` so this unfair lock remains a strict leaf lock
         // and never nests around CFPreferences/UserDefaults internal locks.
-        let resolved = storedOrSystem(defaults: defaults)
+        let resolved = GravdexL10n.storedOrSystem(defaults: defaults)
         return state.withLock { s in
             if let existing = s.language { return existing }
             if s.generation == snapshot.gen {
@@ -56,15 +58,7 @@ public enum GravdexL10n {
         }
     }
 
-    public static func storedOrSystem(defaults: UserDefaults = .standard) -> AppLanguage {
-        if let saved = defaults.string(forKey: GravdexMeta.languagePrefKey),
-           let lang = AppLanguage(rawValue: saved) {
-            return lang
-        }
-        return .systemDefault
-    }
-
-    public static func setCurrent(_ lang: AppLanguage, persist: Bool = true, defaults: UserDefaults = .standard) {
+    func setCurrent(_ lang: AppLanguage, persist: Bool = true, defaults: UserDefaults = .standard) {
         guard persist else {
             state.withLock { s in
                 s.language = lang
@@ -111,11 +105,29 @@ public enum GravdexL10n {
     }
 
     /// Clears the in-memory cache (used by unit tests to exercise cold resolution).
-    static func resetCache() {
+    func resetCache() {
         state.withLock { s in
             s.language = nil
             s.generation &+= 1
         }
+    }
+}
+
+public enum GravdexL10n {
+    private static let cache = LanguageCache()
+
+    public static var current: AppLanguage { cache.current }
+
+    public static func setCurrent(_ lang: AppLanguage, persist: Bool = true, defaults: UserDefaults = .standard) {
+        cache.setCurrent(lang, persist: persist, defaults: defaults)
+    }
+
+    public static func storedOrSystem(defaults: UserDefaults = .standard) -> AppLanguage {
+        if let saved = defaults.string(forKey: GravdexMeta.languagePrefKey),
+           let lang = AppLanguage(rawValue: saved) {
+            return lang
+        }
+        return .systemDefault
     }
 
     @inline(__always)

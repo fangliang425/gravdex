@@ -10,27 +10,26 @@ enum GeminiSync {
     static let end = "<!-- GRAVDEX:AUTO-WIRE:END -->"
     private static let separatorNote = "<!-- GRAVDEX:APPENDED -->"
 
-    private static func block(_ wires: [SessionBinding], compact: Bool, appended: Bool) -> String {
+    private static func block(_ wires: [SessionBinding], appended: Bool, newline: String) -> String {
         func field(_ s: String?) -> String {
             let value = (s ?? "").split(whereSeparator: \.isNewline).joined(separator: " ")
-            return value.isEmpty ? "默认" : value.replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
+            return value.isEmpty ? "默认" : value.replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;").replacingOccurrences(of: "@", with: "&#64;")
         }
-        var lines = [start]
-        if appended { lines.append(separatorNote) }
-        lines.append("## Gravdex 项目连线")
-        for w in wires.sorted(by: { $0.id < $1.id }) {
-            lines.append("- Antigravity \(field(w.agy_title)) (\(field(w.agy_conversation_id))) ↔ Codex \(field(w.codex_title)) (\(field(w.codex_thread_id))) · model=\(field(w.model)) · reasoning_effort=\(field(w.reasoning_effort)) · service_tier=\(field(w.service_tier))")
+        var sections = [start + (appended ? "\n" + separatorNote : ""),
+                        "## Gravdex 项目连线",
+                        "仅使用与当前 Antigravity 会话 ID 匹配的小节和本项目目录。不要借用其他会话的权限或规则。未连线或遭到拦截时停止调用 Codex，由 Antigravity 自行处理或提示用户连线。"]
+        for wire in wires.sorted(by: { $0.id < $1.id }) {
+            sections.append("### Antigravity \(field(wire.agy_title)) ↔ Codex \(field(wire.codex_title))")
+            sections.append("""
+            - Antigravity ID: \(field(wire.agy_conversation_id))
+            - Codex ID: \(field(wire.codex_thread_id))
+            - model=\(field(wire.model)) · reasoning_effort=\(field(wire.reasoning_effort)) · service_tier=\(field(wire.service_tier))
+            """)
+            sections.append(wire.rules.markdown)
         }
-        lines.append("本规则仅对上述已在 Gravdex 建立连线的 Antigravity 会话生效。若当前会话未连线或收到 Gravdex 未连线拦截提示，请停止调用 Codex，改由 Antigravity 自行处理或提醒用户在 Gravdex 连线。")
-        if !compact {
-            lines.append("Antigravity 负责需求拆解、架构方案设计与独立验收。一切项目源码修改、测试执行、Git/PR 操作全部通过对应的 Gravdex 连线派发给 Codex 完成。各会话只使用自己的连线和当前项目目录。")
-            lines.append("使用 codex_start_task 发单，然后在后台挂起 \"/Applications/Gravdex.app/Contents/MacOS/Gravdex\" --wait <job_id>。严禁使用 schedule 轮询。验收时汇报实际返回的 model、reasoning_effort、service_tier 和 thread_id。")
-        }
-        return (lines + [end]).joined(separator: "\n")
-    }
-
-    private static func hasWrittenRules(_ text: String) -> Bool {
-        (text.contains("Gravdex") && text.contains("codex_start_task")) || text.contains("Antigravity × Codex")
+        return (sections + [end]).joined(separator: "\n\n")
+            .replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\n", with: newline)
     }
 
     private static func markerRange(in text: String) -> Range<String.Index>? {
@@ -85,9 +84,8 @@ enum GeminiSync {
         var st = stat()
         guard !active.isEmpty, lstat(file.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, let text = try? String(contentsOf: file, encoding: .utf8),
               let range = markerRange(in: text) else { return false }
-        let compact = hasWrittenRules(String(text[..<range.lowerBound]) + text[range.upperBound...])
         let existing = text[range]
-        return existing == block(active, compact: compact, appended: hasAppendedMarker(existing))
+        return existing == block(active, appended: hasAppendedMarker(existing), newline: existing.contains("\r\n") ? "\r\n" : "\n")
     }
 
     static func syncProject(cwd: String, bindings: [SessionBinding], disabledConversations: Set<String>) -> GeminiSyncOutcome {
@@ -118,21 +116,22 @@ enum GeminiSync {
                 let body = prefix + suffix
                 // Use lstat-based stamp so a swapped symlink is never followed or overwritten.
                 guard FileStamp(linkPath: url.path) == stamp else { return .skipped }
-                if body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if !appended && body.isEmpty {
                     try FileManager.default.removeItem(at: url)
                     return .removedFile
                 }
                 try GravdexPaths.atomicWrite(Data(body.utf8), to: url, mode: fileMode)
                 return .removedBlock
             }
-            let body = prefix + suffix
-            let compact = hasWrittenRules(body)
+            guard wires.allSatisfy({ $0.rules.validationError(.zh) == nil }) else { return .skipped }
+            let newline = original.contains("\r\n") ? "\r\n" : "\n"
             if !hasBlock {
-                appended = !prefix.isEmpty
-                if appended { prefix += "\n\n" }
-                suffix = "\n"
+                // Even a pre-existing empty file belongs to the user.
+                appended = exists
+                if appended { prefix += newline + newline }
+                suffix = newline
             }
-            let output = prefix + block(wires, compact: compact, appended: appended) + suffix
+            let output = prefix + block(wires, appended: appended, newline: newline) + suffix
             try excludeIfUntracked(project: project, file: url)
             // Git discovery can overlap an edit or symlink swap in another application.
             guard FileStamp(linkPath: url.path) == stamp else { return .skipped }

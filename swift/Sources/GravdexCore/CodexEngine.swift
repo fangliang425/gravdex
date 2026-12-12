@@ -1152,14 +1152,34 @@ final class CodexEngine: @unchecked Sendable {
     typealias TaskResult = (dict: [String: Any], files: [ChangedFile], diffStat: String, tokens: TokenUsage?, durationMs: Int, text: String, threadId: String, turnId: String?, model: String, effort: String, tier: String?)
 
     private func resolveEffectiveParams(cwd: String?, model: String?, effort: String?, serviceTier: String?,
-                                        sandbox: String, threadId: String?, agyId: String? = nil) throws
+                                        sandbox: String, threadId: String?, agyId: String? = nil, question: Bool = false) throws
         -> EffectiveTaskParams {
         guard ["workspace-write", "read-only"].contains(sandbox) else { throw POSIXError(.EINVAL) }
         let defs = CodexDiscovery.readCodexDefaults(url: configURL)
         let policyURL = quotaURL.deletingLastPathComponent().appendingPathComponent("codex-mcp-policy.json")
         let project = try cwd?.nonempty ?? bindingStore.resolveBinding(agyId: agyId, requireWire: true)?.cwd
         let policy = try PolicyEngine.loadPolicy(cwd: project, globalURL: policyURL)
-        let binding = policy?.use_gravdex_bindings == false ? nil : try bindingStore.resolveBinding(agyId: agyId, cwd: cwd, requireWire: true)
+        let binding: SessionBinding?
+        if policy?.use_gravdex_bindings == false {
+            // A standalone policy may opt out of automatic routing, but a call
+            // explicitly targeting a discussion wire must still respect its mode.
+            let target = threadId?.nonempty ?? policy?.pinned_thread_id?.nonempty
+            let discussion = bindingStore.loadDocument().bindings.first {
+                $0.rules.discussionOnly && ($0.agy_conversation_id == agyId || $0.codex_thread_id == target)
+            }
+            if let discussion {
+                guard agyId?.nonempty == nil || agyId == discussion.agy_conversation_id,
+                      target == nil || target == discussion.codex_thread_id else { throw POSIXError(.EACCES) }
+                binding = try bindingStore.resolveBinding(agyId: discussion.agy_conversation_id, cwd: cwd)
+            } else {
+                binding = nil
+            }
+        } else {
+            binding = try bindingStore.resolveBinding(agyId: agyId, cwd: cwd)
+        }
+        if binding?.rules.discussionOnly == true && !question {
+            throw NSError(domain: "GravdexBinding", code: 403, userInfo: [NSLocalizedDescriptionKey: WireRules.discussionRestriction])
+        }
         let result = try PolicyEngine.apply(policy: policy, model: binding?.model?.nonempty ?? model?.nonempty,
                                             effort: binding?.reasoning_effort?.nonempty ?? effort?.nonempty, sandbox: sandbox,
                                             threadId: binding?.codex_thread_id ?? threadId?.nonempty)
@@ -1190,7 +1210,8 @@ final class CodexEngine: @unchecked Sendable {
         func verifyWire() throws {
             guard let binding else { return }
             let current = try bindingStore.resolveBinding(agyId: binding.agy_conversation_id, cwd: cwd)
-            guard current?.id == binding.id, current?.codex_thread_id == threadId else {
+            guard current?.id == binding.id, current?.codex_thread_id == threadId,
+                  current?.rules.discussionOnly == binding.rules.discussionOnly else {
                 throw NSError(domain: "GravdexBinding", code: 403, userInfo: [NSLocalizedDescriptionKey: GravdexL10n.text("任务排队期间连线已切换，请重新派发。", "Wire changed while queued; please dispatch again.")])
             }
         }
@@ -1253,6 +1274,7 @@ final class CodexEngine: @unchecked Sendable {
             turnCount: prevMeta?.turnCount ?? 0
         )
         stateLock.unlock()
+        if jobId == nil { notifyUI() }
 
         defer {
             stateLock.lock()
@@ -1271,7 +1293,9 @@ final class CodexEngine: @unchecked Sendable {
 
         let turnParams: [String: Any] = [
             "threadId": activeTid,
-            "input": [["type": "text", "text": prompt]],
+            "input": [["type": "text", "text": binding?.rules.discussionOnly == true
+                ? "仅参与方案讨论，提供反例、取舍和建议。不要执行命令、修改文件或承担实施任务。\n\n" + prompt
+                : prompt]],
             "cwd": cwd,
             "approvalPolicy": "never",
             "sandboxPolicy": sandboxPolicy,
@@ -1394,7 +1418,7 @@ final class CodexEngine: @unchecked Sendable {
     // MARK: - High-Level Public API (Used by MCP Server & SwiftUI App Directly!)
 
     func ask(prompt: String, cwd: String?, model: String?, effort: String?, serviceTier: String? = nil, threadId: String?, agyId: String? = nil, timeoutSec: TimeInterval = 600) throws -> [String: Any] {
-        let resolved = try resolveEffectiveParams(cwd: cwd, model: model, effort: effort, serviceTier: serviceTier, sandbox: "read-only", threadId: threadId, agyId: agyId)
+        let resolved = try resolveEffectiveParams(cwd: cwd, model: model, effort: effort, serviceTier: serviceTier, sandbox: "read-only", threadId: threadId, agyId: agyId, question: true)
         let targetCwd = cwd?.nonempty ?? resolved.binding?.cwd ?? getAskCwd()
         let started = ProcessInfo.processInfo.systemUptime
         do {
@@ -1609,7 +1633,8 @@ final class CodexEngine: @unchecked Sendable {
         guard FileManager.default.fileExists(atPath: cwd, isDirectory: &isDir), isDir.boolValue else {
             throw NSError(domain: "GravdexCodex", code: 400, userInfo: [NSLocalizedDescriptionKey: GravdexL10n.text("目录不存在: \(cwd)", "Directory does not exist: \(cwd)")])
         }
-        let resolved = try resolveEffectiveParams(cwd: cwd, model: model, effort: effort, serviceTier: serviceTier, sandbox: sandbox, threadId: threadId, agyId: agyId)
+        let resolved = try resolveEffectiveParams(cwd: cwd, model: model, effort: effort, serviceTier: serviceTier, sandbox: sandbox, threadId: threadId, agyId: agyId,
+                                                  question: bridgeDirection == "user_to_codex" && sandbox == "read-only")
         let canonCwd = GravdexFmt.normPath(cwd)
         let jid = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(10).lowercased()
         let nowTs = Date().timeIntervalSince1970
@@ -1883,6 +1908,9 @@ final class CodexEngine: @unchecked Sendable {
         guard let b = doc.bindings.first(where: { $0.id == bindingId }) else {
             throw NSError(domain: "GravdexBinding", code: 404, userInfo: [NSLocalizedDescriptionKey: GravdexL10n.text("找不到该会话连线", "Session wire not found")])
         }
+        if b.rules.discussionOnly && sandbox != "read-only" {
+            throw NSError(domain: "GravdexBinding", code: 403, userInfo: [NSLocalizedDescriptionKey: WireRules.discussionRestriction])
+        }
         guard b.enabled else {
             throw NSError(domain: "GravdexBinding", code: 403, userInfo: [NSLocalizedDescriptionKey: GravdexL10n.text("该会话连线已暂停", "Session wire is paused")])
         }
@@ -1985,6 +2013,7 @@ final class CodexEngine: @unchecked Sendable {
         let pType = planType
         let writers = activeWriters.map { ActiveWriterLock(cwd: $0.key, ownerId: $0.value.ownerId, elapsedSec: max(0, Int(now - $0.value.startedAt))) }
         let ths = Array(persistentThreads.values).sorted { $0.turnCount > $1.turnCount }
+        let activeThreadIds = Set(threadChannels.keys)
         let logs = diagLogs
         let listening = mcpListening
         let reqs = mcpRequestsCount
@@ -2013,6 +2042,7 @@ final class CodexEngine: @unchecked Sendable {
             serviceTier: defs.serviceTier,
             activeWriters: writers,
             persistentThreads: ths,
+            activeThreadIds: activeThreadIds,
             logs: logs
         )
     }

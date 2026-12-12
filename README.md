@@ -41,7 +41,7 @@
 ## Highlights
 
 - **100% Pure Swift Native Single-Binary (~5 MB)** — Zero Python, zero Node.js, zero Electron/WebView, and zero third-party packages. One self-contained macOS app (`Gravdex.app`) simultaneously runs the SwiftUI + Metal control center, the menu bar popover, the built-in MCP Streamable HTTP server (`http://127.0.0.1:18923/mcp`), and ultra-fast (`<8 ms`) native CLI subcommands.
-- **2-Click Visual 1-to-1 Session Wiring & Default-Deny Guard** — Reads local Antigravity project sessions directly from SQLite (`WAL`-safe read-only) on the left and live official Codex `thread/list` threads on the right. Connect same-project pairs with two clicks; cross-process `flock` enforces strict bidirectional uniqueness, and unwired or cross-project conversations fail closed (default-deny).
+- **Visual 1-to-1 Session Wiring & Default-Deny Guard** — Reads local Antigravity project sessions directly from SQLite (`WAL`-safe read-only) on the left and live official Codex `thread/list` threads on the right. Choose a mode for each same-project pair. Cross-process `flock` enforces strict bidirectional uniqueness, and unwired or cross-project conversations fail closed (default-deny).
 - **Automatic Idempotent `GEMINI.md` Sync** — Wiring a project automatically maintains a marked `<!-- GRAVDEX:AUTO-WIRE:START -->` block in `<project>/GEMINI.md` (preserving handwritten rules and registering untracked files in `.git/info/exclude`, including linked Git worktrees) and cleanly removes it when disconnected.
 - **Per-Wire Live Model, Effort & Speed Controls** — Dynamically reads Codex's live `model/list` (`serviceTiers` + `supportedReasoningEfforts`). Switch Model, Reasoning Effort (`low`–`ultra`), and Speed (`Standard` / `Fast` / `Ultrafast`) independently per wire without restarting `codex app-server`.
 - **Zero-Polling Kernel `kqueue` Task Wakeup** — Async jobs (`codex_start_task`) return a native `Gravdex --wait <job_id>` command powered by macOS `kqueue` (`EVFILT_VNODE`), waking Antigravity in `~0.11 ms` (`1.7 ms` end-to-end CLI stdout) with zero LLM tokens spent polling.
@@ -53,7 +53,7 @@
 ## Visual Tour
 
 ### Visual Session Wiring Studio & Bidirectional Bridge
-Two-click same-project wiring with animated Metal Bezier conduits, occupied-thread locks, live per-wire Model / Effort / Speed pickers, and a direct bidirectional message composer.
+Pair sessions from the same project, edit their collaboration rules and watch active wires light up. The right-hand conversation panel stays open across tabs.
 
 <div align="center">
   <img src="./docs/images/en/wiring-dark.png" alt="Gravdex Visual Session Wiring Studio" width="96%" />
@@ -191,7 +191,15 @@ Copy or merge the bundled templates into `~/.gemini/config/`:
 /Applications/Gravdex.app/Contents/MacOS/Gravdex --doctor
 ```
 
-Open the **Wiring Studio (`连线协作`)** tab in Gravdex, click an Antigravity session on the left, click a matching Codex thread on the right — done. Gravdex automatically syncs `<project>/GEMINI.md` and routes future Codex delegations cleanly through that wire.
+In **Wiring**, pick an Antigravity session and a Codex thread from the same project. Select one or both modes. Edit or reset either instruction beside its checkbox. The wire and project file change only on confirmation.
+
+- **Delegate work** (default for existing wires) lets Antigravity plan and verify authorized work that Codex implements and tests.
+- **Challenge the plan** invites Codex through `codex_ask` only for complex decisions or an explicit request. Exchange evidence and counterexamples until both parties agree. Resolve deadlocks with a testable condition or a missing user decision. With this mode alone, task dispatch is blocked and direct messages are read-only.
+- With both enabled, finish any necessary discussion before delegating authorized work. A request for discussion alone ends with the plan.
+
+Reopen the editor below the canvas or in the conversation header. Gravdex uses plain Markdown and its own HTML comments, `<!-- GRAVDEX:AUTO-WIRE:START -->` and `<!-- GRAVDEX:AUTO-WIRE:END -->`, around one project section with separate instructions per conversation ID. If the markers are damaged, fix them and retry with the GEMINI.md button.
+
+Use **Chat** or ⇧⌘D to toggle the right panel. Scrolling up pauses automatic following until you return to the bottom.
 
 ---
 

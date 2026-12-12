@@ -41,7 +41,7 @@
 ## 核心特性
 
 - **100% 纯 Swift 原生单进程（约 5 MB）** — 零 Python、零 Node.js、零 Electron / WebView、零第三方依赖。单一 `Gravdex.app` 集成了 SwiftUI + Metal 控制台、顶部菜单栏弹窗、内置 MCP Streamable HTTP 服务端（`http://127.0.0.1:18923/mcp`）以及 `<8 ms` 极速原生 CLI 子命令。
-- **两步可视化 1 对 1 同项目连线与默认拒绝护栏** — 左侧直接只读扫描本机 Antigravity SQLite（WAL 安全）项目会话，右侧拉取官方 Codex `thread/list` 线程。两次点击即可建立发光贝塞尔连线；跨进程 `flock` 强保证双向 1 对 1 唯一性，未连线或跨项目的会话默认拒绝（Fail-Closed）调用 Codex。
+- **可视化 1 对 1 同项目连线与默认拒绝护栏** — 左侧直接只读扫描本机 Antigravity SQLite（WAL 安全）项目会话，右侧拉取官方 Codex `thread/list` 线程。选好两端后，确认协作方式即可连线。跨进程 `flock` 强保证双向 1 对 1 唯一性，未连线或跨项目的会话默认拒绝（Fail-Closed）调用 Codex。
 - **项目级 `GEMINI.md` 幂等自动同步** — 建立连线后自动在目标项目维护 `<!-- GRAVDEX:AUTO-WIRE:START -->` 标记块（100% 保留手写规则，自动将未跟踪的 `GEMINI.md` 写入 `.git/info/exclude`，兼容普通仓库与 Git worktree），断开最后一条连线时自动干净清理。
 - **单连线热切换模型、思考强度与速度档位** — 动态读取官方 Codex `model/list`（`serviceTiers` + `supportedReasoningEfforts`），每条连线独立选择模型、思考强度（`low`–`ultra`）与速度档位（`标准` / `Fast` / `Ultrafast`），无需重启 `codex app-server` 即刻生效。
 - **零轮询内核级 `kqueue` 任务唤醒** — 异步任务（`codex_start_task`）返回原生阻塞命令 `Gravdex --wait <job_id>`，基于 macOS 内核 `kqueue`（`EVFILT_VNODE`）监听磁盘状态，任务完成 `~0.11 ms` 触发唤醒（CLI 端到端 `1.7 ms`），彻底告别定时轮询与主模型 Token 浪费。
@@ -53,7 +53,7 @@
 ## 界面预览
 
 ### 连线协作画布与双向对话信道
-左侧 Antigravity 主控会话 ⇄ Metal 发光贝塞尔光缆 ⇄ 右侧 Codex 工作线程，支持占用锁定提示、同项目推荐、模型/思考/速度热切换与直接双向消息发送。
+左侧选 Antigravity 会话，右侧选同项目的 Codex 线程。工作时，光点沿连线移动。对话可停靠在主窗口右侧，切换栏目时仍能查看。
 
 <div align="center">
   <img src="./docs/images/zh/wiring-dark.png" alt="Gravdex 连线协作画布" width="96%" />
@@ -191,7 +191,15 @@ open /Applications/Gravdex.app
 /Applications/Gravdex.app/Contents/MacOS/Gravdex --doctor
 ```
 
-打开 Gravdex 的 **连线协作** 标签页，点选左侧 Antigravity 项目会话，再点击右侧同项目 Codex 线程即可完成连线。Gravdex 会自动同步该项目的 `GEMINI.md`，后续对话即可直接编排派发。
+在 **连线协作** 中选好同项目的两端，勾选一种或两种协作方式。每项旁边的「编辑」可修改本条连线的规则，也可恢复默认。确认前不会写入连线或项目文件。
+
+- **分工执行**（默认）由 Antigravity 拆解任务、设计方案并独立验收，Codex 完成已授权的实施和测试。
+- **对抗式讨论**仅在问题复杂或用户明确要求时使用 `codex_ask`。双方针对关键假设交换反例和证据，不限回合。遇到僵局时确定验证条件或询问缺失的决策。单选时禁止派工，直发也只读。
+- **双选**时，必要的讨论先达成共识，再按用户授权派工。用户只要求讨论时，交付方案即止。
+
+在画布底部或右侧对话顶部可重新编辑规则。旧连线沿用分工执行。每个项目只维护一个由 `<!-- GRAVDEX:AUTO-WIRE:START -->` 和 `<!-- GRAVDEX:AUTO-WIRE:END -->` 包围的 Markdown 区块，各会话按 ID 分节。标记是 Gravdex 自用的 HTML 注释。标记损坏时停止同步，修好后点击画布底部的 GEMINI.md 按钮重试。
+
+点击右上角「对话」或按 ⇧⌘D 展开或收起右栏。上翻时不会因收到回复而跳走，点「回到最新」恢复跟随。
 
 ---
 

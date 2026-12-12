@@ -1775,8 +1775,10 @@ final class BindingStore {
         cwd: String,
         model: String?,
         effort: String?,
-        enabled: Bool = true, codexCwd: String? = nil, serviceTier: String? = nil
+        enabled: Bool = true, codexCwd: String? = nil, serviceTier: String? = nil,
+        rules: WireRules? = nil
     ) throws -> SessionBinding {
+        if let reason = rules?.validationError(languageProvider()) { throw Self.denied(reason) }
         guard !agyId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !codexId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               GravdexFmt.isProjectDirectory(cwd) else {
@@ -1851,6 +1853,7 @@ final class BindingStore {
                 if let m = model { b.model = m.isEmpty ? nil : m }
                 if let e = effort { b.reasoning_effort = e.isEmpty ? nil : e }
                 if let tier = serviceTier { b.service_tier = tier.isEmpty ? nil : tier }
+                if let rules { b.collaboration = rules }
                 b.enabled = enabled
                 b.updated_at = now
                 doc.bindings[idx] = b
@@ -1870,7 +1873,7 @@ final class BindingStore {
                     created_at: now,
                     updated_at: now,
                     last_activity_at: nil,
-                    message_count: 0
+                    message_count: 0, collaboration: rules
                 )
                 doc.bindings.insert(result, at: 0)
             }
@@ -1878,6 +1881,20 @@ final class BindingStore {
                 doc.disabled_conversations.removeAll { $0 == agyId }
             }
             return result
+        }
+    }
+
+    func updateRules(id: String, rules: WireRules) throws -> SessionBinding {
+        if let reason = rules.validationError(languageProvider()) { throw Self.denied(reason) }
+        return try lock.withLock {
+            try editDocument(projects: { $0.bindings.filter { $0.id == id }.map(\.cwd) }) { doc in
+                guard let i = doc.bindings.firstIndex(where: { $0.id == id }) else {
+                    throw Self.denied(t("连线已断开。", "Wire is disconnected."))
+                }
+                doc.bindings[i].collaboration = rules
+                doc.bindings[i].updated_at = GravdexFmt.nowISO()
+                return doc.bindings[i]
+            }
         }
     }
 

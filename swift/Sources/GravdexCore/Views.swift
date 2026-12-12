@@ -82,7 +82,15 @@ final class GravdexViewModel: ObservableObject {
     @Published private(set) var syncedProjects = Set<String>()
     @Published private(set) var savingConfiguration = false
     @Published var bindings: [SessionBinding] = [] { didSet { rebuildBindingCaches() } }
-    @Published var bridgeMessages: [BridgeMessage] = []
+    @Published var bridgeMessages: [BridgeMessage] = [] {
+        didSet { feedRevision &+= 1 }
+    }
+    private(set) var feedRevision = 0
+    @Published var wireEditor: WireEditor?
+    @Published var conversationVisible = true
+    var conversationDrafts: [String: String] = [:]
+    var selectedWire: SessionBinding? { activeBindingId.flatMap { bindingsById[$0] } ?? bindings.first }
+    var showsConversation: Bool { conversationVisible && selectedWire != nil }
     @Published var activeBindingId: String? = nil
     @Published var selectedJobId: String? = nil
     @Published private(set) var creatingThread = false
@@ -103,7 +111,8 @@ final class GravdexViewModel: ObservableObject {
 
     // Pre-indexed O(1) caches rebuilt only when their source collections mutate.
     private(set) var runningJobs: [JobRecord] = []
-    private(set) var runningThreadIds = Set<String>()
+    private var runningJobThreads = Set<String>()
+    var runningThreadIds: Set<String> { runningJobThreads.union(runtime.activeThreadIds) }
     private(set) var activeWires: [SessionBinding] = []
     private(set) var bindingsById: [String: SessionBinding] = [:]
     private(set) var bindingsByAgyId: [String: SessionBinding] = [:]
@@ -130,7 +139,7 @@ final class GravdexViewModel: ObservableObject {
             if let tid = job.thread_id { threadIds.insert(tid) }
         }
         runningJobs = running
-        runningThreadIds = threadIds
+        runningJobThreads = threadIds
     }
 
     private func rebuildBindingCaches() {
@@ -203,7 +212,10 @@ final class GravdexViewModel: ObservableObject {
 
     func selectTab(_ tab: MainTab) {
         let changed = activeTab != tab
-        if changed { activeTab = tab }
+        if changed {
+            NSApp?.keyWindow?.makeFirstResponder(nil)
+            activeTab = tab
+        }
         if tab == .topology {
             if codexThreads.isEmpty {
                 refreshTopology(force: false)
@@ -284,14 +296,14 @@ final class GravdexViewModel: ObservableObject {
         let sampleProcess = (isMainWindowVisible && activeTab == .runtime) || isPopoverShown
         let needsModels = modelOptions.isEmpty
         let includeBindings = !periodic || uiVisible
-        let includeMessages = !periodic || onTopology
+        let includeMessages = !periodic || (isMainWindowVisible && showsConversation)
         let includeSynced = !periodic || onTopology
         refreshQueue.async { [weak self, engine] in
             let options = needsModels ? engine.listModelOptions(force: false) : nil
             let (stats, jobs) = engine.listMergedJobs(limit: 60)
             let doc = includeBindings ? engine.bindingStore.loadDocument() : nil
             let sessions = doc.map { engine.bindingStore.listAgySessions(document: $0) } ?? []
-            let messages = includeMessages ? engine.bindingStore.listMessages(limit: 100) : []
+            let messages = includeMessages ? engine.bindingStore.listMessages(limit: 1000) : []
             let synced = (includeSynced ? doc.map { engine.bindingStore.syncedProjects($0) } : nil) ?? []
             let snapshot = UIStateSnapshot(
                 stats: stats,
@@ -347,7 +359,10 @@ final class GravdexViewModel: ObservableObject {
             syncedProjects = snapshot.syncedProjects
         }
         if snapshot.includesBindings {
-            if bindings != snapshot.bindings { bindings = snapshot.bindings }
+            if bindings != snapshot.bindings {
+                bindings = snapshot.bindings
+                conversationDrafts = conversationDrafts.filter { bindingsById[$0.key] != nil }
+            }
             if agySessions != snapshot.sessions { agySessions = snapshot.sessions }
             if let aid = activeBindingId {
                 if bindingsById[aid] == nil {
@@ -534,19 +549,39 @@ final class GravdexViewModel: ObservableObject {
             ))
             return
         }
-        let cwd = agy.workspace_path
-        let model = codex.model.isEmpty ? runtime.defaultModel : codex.model
-        let effort = codex.reasoning_effort.isEmpty ? runtime.defaultEffort : codex.reasoning_effort
-        let choice = modelOptionsById[model]?.selection(effort: effort, tier: runtime.serviceTier)
-        let tier = choice?.tier ?? runtime.serviceTier
-        editBindings({
-            try $0.upsertBinding(agyId: agy.id, agyTitle: agy.title, codexId: codex.id, codexTitle: codex.name,
-                                 cwd: cwd, model: model, effort: choice?.effort ?? effort, codexCwd: codex.cwd, serviceTier: tier)
-        }) { [weak self] wire in
-            guard let self else { return }
-            if self.activeBindingId != wire.id { self.activeBindingId = wire.id }
-            if self.pairingAgyId == agy.id { self.pairingAgyId = nil }
-            self.showToast(self.t("已建立连线：\(agy.title) ⇄ \(codex.name)", "Wired: \(agy.title) ⇄ \(codex.name)"))
+        wireEditor = .connect(WireProposal(agy: agy, codex: codex))
+    }
+
+    func saveRules(_ rules: WireRules, for editor: WireEditor) {
+        guard wireEditor?.id == editor.id, rules.validationError(language) == nil else { return }
+        wireEditor = nil
+        switch editor {
+        case .edit(let existing):
+            editBindings({ try $0.updateRules(id: existing.id, rules: rules) }) { [weak self] updated in
+                guard let self else { return }
+                if let i = self.bindings.firstIndex(where: { $0.id == updated.id }) { self.bindings[i] = updated }
+                self.showToast(self.t("协作规则已保存", "Collaboration rules saved"))
+            }
+        case .connect(let pair):
+            let agy = pair.agy, codex = pair.codex
+            guard agySession(for: agy.id)?.disabled != true, binding(forAgy: agy.id) == nil else {
+                showToast(t("会话状态已改变，请重新选择。", "Session changed. Please select it again."))
+                return
+            }
+            let model = codex.model.isEmpty ? runtime.defaultModel : codex.model
+            let effort = codex.reasoning_effort.isEmpty ? runtime.defaultEffort : codex.reasoning_effort
+            let choice = modelOptionsById[model]?.selection(effort: effort, tier: runtime.serviceTier)
+            let tier = choice?.tier ?? runtime.serviceTier
+            editBindings({
+                try $0.upsertBinding(agyId: agy.id, agyTitle: agy.title, codexId: codex.id, codexTitle: codex.name,
+                                     cwd: agy.workspace_path, model: model, effort: choice?.effort ?? effort,
+                                     codexCwd: codex.cwd, serviceTier: tier, rules: rules)
+            }) { [weak self] wire in
+                guard let self else { return }
+                self.activeBindingId = wire.id
+                self.pairingAgyId = nil
+                self.showToast(self.t("已连线 · ", "Connected · ") + rules.title(self.language))
+            }
         }
     }
 
@@ -715,9 +750,29 @@ final class GravdexViewModel: ObservableObject {
 
 // MARK: - Root Standalone Window View (Frosted Graphite 4-Tab Interface)
 
+private enum ActivePageKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    var isActiveGravdexPage: Bool {
+        get { self[ActivePageKey.self] }
+        set { self[ActivePageKey.self] = newValue }
+    }
+}
+
+// Retain search and scroll state without rebuilding hidden pages on job updates.
+private struct RetainedPage<Content: View>: View, Equatable {
+    let active: Bool
+    @ViewBuilder let content: () -> Content
+    static func == (lhs: Self, rhs: Self) -> Bool { !lhs.active && !rhs.active }
+    var body: some View { content() }
+}
+
 struct GravdexRootView: View {
     @ObservedObject var vm: GravdexViewModel
     @ViewState private var logSearch = ""
+    @ViewState private var visited: Set<MainTab> = []
     @Environment(\.colorScheme) private var sysScheme
 
     private var isDark: Bool {
@@ -734,30 +789,22 @@ struct GravdexRootView: View {
 
             VStack(spacing: 0) {
                 topBar
-                Group {
-                    VStack(spacing: 13) {
-                        if let bindErr = vm.serverBindError {
-                            HStack(spacing: 8) {
-                                Image(systemName: "exclamationmark.triangle.fill").foregroundColor(palette.warn)
-                                Text(bindErr).font(.system(size: 12)).foregroundColor(palette.text)
-                                Spacer()
-                            }
-                            .padding(11)
-                            .background(RoundedRectangle(cornerRadius: 11).fill(palette.warn.opacity(0.14)))
-                            .overlay(RoundedRectangle(cornerRadius: 11).stroke(palette.warn.opacity(0.45), lineWidth: 1))
-                        }
-
-                        switch vm.activeTab {
-                        case .overview: ScrollView { overviewView }
-                        case .topology: TopologyStudioView(vm: vm, palette: palette)
-                        case .jobs: JobsPane(vm: vm, palette: palette)
-                        case .runtime: ScrollView { runtimeView }
+                GeometryReader { geometry in
+                    let width = geometry.size.width
+                    let dock = min(440, max(320, (width * 0.32).rounded()))
+                    let reserved = vm.showsConversation ? dock : 0
+                    ZStack(alignment: .trailing) {
+                        workspace(compact: width - reserved < 790)
+                            .frame(width: max(0, width - reserved), height: geometry.size.height)
+                            .frame(width: width, alignment: .leading)
+                        if vm.showsConversation, let wire = vm.selectedWire {
+                            ConversationDock(vm: vm, wire: wire, palette: palette)
+                                .frame(width: dock)
+                                .background(palette.surface)
+                                .overlay(alignment: .leading) { Rectangle().fill(palette.borderStrong).frame(width: 1) }
+                                .transition(.opacity)
                         }
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 14)
-                    .frame(maxWidth: 1200)
-                    .frame(maxWidth: .infinity)
                 }
             }
 
@@ -774,7 +821,50 @@ struct GravdexRootView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             } }.allowsHitTesting(false).animation(.easeOut(duration: 0.2), value: vm.toastMessage)
         }
+        .sheet(item: $vm.wireEditor) { editor in
+            WireRulesSheet(editor: editor, palette: palette, language: vm.language) { rules in
+                vm.saveRules(rules, for: editor)
+            }
+        }
+        .onAppear { visited.insert(vm.activeTab) }
+        .onChange(of: vm.activeTab) { visited.insert($0) }
         .preferredColorScheme(isDark ? .dark : .light)
+    }
+
+    private func workspace(compact: Bool) -> some View {
+        VStack(spacing: 12) {
+            if let error = vm.serverBindError {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12)).foregroundColor(palette.text)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(11)
+                    .background(RoundedRectangle(cornerRadius: 11).fill(palette.warn.opacity(0.14)))
+            }
+            ZStack {
+                ForEach(MainTab.allCases) { tab in
+                    let selected = vm.activeTab == tab
+                    if selected || visited.contains(tab) {
+                        RetainedPage(active: selected) {
+                            switch tab {
+                            case .overview: ScrollView { overviewView(compact: compact) }
+                            case .topology: TopologyStudioView(vm: vm, palette: palette).equatable()
+                            case .jobs: JobsPane(vm: vm, palette: palette, compact: compact)
+                            case .runtime: ScrollView { runtimeView(compact: compact) }
+                            }
+                        }
+                        .equatable()
+                        .environment(\.isActiveGravdexPage, selected)
+                        .opacity(selected ? 1 : 0)
+                        .allowsHitTesting(selected)
+                        .accessibilityHidden(!selected)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: 1200)
+        .frame(maxWidth: .infinity)
     }
 
     // MARK: - Unified Frosted Graphite Topbar & Tabs
@@ -871,9 +961,20 @@ struct GravdexRootView: View {
                     .buttonStyle(.plain)
                 }
                 Spacer()
-                Text("v\(GravdexMeta.version) · PID \(String(vm.runtime.appPid)) · \(String(format: "%.1f", vm.runtime.appRssMb)) MB")
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundColor(palette.subtle)
+                Button {
+                    if vm.selectedWire == nil { vm.selectTab(.topology); return }
+                    vm.conversationVisible.toggle()
+                    if vm.conversationVisible { vm.refreshLocalState() }
+                } label: {
+                    Label(t("对话", "Chat"), systemImage: "sidebar.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(vm.showsConversation ? palette.accent : palette.muted)
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(RoundedRectangle(cornerRadius: 7).fill(vm.showsConversation ? palette.accent.opacity(0.12) : palette.surfaceSoft))
+                }
+                .buttonStyle(.plain).keyboardShortcut("d", modifiers: [.command, .shift])
+                .help(vm.selectedWire == nil ? t("先建立连线", "Connect a wire first") :
+                    (vm.showsConversation ? t("收起对话", "Hide conversation") : t("展开对话", "Show conversation")))
             }
             .padding(.horizontal, 20)
         }
@@ -885,7 +986,7 @@ struct GravdexRootView: View {
 
     // MARK: - Tab 1: Overview (Exact Codex Monitor Aesthetic)
 
-    private var overviewView: some View {
+    private func overviewView(compact: Bool) -> some View {
         let heroJob = vm.runningJobs.first ?? vm.jobs.first
         let isRunning = heroJob?.status == "running"
         let phase = heroJob?.orbPhase ?? .idle
@@ -912,7 +1013,7 @@ struct GravdexRootView: View {
                         .controlSize(.small)
                 } else {
                     Image(systemName: "point.3.connected.trianglepath.dotted").foregroundColor(palette.accent)
-                    Text(t("尚未建立 Antigravity ↔ Codex 会话连线，点两下即可绑定，告别手写 Session ID", "No Antigravity ↔ Codex wire yet — connect a project pair in two clicks, no manual thread IDs."))
+                    Text(t("尚未建立 Antigravity ↔ Codex 会话连线，选择同项目会话并设置协作方式", "No Antigravity ↔ Codex wire yet — select a project pair and choose how to collaborate."))
                         .font(.system(size: 12.5))
                         .foregroundColor(palette.muted)
                     Spacer()
@@ -1047,8 +1148,7 @@ struct GravdexRootView: View {
             .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(palette.surface))
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(palette.border, lineWidth: 1))
 
-            // 4. 4-Column KPI Grid
-            HStack(spacing: 11) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 11), count: compact ? 2 : 4), spacing: 11) {
                 kpiCard(title: t("调用次数（今日 / 累计）", "Calls (Today / Total)"), icon: "bolt.fill") {
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
                         Text("\(vm.stats.todayCalls)")
@@ -1112,7 +1212,8 @@ struct GravdexRootView: View {
             .fixedSize(horizontal: false, vertical: true)
 
             // 5. 7:5 Bento Grid (7-Day Chart + Model Dist + Protocol Health)
-            HStack(alignment: .top, spacing: 12) {
+            let cards = adaptiveCards(compact: compact)
+            cards {
                 TrendBarChartView(days: vm.stats.daily7d, mode: $vm.chartMode, palette: palette, language: vm.language)
                     .frame(maxWidth: .infinity)
 
@@ -1187,14 +1288,18 @@ struct GravdexRootView: View {
                     .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(palette.surface))
                     .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(palette.border, lineWidth: 1))
                 }
-                .frame(width: 420)
+                .frame(width: compact ? nil : 420)
             }
         }
     }
 
+    private func adaptiveCards(compact: Bool) -> AnyLayout {
+        compact ? AnyLayout(VStackLayout(spacing: 12)) : AnyLayout(HStackLayout(alignment: .top, spacing: 12))
+    }
+
     // MARK: - Tab 4: Host, MCP Process & Live Diagnostic Logs
 
-    private var runtimeView: some View {
+    private func runtimeView(compact: Bool) -> some View {
         let rt = vm.runtime
         let q = FastTextSearch.Query(logSearch)
         let filteredLogs = rt.logs.filter { l in
@@ -1205,7 +1310,8 @@ struct GravdexRootView: View {
         }
 
         return VStack(spacing: 13) {
-            HStack(alignment: .top, spacing: 12) {
+            let cards = adaptiveCards(compact: compact)
+            cards {
                 // Card 1: Pure Swift Gravdex Unified Process
                 VStack(alignment: .leading, spacing: 11) {
                     HStack {
@@ -1348,7 +1454,7 @@ struct GravdexRootView: View {
             // Live Diagnostic Log Terminal
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Label(t("实时运行日志（stderr & 生命周期）", "Live Diagnostics (stderr & Lifecycle)"), systemImage: "terminal.fill")
+                    Label(compact ? t("日志", "Logs") : t("实时运行日志（stderr & 生命周期）", "Live Diagnostics (stderr & Lifecycle)"), systemImage: "terminal.fill")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundColor(palette.text)
                     Spacer()
@@ -1359,7 +1465,7 @@ struct GravdexRootView: View {
                         Text(t("生命周期", "Lifecycle")).tag("lifecycle")
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 210)
+                    .frame(width: compact ? 174 : 210)
                     Button(t("复制", "Copy")) {
                         let txt = filteredLogs.map { "[\($0.ts)] [\($0.source)] \($0.message)" }.joined(separator: "\n")
                         NSPasteboard.general.clearContents()
@@ -1529,17 +1635,40 @@ extension GravdexRootView: HealthRowProviding {}
 // MARK: - Tab 3: Jobs & Diff Inspector
 
 private struct JobsPane: View, HealthRowProviding {
-    @ObservedObject var vm: GravdexViewModel
+    let vm: GravdexViewModel
     let palette: GravdexPalette
+    let compact: Bool
+    let jobs: [JobRecord]
+    let selectedJobId: String?
+    let filter: String
+    let detail: String
+    let language: AppLanguage
+    let cancelling: Set<String>
+    let visible, docked: Bool
+
+    init(vm: GravdexViewModel, palette: GravdexPalette, compact: Bool) {
+        self.vm = vm
+        self.palette = palette
+        self.compact = compact
+        jobs = vm.jobs
+        selectedJobId = vm.selectedJobId
+        filter = vm.jobFilter
+        detail = vm.jobDetailTab
+        language = vm.language
+        cancelling = vm.cancelling
+        visible = vm.isMainWindowVisible
+        docked = vm.showsConversation
+    }
+
     @ViewState private var jobSearch = ""
     private func t(_ zh: String, _ en: String) -> String { vm.t(zh, en) }
 
     var body: some View {
         let q = FastTextSearch.Query(jobSearch)
-        let filtered = vm.jobs.filter { j in
-            if vm.jobFilter == "running" && j.status != "running" { return false }
-            if vm.jobFilter == "completed" && j.status != "completed" { return false }
-            if vm.jobFilter == "failed" && (j.status == "running" || j.status == "completed") { return false }
+        let filtered = jobs.filter { j in
+            if filter == "running" && j.status != "running" { return false }
+            if filter == "completed" && j.status != "completed" { return false }
+            if filter == "failed" && (j.status == "running" || j.status == "completed") { return false }
             guard !q.isEmpty else { return true }
             return q.matches(j.job_id)
                 || q.matches(j.cwd)
@@ -1547,7 +1676,7 @@ private struct JobsPane: View, HealthRowProviding {
                 || q.matches(j.prompt_preview)
                 || q.matches(j.progress_note)
         }
-        let activeJob = filtered.first(where: { $0.job_id == vm.selectedJobId }) ?? filtered.first
+        let activeJob = filtered.first(where: { $0.job_id == selectedJobId }) ?? filtered.first
 
         return HStack(alignment: .top, spacing: 12) {
             // Left Job Rail
@@ -1580,11 +1709,12 @@ private struct JobsPane: View, HealthRowProviding {
                         Button(label) { vm.jobFilter = k }
                             .buttonStyle(.plain)
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(vm.jobFilter == k ? palette.text : palette.muted)
-                            .padding(.horizontal, 8)
+                            .foregroundColor(filter == k ? palette.text : palette.muted)
+                            .lineLimit(1)
+                            .padding(.horizontal, compact ? 5 : 8)
                             .padding(.vertical, 4)
-                            .background(RoundedRectangle(cornerRadius: 7).fill(vm.jobFilter == k ? palette.accent.opacity(0.18) : palette.surfaceSoft))
-                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(vm.jobFilter == k ? palette.accent.opacity(0.5) : palette.border, lineWidth: 1))
+                            .background(RoundedRectangle(cornerRadius: 7).fill(filter == k ? palette.accent.opacity(0.18) : palette.surfaceSoft))
+                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(filter == k ? palette.accent.opacity(0.5) : palette.border, lineWidth: 1))
                     }
                 }
 
@@ -1601,7 +1731,7 @@ private struct JobsPane: View, HealthRowProviding {
                                         .lineLimit(1)
                                     Spacer()
                                     StatusPill(
-                                        text: GravdexFmt.jobStatusLabel(j.status, lang: vm.language),
+                                        text: GravdexFmt.jobStatusLabel(j.status, lang: language),
                                         color: j.status == "running" ? palette.warn : (j.status == "completed" ? palette.ok : palette.err)
                                     )
                                 }
@@ -1628,25 +1758,25 @@ private struct JobsPane: View, HealthRowProviding {
                 .frame(maxHeight: .infinity)
             }
             .padding(14)
-            .frame(width: 320)
+            .frame(width: compact ? 228 : (docked ? 266 : 320))
             .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(palette.surface))
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(palette.border, lineWidth: 1))
 
             // Right Inspector Stage
             VStack(alignment: .leading, spacing: 12) {
                 if let job = activeJob {
-                    HStack(spacing: 13) {
-                        ParticleOrbView(phase: job.orbPhase, size: 44, palette: palette, isVisible: vm.isMainWindowVisible)
+                    HStack(spacing: 9) {
+                        ParticleOrbView(phase: job.orbPhase, size: 44, palette: palette, isVisible: visible)
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 8) {
-                                Text(GravdexFmt.shortPath(job.cwd))
+                                Text(GravdexFmt.shortPath(job.cwd)).lineLimit(1).truncationMode(.middle).help(job.cwd)
                                     .font(.system(size: 14.5, weight: .bold))
                                     .foregroundColor(palette.text)
                                 StatusPill(
-                                    text: GravdexFmt.jobStatusLabel(job.status, lang: vm.language),
+                                    text: GravdexFmt.jobStatusLabel(job.status, lang: language),
                                     color: job.status == "running" ? palette.warn : (job.status == "completed" ? palette.ok : palette.err)
                                 )
-                                EffortSignalBars(effort: job.reasoning_effort, palette: palette)
+                                EffortSignalBars(effort: job.reasoning_effort, palette: palette).fixedSize()
                                 Spacer()
                                 Text(GravdexFmt.duration(job.elapsed_ms))
                                     .font(.system(size: 15, weight: .bold, design: .monospaced))
@@ -1669,41 +1799,46 @@ private struct JobsPane: View, HealthRowProviding {
                         }
                     }
 
-                    HStack {
-                        ForEach([
-                            ("steps", t("实时步骤 (\(job.steps.count))", "Steps (\(job.steps.count))")),
-                            ("summary", t("交付摘要", "Summary")),
-                            ("diff", t("文件 Diff (\(job.changed_files.count))", "Diff (\(job.changed_files.count))")),
-                            ("meta", t("元数据", "Metadata")),
-                        ], id: \.0) { k, label in
-                            Button(label) { vm.jobDetailTab = k }
-                                .buttonStyle(.plain)
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(vm.jobDetailTab == k ? palette.text : palette.muted)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(RoundedRectangle(cornerRadius: 8).fill(vm.jobDetailTab == k ? palette.surfaceElevated : Color.clear))
-                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(vm.jobDetailTab == k ? palette.border : Color.clear, lineWidth: 1))
+                    let controls = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
+                    controls {
+                        HStack(spacing: 4) {
+                            ForEach([
+                                ("steps", t("实时步骤 (\(job.steps.count))", "Steps (\(job.steps.count))")),
+                                ("summary", t("交付摘要", "Summary")),
+                                ("diff", t("文件 Diff (\(job.changed_files.count))", "Diff (\(job.changed_files.count))")),
+                                ("meta", t("元数据", "Metadata")),
+                            ], id: \.0) { k, label in
+                                Button(label) { vm.jobDetailTab = k }.lineLimit(1)
+                                    .buttonStyle(.plain)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(detail == k ? palette.text : palette.muted)
+                                    .padding(.horizontal, docked ? 6 : 10)
+                                    .padding(.vertical, 5)
+                                    .background(RoundedRectangle(cornerRadius: 8).fill(detail == k ? palette.surfaceElevated : Color.clear))
+                                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(detail == k ? palette.border : Color.clear, lineWidth: 1))
+                            }
                         }
-                        Spacer()
-                        if job.status == "running" {
-                            Button(t("中断任务", "Cancel")) { vm.cancelJob(job.job_id) }.disabled(vm.cancelling.contains(job.job_id))
-                                .buttonStyle(.bordered)
-                                .tint(palette.err)
-                                .controlSize(.small)
+                        HStack(spacing: 6) {
+                            Spacer()
+                            if job.status == "running" {
+                                Button(t("中断", "Cancel")) { vm.cancelJob(job.job_id) }.disabled(cancelling.contains(job.job_id))
+                                    .buttonStyle(.bordered)
+                                    .tint(palette.err)
+                                    .controlSize(.small)
+                            }
+                            Button(t("复制摘要", "Copy")) {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(job.summary_text.isEmpty ? job.progress_note : job.summary_text, forType: .string)
+                                vm.showToast(t("已复制摘要", "Summary copied"))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
-                        Button(t("复制摘要", "Copy Summary")) {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(job.summary_text.isEmpty ? job.progress_note : job.summary_text, forType: .string)
-                            vm.showToast(t("已复制摘要", "Summary copied"))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
                     }
 
-                    ScrollView(vm.jobDetailTab == "diff" ? [.horizontal, .vertical] : [.vertical]) {
+                    ScrollView(detail == "diff" ? [.horizontal, .vertical] : [.vertical]) {
                         LazyVStack(alignment: .leading, spacing: 8) {
-                            if vm.jobDetailTab == "steps" {
+                            if detail == "steps" {
                                 if job.steps.isEmpty {
                                     Text(t("暂无细粒度步骤记录", "No step events recorded")).font(.system(size: 12)).foregroundColor(palette.subtle)
                                 } else {
@@ -1720,14 +1855,14 @@ private struct JobsPane: View, HealthRowProviding {
                                         .padding(.vertical, 3)
                                     }
                                 }
-                            } else if vm.jobDetailTab == "summary" {
+                            } else if detail == "summary" {
                                 if let error = job.error, !error.isEmpty { Text(error).foregroundColor(palette.err).padding(8).background(palette.err.opacity(0.1)).textSelection(.enabled) }
                                 Text(job.summary_text.isEmpty ? (job.error == job.progress_note ? "" : job.progress_note) : job.summary_text)
                                     .font(.system(size: 12.5))
                                     .foregroundColor(palette.text)
                                     .textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                            } else if vm.jobDetailTab == "diff" {
+                            } else if detail == "diff" {
                                 if !job.changed_files.isEmpty {
                                     ForEach(job.changed_files) { cf in
                                         HStack(spacing: 8) {

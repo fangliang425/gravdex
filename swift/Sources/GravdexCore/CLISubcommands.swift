@@ -310,6 +310,9 @@ public enum CLISubcommands {
 
         do {
             if let wire = try store.resolveBinding(agyId: cid.nonempty, cwd: norm.nonempty, requireWire: true) {
+                if wire.rules.discussionOnly && toolName != "codex_ask" {
+                    return ["decision": "deny", "reason": WireRules.discussionRestriction]
+                }
                 inner["cwd"] = wire.cwd
                 inner["agy_conversation_id"] = wire.agy_conversation_id
                 inner["thread_id"] = wire.codex_thread_id

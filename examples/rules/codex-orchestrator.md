@@ -5,6 +5,8 @@ description: Antigravity Orchestrator autonomous task routing, zero-polling wait
 
 # Codex Orchestrator Routing Rule (Gravdex)
 
+First match the current conversation ID to the Gravdex section of the project’s `GEMINI.md`. Its selected modes take precedence over the default routing below. A discussion-only wire permits only `codex_ask` for complex questions or explicit discussion requests. Never dispatch tasks on it. If both modes are enabled, complete any requested or necessary discussion before delegating authorized work. A request for discussion alone ends with the agreed plan.
+
 When operating in Antigravity (especially in Orchestrator / planning + execution workflows), follow this task-routing matrix for the `codex` MCP server hosted by **Gravdex**:
 
 1. **Delegate coding (`codex_start_task` / `codex_run_task`, sequential `workspace-write` in current `cwd`)** when the task involves:
