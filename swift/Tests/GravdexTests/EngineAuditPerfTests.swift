@@ -601,15 +601,20 @@ private final class RawHTTPClient {
             binaryLookup: { nil }
         )
         defer { engine.shutdown() }
-        var fired = 0
-        engine.onStateChanged = { fired += 1 }
-        // Sustain a >25Hz burst for ~455ms (> 2x the 200ms coalesce window).
-        // Debounce would starve delivery to 0; throttle must deliver during the burst.
+        var deliveries: [TimeInterval] = []
+        engine.onStateChanged = { deliveries.append(ProcessInfo.processInfo.systemUptime) }
+        // A loaded main actor may take seconds to run 13 iterations. Verify
+        // the actual 200 ms throttle windows, not an assumed total loop time.
         for i in 0..<13 {
-            engine.recordDiag(source: "codex", level: "info", message: "burst-\(i)")
+            for j in 0..<8 {
+                engine.recordDiag(source: "codex", level: "info", message: "burst-\(i)-\(j)")
+            }
+            if i == 12 { #expect(!deliveries.isEmpty) } // must deliver during the burst
             try await Task.sleep(nanoseconds: 35_000_000)
         }
-        #expect(fired >= 1 && fired <= 5)
+        for (previous, next) in zip(deliveries, deliveries.dropFirst()) {
+            #expect(next - previous >= 0.18)
+        }
     }
 
     @Test func testShutdownAbortsHungStartupHandshakePromptly() throws {

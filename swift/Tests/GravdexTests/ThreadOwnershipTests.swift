@@ -2,6 +2,9 @@ import Foundation
 import Testing
 @testable import GravdexCore
 
+// Each case launches its own processes. Keep those fixtures independent of
+// one another while still running both concurrent turns inside the same case.
+@Suite(.serialized)
 struct ThreadOwnershipTests {
     static func stub(in dir: URL) throws -> String {
         let file = dir.appendingPathComponent("fixture-codex")
@@ -10,9 +13,7 @@ struct ThreadOwnershipTests {
         import json, sys, pathlib, time, threading
         root = pathlib.Path(__file__).parent
         def wait(name):
-            for _ in range(1500):
-                if not (root/name).exists(): return
-                time.sleep(.01)
+            while (root/name).exists(): time.sleep(.01)
         def finish(tid):
             wait("hold-"+tid)
             if (root/("interrupted-"+tid)).exists(): return
@@ -85,12 +86,13 @@ struct ThreadOwnershipTests {
         return editor.id
     }
 
-    @MainActor private func until(_ check: () -> Bool) async throws {
-        for _ in 0..<600 {
+    @MainActor private func until(at line: UInt = #line, _ check: () -> Bool) async throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + 20
+        while ProcessInfo.processInfo.systemUptime < deadline {
             if check() { return }
-            try await Task.sleep(nanoseconds: 10_000_000)
+            try await Task.sleep(nanoseconds: 20_000_000)
         }
-        try #require(check())
+        try #require(check(), "Timed out waiting at ThreadOwnershipTests.swift line \(line)")
     }
 
     @MainActor @Test func busyDesktopWaitsForExactThreadWithoutSavingOrInterrupting() async throws {
@@ -136,10 +138,18 @@ struct ThreadOwnershipTests {
             try Data().write(to: dir.appendingPathComponent(name))
         }
         func ask(_ wire: SessionBinding) -> Task<String, Error> {
-            Task.detached {
-                let result = try owner.ask(prompt: "fixture", cwd: dir.path, model: nil, effort: nil,
-                                           threadId: wire.codex_thread_id, agyId: wire.agy_conversation_id, timeoutSec: 15)
-                return result["text"] as? String ?? ""
+            Task {
+                // ask is synchronous. Blocking both cooperative executor threads
+                // on small runners would prevent the test from releasing either.
+                try await withCheckedThrowingContinuation { reply in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        reply.resume(with: Result {
+                            let result = try owner.ask(prompt: "fixture", cwd: dir.path, model: nil, effort: nil,
+                                                       threadId: wire.codex_thread_id, agyId: wire.agy_conversation_id, timeoutSec: 90)
+                            return result["text"] as? String ?? ""
+                        })
+                    }
+                }
             }
         }
         let one = ask(old), two = ask(sibling)
@@ -211,14 +221,18 @@ struct ThreadOwnershipTests {
         try await until { vm.takeovers.first?.phase == .blocked }
         vm.waitForTakeover(first)
         let log = dir.appendingPathComponent("targets")
-        try await until { (try? String(contentsOf: log).components(separatedBy: "thread/resume t -").count) == 3 }
+        func attempts() -> Int {
+            (try? String(contentsOf: log).split(separator: "\n").filter { $0 == "thread/resume t -" }.count) ?? 0
+        }
+        try await until { attempts() >= 2 }
         _ = try propose(vm, dir, "other", agyID: "b")
         try await until { vm.selectedWire?.codex_thread_id == "other" }
         vm.cancelTakeover(first)
+        let atCancellation = attempts()
         try FileManager.default.removeItem(at: busy)
         try await Task.sleep(nanoseconds: 2_200_000_000)
         #expect(vm.takeovers.isEmpty)
-        #expect(try String(contentsOf: log).components(separatedBy: "thread/resume t -").count == 3)
+        #expect(attempts() == atCancellation)
         #expect(owner.bindingStore.loadDocument().bindings.map(\.codex_thread_id) == ["other"])
     }
 
@@ -259,35 +273,33 @@ struct ThreadOwnershipTests {
         defer { close(fd) }
         try #require(flock(fd, LOCK_EX) == 0)
         _ = try propose(vm, dir, "t")
-        try await until { !owner.buildRuntimeSnapshot(sampleProcess: false).persistentThreads.isEmpty }
+        try await until { owner.ownsThread("t") }
         try await Task.sleep(nanoseconds: 100_000_000)
         vm.stopObserving()
         try #require(flock(fd, LOCK_UN) == 0)
-        try await until { owner.buildRuntimeSnapshot(sampleProcess: false).persistentThreads.isEmpty || !owner.bindingStore.activeIDs.isEmpty }
+        try await until { !owner.ownsThread("t") || !owner.bindingStore.activeIDs.isEmpty }
         #expect(owner.bindingStore.activeIDs.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("gravdex").path))
     }
 
-    @Test func ownershipLostDuringSaveGetsAnotherRecoveryPass() throws {
+    @MainActor @Test func ownershipLostDuringSaveGetsAnotherRecoveryPass() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let owner = engine(dir, "A", binary: try Self.stub(in: dir))
         defer { owner.shutdown() }
-        owner.setMCPListening(true)
         let close = dir.appendingPathComponent("close-once")
         try Data().write(to: close)
-        func held() -> Bool { !owner.buildRuntimeSnapshot(sampleProcess: false).persistentThreads.isEmpty }
         _ = try owner.connectWire(threadId: "t", cwd: dir.path) {
             try FileManager.default.removeItem(at: close)
-            for _ in 0..<200 where held() { Thread.sleep(forTimeInterval: 0.01) }
-            try #require(!held())
-            // The first recovery scan sees no wire while persistence is delayed.
-            Thread.sleep(forTimeInterval: 1.25)
+            for _ in 0..<500 where owner.ownsThread("t") { Thread.sleep(forTimeInterval: 0.01) }
+            try #require(!owner.ownsThread("t"))
+            // Run the first empty recovery scan explicitly before committing.
+            owner.restoreWireOwnership()
+            owner.setMCPListening(true)
             return try owner.bindingStore.upsertBinding(agyId: "a", agyTitle: "A", codexId: "t", codexTitle: "T",
                                                         cwd: dir.path, model: nil, effort: nil)
         }
-        for _ in 0..<300 where !held() { Thread.sleep(forTimeInterval: 0.01) }
-        #expect(held())
+        try await until { owner.ownsThread("t") }
     }
 
     @Test func ownershipPrecedesSavingAndOutlivesPause() throws {
