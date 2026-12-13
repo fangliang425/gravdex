@@ -226,6 +226,12 @@ Configure `SessionStart`, `PreInvocation` and `PreToolUse` with [hooks.json](./e
 
 Antigravity App 2.34.0+ with [MCP Apps](https://antigravity.google/docs/mcp-apps/) can render `codex_ask`, `codex_run_task`, `codex_wait_task` and `codex_task_status` replies inline. Each card receives only its own tool result. For a background task use the wait tool or request status once after `wait_command` completes. Avoid scheduled polling. CLI and IDE clients receive text results.
 
+**Still seeing collapsed tool steps after an upgrade?** Antigravity may be using tool definitions loaded before the upgrade. With the HTTP configuration above, refresh them as follows.
+
+1. Check that the updated Gravdex is running and wait for Codex calls on all wires to finish.
+2. In Antigravity, go to **Plugins → Installed → MCP Servers** and choose **⋮ → Restart** on the **codex** row. This reloads the tool definitions. Leave the wires connected and the Codex desktop app running.
+3. Check the next call. Its Codex card should appear directly in chat without expanding `Worked for`. Earlier steps keep their original presentation.
+
 Gravdex cannot initiate a new assistant message in an idle Antigravity conversation. Disconnecting removes the Gravdex wire directory. Existing client history remains under the client’s control. Wire validation governs Gravdex tools and routing. Processes with local filesystem access can read project files.
 
 Use **Chat** or ⇧⌘D to toggle the right panel. Scrolling up pauses automatic following until you return to the bottom.

@@ -226,6 +226,12 @@ open /Applications/Gravdex.app
 
 支持 [MCP Apps](https://antigravity.google/docs/mcp-apps/) 的 Antigravity App 2.34.0 及以上版本，可以在当前对话中显示 `codex_ask`、`codex_run_task`、`codex_wait_task` 和 `codex_task_status` 的回复卡片。卡片只渲染本次工具结果。后台任务用等待工具接回结果，或在 `wait_command` 完成后调用一次状态工具。不要定时轮询。CLI 和 IDE 通过文本工具结果接收回复。
 
+**升级后只有折叠的工具记录，看不到「Codex 原文」？** Antigravity 可能还在使用升级前加载的工具定义。使用上面的 HTTP 配置时，按以下步骤刷新。
+
+1. 确认新版 Gravdex 已在运行，等所有连线的 Codex 调用结束。
+2. 在 Antigravity 打开 **Plugins → Installed → MCP Servers**，点击 **codex** 这一行的 **⋮ → Restart**。这会让 Antigravity 重新读取工具定义。保留原有连线，无需退出 Codex。
+3. 查看下一次调用。卡片应直接出现在对话中，无需展开 `Worked for`。刷新前的历史记录仍按原样显示。
+
 Gravdex 无法代替 Codex 在空闲的 Antigravity 会话中主动发言。断开会删除 Gravdex 连线目录，已写进客户端会话的历史仍由客户端管理。共享项目内具有本机文件读取权限的进程可以读取文件，连线校验只约束 Gravdex 的路由和工具。
 
 点击右上角「对话」或按 ⇧⌘D 展开或收起右栏。上翻时不会因收到回复而跳走，点「回到最新」恢复跟随。

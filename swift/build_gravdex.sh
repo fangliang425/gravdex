@@ -114,6 +114,9 @@ if [[ "${1:-}" == "--install" ]]; then
       rm -rf "$staging"
       exit 1
     fi
+    # Replacing the HTTP server bundle does not refresh the client's tool metadata.
+    echo "==> If new Codex cards are missing, wait until the updated Gravdex is running and all calls have finished."
+    echo "    In Antigravity choose Plugins → Installed → MCP Servers → codex → ⋮ → Restart. Keep your wires connected."
   else
     mv "$staging" "$INSTALL_DEST"
   fi
