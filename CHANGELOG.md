@@ -2,6 +2,11 @@
 
 All notable changes to **Gravdex** (originally evolved from [`poliucode/antigravity-codex-mcp`](https://github.com/poliucode/antigravity-codex-mcp)) are documented in this file.
 
+## [4.6.0] - 2026-12-13
+
+- Show the outgoing question immediately in Antigravity and pair it with the Codex reply when the turn finishes. Refresh the codex MCP server using the updated stdio configuration after outstanding calls finish.
+- Bind each receipt to the signed wire and its current rules. Waits never restart a turn. Plain stdio and HTTP keep their synchronous tool results.
+
 ## [4.5.0] - 2026-12-13
 
 - Show the Codex reply inline in Antigravity through MCP Apps. Text results remain available to the model.

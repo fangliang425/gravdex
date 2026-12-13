@@ -199,7 +199,7 @@ enum MCPDispatcher {
         return false
     }
 
-    static func process(data: Data, engine: CodexEngine) -> Any? {
+    static func process(data: Data, engine: CodexEngine, cards: InlineCards? = nil) -> Any? {
         func error(_ code: Int) -> [String: Any] {
             ["jsonrpc": "2.0", "id": NSNull(), "error": ["code": code, "message": code == -32700 ? "Parse error" : "Invalid Request"]]
         }
@@ -208,7 +208,7 @@ enum MCPDispatcher {
             guard let msg = value as? [String: Any], msg["jsonrpc"] as? String == "2.0",
                   msg["method"] is String || (msg["id"] != nil && (msg["result"] != nil || msg["error"] != nil)) else { return error(-32600) }
             if let id = msg["id"], !isValidRPCId(id) { return error(-32600) }
-            return handleMessage(engine: engine, message: msg).response
+            return handleMessage(engine: engine, message: msg, cards: cards).response
         }
         if let items = object as? [Any] {
             guard !items.isEmpty else { return error(-32600) }
@@ -218,7 +218,7 @@ enum MCPDispatcher {
         return single(object)
     }
 
-    static func handleMessage(engine: CodexEngine, message: [String: Any]) -> (statusCode: Int, response: [String: Any]?) {
+    static func handleMessage(engine: CodexEngine, message: [String: Any], cards: InlineCards? = nil) -> (statusCode: Int, response: [String: Any]?) {
         let method = (message["method"] as? String) ?? ""
         if message["method"] == nil, message["result"] != nil || message["error"] != nil { return (202, nil) }
         guard let reqId = message["id"] else {
@@ -255,7 +255,7 @@ enum MCPDispatcher {
         case "ping":
             return ok([:])
         case "tools/list":
-            return ok(["tools": toolsSchema])
+            return ok(["tools": cards == nil ? toolsSchema : InlineCards.tools])
         case "resources/list":
             return ok(["resources": [["uri": ReplyCard.uri, "mimeType": ReplyCard.mime, "name": "Codex reply"]]])
         case "resources/read":
@@ -265,6 +265,7 @@ enum MCPDispatcher {
             let name = (params["name"] as? String) ?? ""
             let args = (params["arguments"] as? [String: Any]) ?? [:]
             do {
+                if let cards { return ok(try cards.call(message: message, name: name, args: args)) }
                 let (text, structured) = try dispatchTool(engine: engine, name: name, args: args)
                 return ok([
                     "content": [["type": "text", "text": text]],

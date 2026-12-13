@@ -115,7 +115,8 @@ flowchart LR
 
     CODEX["Official Local OpenAI Codex<br/>codex app-server --stdio<br/>(Direct official process, zero proxy)"]
 
-    ORCH <-->|"Streamable HTTP MCP"| MCP
+    ORCH <-->|"MCP stdio"| CARDS["Gravdex --mcp-stdio --inline-cards"]
+    CARDS <-->|"Unix socket"| CORE
     HOOK -->|"PreToolUse auto-wire / default-deny"| CORE
     WAIT -.->|"kqueue EVFILT_VNODE (&lt;2ms)"| CORE
     UI <--> CORE
@@ -188,14 +189,20 @@ Add the `codex` server to `~/.gemini/config/mcp_config.json` (full template in [
 {
   "mcpServers": {
     "codex": {
-      "serverUrl": "http://127.0.0.1:18923/mcp",
-      "enabled": true
+      "command": "/Applications/Gravdex.app/Contents/MacOS/Gravdex",
+      "args": ["--mcp-stdio", "--inline-cards"],
+      "timeoutSeconds": 1800,
+      "enabled": true,
+      "tools": {
+        "codex_ask": { "eager": true },
+        "codex_wait_task": { "eager": true }
+      }
     }
   }
 }
 ```
 
-> **Stdio transport**: If your MCP client does not support Streamable HTTP, point it to `"/Applications/Gravdex.app/Contents/MacOS/Gravdex"` with `args: ["--mcp-stdio"]`.
+When upgrading, remove only the `codex` server’s `serverUrl` and merge these settings with existing tool permissions. HTTP and plain stdio retain synchronous replies.
 
 ### 4. Install the required hooks and optional orchestrator rules
 
@@ -222,11 +229,15 @@ Edit a wire below the canvas or from the conversation header. `GEMINI.md` contai
 
 Configure `SessionStart`, `PreInvocation` and `PreToolUse` with [hooks.json](./examples/hooks.json). Before model invocation, Gravdex matches the host-provided `conversationId` and project to one wire, injecting only changed instructions for that conversation. The tool hook checks the rule revision and signs the call. Both HTTP and stdio verify the signature, arguments, endpoints and job ownership. Missing identity, conflicting IDs, paused wires and stale calls are rejected. Unscoped wait commands and shared message logs are no longer used.
 
-### See Codex replies in Antigravity
+### Read both sides of the conversation in Antigravity
 
-Antigravity App 2.34.0+ with [MCP Apps](https://antigravity.google/docs/mcp-apps/) can render `codex_ask`, `codex_run_task`, `codex_wait_task` and `codex_task_status` replies inline. Each card receives only its own tool result. For a background task use the wait tool or request status once after `wait_command` completes. Avoid scheduled polling. CLI and IDE clients receive text results.
+In the Antigravity desktop app with [MCP Apps](https://antigravity.google/docs/mcp-apps/), the purple card shows the question as soon as Gravdex submits it. The final view pairs that question with the green Codex reply, even when earlier steps collapse under “Worked for”. Long messages scroll within each card.
 
-**Still seeing collapsed tool steps after an upgrade?** Antigravity may be using tool definitions loaded before the upgrade. With the HTTP configuration above, refresh them as follows.
+`codex_ask` and `codex_run_task` submit one turn. Antigravity follows the receipt with `codex_wait_task` on the same wire. If a wait expires, wait again with the same `job_id`. Never resend the prompt. Background jobs keep their native IDs and wait commands. An app-only helper, `gravdex_receipt_view`, returns a single boolean to retire the temporary view. It cannot retrieve messages.
+
+Receipts belong to the current MCP process. Refresh only after collecting replies. If the client restarts or stops waiting, check that wire’s jobs and history in Gravdex. Old messages are not backfilled. CLI and IDE clients still receive text results.
+
+**Refresh tools after an upgrade**
 
 1. Check that the updated Gravdex is running and wait for Codex calls on all wires to finish.
 2. In Antigravity, go to **Plugins → Installed → MCP Servers** and choose **⋮ → Restart** on the **codex** row. This reloads the tool definitions. Leave the wires connected and the Codex desktop app running.
@@ -249,6 +260,7 @@ Use **Chat** or ⇧⌘D to toggle the right panel. Scrolling up pauses automatic
 | `GravdexHook` and `Gravdex --hook-sync` | Validate invocations and tool calls via the helper. Sync the catalog at session start via the CLI |
 | `Gravdex --hook-no-poll` | Antigravity `PreToolUse` guard that blocks `schedule` polling loops on Codex jobs |
 | `Gravdex --doctor` | Inspect local Codex binary, auth mode, config paths, and resident Gravdex health |
+| `Gravdex --mcp-stdio --inline-cards` | Paired question and reply cards for Antigravity |
 | `Gravdex --mcp-stdio` | Optional MCP JSON-RPC 2.0 server over stdio |
 | `Gravdex --version` / `--help` | Print version or CLI usage |
 

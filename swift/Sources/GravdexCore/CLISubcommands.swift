@@ -27,7 +27,7 @@ public enum CLISubcommands {
 
     /// Returns exit code if handled as a CLI subcommand; returns nil to launch GUI App.
     public static func handleIfNeeded(args: [String]) -> Int32? {
-        let help = "Gravdex [--wait JOB_ID --conversation-id ID --binding-id ID [--timeout SEC] | --hook-no-poll | --hook-sync | --doctor | --mcp-stdio | --restart-codex | --version | --help]"
+        let help = "Gravdex [--wait JOB_ID --conversation-id ID --binding-id ID [--timeout SEC] | --hook-no-poll | --hook-sync | --doctor | --mcp-stdio [--inline-cards] | --restart-codex | --version | --help]"
         let flags = Array(args.dropFirst())
         if flags.isEmpty || flags.allSatisfy({ $0.hasPrefix("-psn_") }) {
             return nil
@@ -47,7 +47,8 @@ public enum CLISubcommands {
         case "--hook-no-poll" where flags.count == 1: return runHookNoPoll()
         case "--hook-sync" where flags.count == 1: return runHookSync()
         case "--doctor" where flags.count == 1: return runDoctor()
-        case "--mcp-stdio" where flags.count == 1: return runMCPStdio()
+        case "--mcp-stdio" where flags.count == 1 || flags == ["--mcp-stdio", "--inline-cards"]:
+            return runMCPStdio(inlineCards: flags.count == 2)
         case "--restart-codex" where flags.count == 1:
             guard StdioRelay(engine: .shared).requestRestartPrompt() else {
                 let reason = GravdexL10n.text("无法显示重启确认。请在 Gravdex 连线遇到外部占用时使用此命令，并确认 Codex 桌面端正在运行。",
@@ -443,11 +444,12 @@ public enum CLISubcommands {
         return end == line.endIndex ? line : line[line.startIndex..<end]
     }
 
-    private static func runMCPStdio() -> Int32 {
+    private static func runMCPStdio(inlineCards: Bool) -> Int32 {
         Darwin.signal(SIGPIPE, SIG_IGN)
         let engine = CodexEngine.shared
         let relay = StdioRelay(engine: engine)
         let group = DispatchGroup()
+        let cards = inlineCards ? InlineCards(engine: engine, workers: group) : nil
         let writer = NSLock()
         let slots = DispatchSemaphore(value: 16)
         func emitObject(_ obj: Any) {
@@ -462,8 +464,8 @@ public enum CLISubcommands {
             slots.wait()
             DispatchQueue.global().async(group: group) {
                 defer { slots.signal() }
-                guard let obj = relay.dispatch(line) else { return }
-                emitObject(obj)
+                let result = cards == nil ? relay.dispatch(line) : MCPDispatcher.process(data: line, engine: engine, cards: cards)
+                if let result { emitObject(result) }
             }
         }
         func emitOversizedError() {
@@ -513,6 +515,7 @@ public enum CLISubcommands {
         } else {
             dispatch(tail)
         }
+        cards?.closeViews()
         group.wait()
         engine.shutdown()
         return 0

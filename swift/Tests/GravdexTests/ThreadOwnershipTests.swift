@@ -600,6 +600,169 @@ struct ThreadOwnershipTests {
         #expect(!methods.contains("turn/start"))
     }
 
+    @Test func inlineCardPrecedesAnswerAndOnlyItsWireCanCollectIt() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let owner = engine(dir, "A", binary: try Self.stub(in: dir))
+        defer { owner.shutdown() }
+        let store = owner.bindingStore
+        let a = try connect(owner, "t", dir)
+        let b = try store.upsertBinding(agyId: "b", agyTitle: "B", codexId: "other", codexTitle: "T",
+                                        cwd: dir.path, model: nil, effort: nil)
+        let relay = StdioRelay(engine: owner)
+        try relay.start()
+        defer { relay.stop() }
+        let child = Process(), input = Pipe(), output = Pipe()
+        child.executableURL = try builtCLI()
+        child.arguments = ["--mcp-stdio", "--inline-cards"]
+        child.environment = ["GRAVDEX_CONFIG_DIR": dir.path, "GRAVDEX_BINDINGS_FILE": store.bindingsURL.path,
+                             "CODEX_BIN": "/usr/bin/false", "PATH": "/usr/bin:/bin"]
+        child.standardInput = input
+        child.standardOutput = output
+        try child.run()
+        let hold = dir.appendingPathComponent("hold-t")
+        try Data().write(to: hold)
+        defer {
+            try? FileManager.default.removeItem(at: hold)
+            try? input.fileHandleForWriting.close()
+            if child.isRunning { child.terminate() }
+            child.waitUntilExit()
+        }
+        var sequence = 0
+        func rpc(_ method: String, _ params: [String: Any]) throws -> [String: Any] {
+            sequence += 1
+            var line = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "method": method, "id": sequence, "params": params])
+            line.append(10)
+            try input.fileHandleForWriting.write(contentsOf: line)
+            let file = output.fileHandleForReading
+            var descriptor = pollfd(fd: file.fileDescriptor, events: Int16(POLLIN), revents: 0)
+            var data = Data()
+            repeat {
+                try #require(poll(&descriptor, 1, 5000) > 0)
+                let chunk = file.availableData
+                try #require(!chunk.isEmpty)
+                data.append(chunk)
+            } while data.last != 10
+            let reply = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            #expect(reply["id"] as? Int == sequence)
+            return try #require(reply["result"] as? [String: Any])
+        }
+        func call(_ name: String, _ args: [String: Any]) throws -> [String: Any] {
+            try rpc("tools/call", ["name": name, "arguments": args])
+        }
+        let tools = try #require(rpc("tools/list", [:])["tools"] as? [[String: Any]])
+        for tool in tools where WireAccess.turns.contains(tool["name"] as? String ?? "") {
+            #expect(tool["_meta"] != nil)
+            #expect((tool["description"] as? String)?.contains("codex_wait_task") == true)
+        }
+        let prompt = "one\n<hello> & 你好"
+        let args = try routedArguments(store, a, "codex_ask", ["prompt": prompt])
+        var forged = args
+        forged["prompt"] = "tampered"
+        #expect(try call("codex_ask", forged)["isError"] as? Bool == true)
+        let sent = try #require(call("codex_ask", args)["structuredContent"] as? [String: Any])
+        #expect(sent["sent_prompt"] as? String == prompt && sent["text"] == nil)
+        let ticket = try #require(sent["job_id"] as? String)
+        func collect(_ wire: SessionBinding, _ name: String = "codex_wait_task") throws -> [String: Any] {
+            try call(name, routedArguments(store, wire, name, ["job_id": ticket]))
+        }
+        #expect(try collect(b)["isError"] as? Bool == true)
+        #expect(try collect(b, "codex_task_status")["isError"] as? Bool == true)
+        #expect((try collect(a, "codex_task_status")["structuredContent"] as? [String: Any])?["status"] as? String == "running")
+        try FileManager.default.removeItem(at: hold)
+        let received = try #require(collect(a)["structuredContent"] as? [String: Any])
+        #expect(received["text"] as? String == "via owner" && received["sent_prompt"] == nil)
+        #expect(received["reply_to_prompt"] as? String == prompt)
+        #expect(received["effective_sandbox"] as? String == "read-only")
+        #expect(try collect(a)["isError"] as? Bool == true)
+        #expect(store.listMessages(bindingId: a.id).map(\.content) == [prompt, "via owner"])
+        #expect(store.listMessages(bindingId: b.id).isEmpty)
+        try input.fileHandleForWriting.close()
+        child.waitUntilExit()
+        #expect(child.terminationStatus == 0)
+    }
+
+    @Test func cardWaitCanResumeAndConcurrentWaitersReceiveOnlyOneCopy() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let owner = engine(dir, "A", binary: try Self.stub(in: dir))
+        let workers = DispatchGroup(), hold = dir.appendingPathComponent("hold-t")
+        defer {
+            try? FileManager.default.removeItem(at: hold)
+            workers.wait()
+            owner.shutdown()
+        }
+        let wire = try connect(owner, "t", dir)
+        let cards = InlineCards(engine: owner, workers: workers)
+        func request(_ tool: String, _ fields: [String: Any]) throws -> Data {
+            let args = try routedArguments(owner.bindingStore, wire, tool, fields)
+            return try JSONSerialization.data(withJSONObject: ["id": 1, "jsonrpc": "2.0", "method": "tools/call",
+                "params": ["name": tool, "arguments": args] as [String: Any]])
+        }
+        @Sendable func call(_ data: Data) -> [String: Any] {
+            let response = MCPDispatcher.process(data: data, engine: owner, cards: cards) as? [String: Any]
+            return response?["result"] as? [String: Any] ?? [:]
+        }
+        try Data().write(to: hold)
+        let send = try request("codex_run_task", ["prompt": "exact prompt", "sandbox": "read-only"])
+        let receipt = try #require(call(send)["structuredContent"] as? [String: Any])
+        let id = try #require(receipt["job_id"] as? String)
+        let wait = try request("codex_wait_task", ["job_id": id, "max_wait_sec": 1])
+        let timeout = try #require(call(wait)["structuredContent"] as? [String: Any])
+        #expect(timeout["status"] as? String == "running" && timeout["job_id"] as? String == id)
+        #expect(timeout["sent_prompt"] == nil && timeout["reply_to_prompt"] == nil)
+        try FileManager.default.removeItem(at: hold)
+        let winners = DispatchSemaphore(value: 0)
+        DispatchQueue.concurrentPerform(iterations: 2) { _ in
+            let result = call(wait)
+            if result["isError"] as? Bool == false {
+                let data = result["structuredContent"] as? [String: Any]
+                #expect(data?["text"] as? String == "via owner" && data?["reply_to_prompt"] as? String == "exact prompt")
+                winners.signal()
+            } else { #expect(result["structuredContent"] == nil) }
+        }
+        #expect(winners.wait(timeout: .now()) == .success)
+        #expect(winners.wait(timeout: .now()) == .timedOut)
+        let other = try #require(call(send)["structuredContent"] as? [String: Any])
+        let stale = try #require(other["job_id"] as? String)
+        workers.wait()
+        _ = try owner.bindingStore.updateRules(id: wire.id, rules: WireRules(delegationText: "changed"))
+        let refused = try call(request("codex_wait_task", ["job_id": stale]))
+        #expect(refused["isError"] as? Bool == true && refused["structuredContent"] == nil)
+    }
+
+    @Test func nativeBackgroundCardKeepsItsRealJobAndRetiresTheTemporaryView() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let owner = engine(dir, "A", binary: try Self.stub(in: dir))
+        defer { owner.shutdown() }
+        let wire = try connect(owner, "t", dir)
+        let cards = InlineCards(engine: owner, workers: DispatchGroup())
+        func call(_ tool: String, _ fields: [String: Any]) throws -> [String: Any] {
+            let args = try routedArguments(owner.bindingStore, wire, tool, fields)
+            let params: [String: Any] = ["name": tool, "arguments": args]
+            let envelope = MCPDispatcher.handleMessage(engine: owner, message: ["id": 1, "jsonrpc": "2.0",
+                "method": "tools/call", "params": params], cards: cards).response
+            return try #require(envelope?["result"] as? [String: Any])
+        }
+        let start = try call("codex_start_task", ["prompt": "async message", "sandbox": "read-only"])
+        let receipt = try #require(start["structuredContent"] as? [String: Any])
+        let id = try #require(receipt["job_id"] as? String)
+        #expect(!id.hasPrefix("card-") && receipt["sent_prompt"] as? String == "async message")
+        #expect(receipt["wait_command"] != nil)
+        let result = try call("codex_wait_task", ["job_id": id, "max_wait_sec": 5])
+        let pair = try #require(result["structuredContent"] as? [String: Any])
+        #expect(pair["reply_to_prompt"] as? String == "async message")
+        #expect((pair["result"] as? [String: Any])?["text"] as? String == "via owner")
+        let view = try #require(receipt["receipt_view"] as? String)
+        let retired = try cards.call(message: [:], name: "gravdex_receipt_view", args: ["view": view])
+        #expect(retired["structuredContent"] as? [String: Bool] == ["retired": true])
+        #expect(throws: Error.self) { try cards.call(message: [:], name: "gravdex_receipt_view", args: ["job_id": id]) }
+        let helper = try #require(InlineCards.tools.first { $0["name"] as? String == "gravdex_receipt_view" })
+        let meta = try #require(helper["_meta"] as? [String: Any])
+        #expect((meta["ui"] as? [String: [String]])?["visibility"] == ["app"])
+    }
+
     @Test func stdioChildUsesDesktopOwnerExactlyOnce() throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

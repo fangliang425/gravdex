@@ -107,16 +107,18 @@ final class StdioRelay {
         }
     }
 
-    func dispatch(_ data: Data) -> Any? {
+    func dispatch(_ data: Data, submitted: (() -> Void)? = nil) -> Any? {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         defer { if fd >= 0 { close(fd) } }
         guard fd >= 0, RelaySocket.address(path, { connect(fd, $0, $1) }) == 0 else {
+            submitted?()
             return MCPDispatcher.process(data: data, engine: engine)
         }
         do {
             guard RelaySocket.verified(fd) else { throw POSIXError(.EACCES) }
             try GravdexPaths.writeAll(data, to: fd)
             shutdown(fd, SHUT_WR)
+            submitted?()
             let bytes = try Self.read(fd, maximum: 128 * 1_048_576)
             let reply = try JSONSerialization.jsonObject(with: bytes, options: .fragmentsAllowed)
             return reply is NSNull ? nil : reply

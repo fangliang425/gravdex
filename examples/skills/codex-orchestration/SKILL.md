@@ -46,6 +46,7 @@ Codex 可以直接读取 `cwd` 下的代码文件，因此 `prompt` 应简洁结
 ## 4. 零轮询阻塞等待与串行安全闭环
 
 1. **零轮询异步等待（强制）**：
+   - 收到发送回执后，立即用回执里的 `job_id` 调用 `codex_wait_task` 获取最终原文。等待超时只续等同一编号，不重复发送。
    - 用 `codex_wait_task` 接收本连线的后台任务结果。若需要转入后台等待，原样运行 `codex_start_task` 返回的 `wait_command`，完成后调用一次 `codex_task_status` 展示回复卡片。禁止用 `schedule` 轮询。
 2. **默认拒绝与串行写入安全**：
    - 在 `codex_run_task` / `codex_start_task` 对目标 `cwd` 执行 `workspace-write` 期间，Antigravity **不得同时修改同一工作区文件**。

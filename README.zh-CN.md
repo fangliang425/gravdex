@@ -115,7 +115,8 @@ flowchart LR
 
     CODEX["本机 OpenAI 官方 Codex<br/>codex app-server --stdio<br/>（官方进程直连，零中转代理）"]
 
-    ORCH <-->|"Streamable HTTP MCP"| MCP
+    ORCH <-->|"MCP stdio"| CARDS["Gravdex --mcp-stdio --inline-cards"]
+    CARDS <-->|"Unix socket"| CORE
     HOOK -->|"PreToolUse 自动连线 / 默认拒绝"| CORE
     WAIT -.->|"kqueue EVFILT_VNODE (&lt;2ms)"| CORE
     UI <--> CORE
@@ -188,14 +189,20 @@ open /Applications/Gravdex.app
 {
   "mcpServers": {
     "codex": {
-      "serverUrl": "http://127.0.0.1:18923/mcp",
-      "enabled": true
+      "command": "/Applications/Gravdex.app/Contents/MacOS/Gravdex",
+      "args": ["--mcp-stdio", "--inline-cards"],
+      "timeoutSeconds": 1800,
+      "enabled": true,
+      "tools": {
+        "codex_ask": { "eager": true },
+        "codex_wait_task": { "eager": true }
+      }
     }
   }
 }
 ```
 
-> **Stdio 传输**：如果你的 MCP 客户端暂不支持 Streamable HTTP，可将命令指向 `"/Applications/Gravdex.app/Contents/MacOS/Gravdex"` 并传入参数 `["--mcp-stdio"]`。
+升级时只调整 `codex` 服务，删除它的 `serverUrl`，合并已有工具设置并保留原来的审批权限。普通 HTTP 和不带 `--inline-cards` 的 stdio 保留同步返回方式。
 
 ### 4. 配置必需的生命周期 Hook 和可选的编排规则
 
@@ -222,11 +229,15 @@ open /Applications/Gravdex.app
 
 用 [hooks.json](./examples/hooks.json) 配置 `SessionStart`、`PreInvocation` 和 `PreToolUse`。每次模型调用前，按 Antigravity 提供的 `conversationId` 和项目匹配连线，只注入本会话的新规则。工具调用前检查规则版本并签名，MCP 再核对签名、工具参数、双方 ID 和任务归属。缺少 ID、身份冲突、暂停或中途换线时拒绝调用。HTTP 和 stdio 共用这些检查。旧的无身份等待命令和全局消息记录不再使用。
 
-### 在 Antigravity 里看 Codex 回复
+### 在 Antigravity 聊天页看双方原文
 
-支持 [MCP Apps](https://antigravity.google/docs/mcp-apps/) 的 Antigravity App 2.34.0 及以上版本，可以在当前对话中显示 `codex_ask`、`codex_run_task`、`codex_wait_task` 和 `codex_task_status` 的回复卡片。卡片只渲染本次工具结果。后台任务用等待工具接回结果，或在 `wait_command` 完成后调用一次状态工具。不要定时轮询。CLI 和 IDE 通过文本工具结果接收回复。
+支持 [MCP Apps](https://antigravity.google/docs/mcp-apps/) 的 Antigravity 桌面端在发出问题时显示紫色提问卡。收到回复后，最终结果一起显示提问和绿色的 Codex 原文卡。即使 Antigravity 把先前的操作折叠到「Worked for」，仍能看到这一轮问答。长文可在卡片内滚动。
 
-**升级后只有折叠的工具记录，看不到「Codex 原文」？** Antigravity 可能还在使用升级前加载的工具定义。使用上面的 HTTP 配置时，按以下步骤刷新。
+`codex_ask` 和 `codex_run_task` 每次只向 Codex 发一次请求。Antigravity 拿到发送回执后，自动用同一个 `job_id` 调用 `codex_wait_task`。只有同一条有效连线能取回原文。若等待超时，继续等待同一编号。不要重新发送。`codex_start_task` 保留后台任务编号和等待命令。额外的 `gravdex_receipt_view` 仅供卡片判断是否收起临时提问，只返回布尔值，不能读取对话。
+
+回执由当前 MCP 进程保管。请在所有回复收完后再刷新工具。若中途重启或停止等待，先在 Gravdex 查看该连线的任务和记录。旧消息不会自动补卡。CLI 和 IDE 仍可读取文本结果。
+
+**升级后怎样刷新工具**
 
 1. 确认新版 Gravdex 已在运行，等所有连线的 Codex 调用结束。
 2. 在 Antigravity 打开 **Plugins → Installed → MCP Servers**，点击 **codex** 这一行的 **⋮ → Restart**。这会让 Antigravity 重新读取工具定义。保留原有连线，无需退出 Codex。
@@ -249,6 +260,7 @@ Gravdex 无法代替 Codex 在空闲的 Antigravity 会话中主动发言。断�
 | `GravdexHook` 和 `Gravdex --hook-sync` | 前者处理每轮规则和调用校验，后者在会话启动时同步列表 |
 | `Gravdex --hook-no-poll` | Antigravity `PreToolUse` 护栏，物理拦截针对 Codex 任务的 `schedule` 轮询 |
 | `Gravdex --doctor` | 检查本机 Codex 二进制、认证模式、配置目录与常驻服务健康状态 |
+| `Gravdex --mcp-stdio --inline-cards` | Antigravity 双卡片模式 |
 | `Gravdex --mcp-stdio` | 可选的 MCP JSON-RPC 2.0 Stdio 模式 |
 | `Gravdex --version` / `--help` | 输出当前版本号或命令行帮助 |
 
