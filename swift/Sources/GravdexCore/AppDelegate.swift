@@ -67,6 +67,8 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     private var lastBindError: String?
     private var icons: [Int: NSImage] = [:]
     private var lastIcon: Int?
+    private var lastQuotaColumns: [StatusBarQuotaColumn]?
+    private var cachedQuotaImage: NSImage?
     private var bindRetryTimer: Timer?
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
@@ -310,24 +312,38 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         let active = vm.foregroundJob
         let isRunning = active != nil
         let offline = !vm.runtime.mcpListening
-        let key = offline ? 2 : (isRunning ? 1 : 0)
-        if lastIcon != key {
-            if icons[key] == nil { icons[key] = makeGravdexStatusIcon(running: isRunning, offline: offline) }
-            btn.image = icons[key]
-            lastIcon = key
-        }
         let summary = QuotaPresentation.statusBarSummary(codex: vm.quota, agy: vm.agyQuota, lang: vm.language)
-        let title: String
-        if offline {
-            title = GravdexL10n.text(" 端口占用", " Port Busy", lang: vm.language)
-        } else if let active {
-            let sec = max(0, active.elapsed_ms) / 1000
-            let m = sec / 60, s = sec % 60
-            title = m > 0 ? (s < 10 ? " \(m)m0\(s)s" : " \(m)m\(s)s") : " \(s)s"
+
+        if !offline && !isRunning && !summary.columns.isEmpty {
+            if lastQuotaColumns != summary.columns || lastIcon != 3 {
+                let img = StatusBarQuotaRenderer.makeImage(columns: summary.columns)
+                cachedQuotaImage = img
+                lastQuotaColumns = summary.columns
+                lastIcon = 3
+                btn.image = img
+                btn.imagePosition = .imageOnly
+            }
+            if !btn.title.isEmpty { btn.title = "" }
         } else {
-            title = summary.title
+            let key = offline ? 2 : (isRunning ? 1 : 0)
+            if lastIcon != key {
+                if icons[key] == nil { icons[key] = makeGravdexStatusIcon(running: isRunning, offline: offline) }
+                btn.image = icons[key]
+                btn.imagePosition = .imageLeading
+                lastIcon = key
+            }
+            let title: String
+            if offline {
+                title = GravdexL10n.text(" 端口占用", " Port Busy", lang: vm.language)
+            } else if let active {
+                let sec = max(0, active.elapsed_ms) / 1000
+                let m = sec / 60, s = sec % 60
+                title = m > 0 ? (s < 10 ? " \(m)m0\(s)s" : " \(m)m\(s)s") : " \(s)s"
+            } else {
+                title = ""
+            }
+            if btn.title != title { btn.title = title }
         }
-        if btn.title != title { btn.title = title }
         if btn.toolTip != summary.tooltip { btn.toolTip = summary.tooltip }
     }
 

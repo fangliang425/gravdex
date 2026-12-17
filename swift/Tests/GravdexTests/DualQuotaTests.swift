@@ -588,13 +588,13 @@ import Testing
         #expect(QuotaRefreshPolicy.shouldRefreshCodex(missing))
     }
 
-    @Test func statusBarDualQuotaSummary() {
+    @Test func statusBarDualQuotaSummaryAndRenderer() throws {
         let now = Date().timeIntervalSince1970
         let agy = AgyQuotaPayload(
             available: true, mode: "agy_cli", summary: nil,
             groups: [
                 AgyQuotaGroup(id: "g", name: "Gemini Models", description: nil, buckets: [
-                    AgyQuotaBucket(id: "g5", name: "5h", window: "5h", remaining_percent: 99, used_percent: 1, window_minutes: 300, resets_at: now + 3600, detail: nil),
+                    AgyQuotaBucket(id: "g5", name: "5h", window: "5h", remaining_percent: 95, used_percent: 5, window_minutes: 300, resets_at: now + 3600, detail: nil),
                     AgyQuotaBucket(id: "gw", name: "7d", window: "weekly", remaining_percent: 33, used_percent: 67, window_minutes: 10080, resets_at: now + 86400, detail: nil),
                 ])
             ],
@@ -602,19 +602,94 @@ import Testing
         )
         let codex = QuotaPayload(
             available: true, mode: "chatgpt_official", plan_type: "pro",
-            primary: QuotaWindow(used_percent: 15, remaining_percent: 85, window_minutes: 300, resets_at: now + 7200),
-            secondary: QuotaWindow(used_percent: 40, remaining_percent: 60, window_minutes: 10080, resets_at: now + 200000),
+            primary: QuotaWindow(used_percent: 40, remaining_percent: 60, window_minutes: 300, resets_at: now + 7200),
+            secondary: QuotaWindow(used_percent: 34, remaining_percent: 66, window_minutes: 10080, resets_at: now + 200000),
             reset_credits_available: 0, fetched_at: now, reason: nil
         )
         let both = QuotaPresentation.statusBarSummary(codex: codex, agy: agy, lang: .zh)
-        #expect(both.title == " A99% · C85%")
+        #expect(both.columns == [
+            StatusBarQuotaColumn(group: 0, header: "AGY 5H", remainingPercent: 95),
+            StatusBarQuotaColumn(group: 0, header: "AGY 7D", remainingPercent: 33),
+            StatusBarQuotaColumn(group: 1, header: "CODEX", remainingPercent: 60),
+        ])
         #expect(both.tooltip.contains("Antigravity") && both.tooltip.contains("Codex (PRO)"))
 
+        // Healthy columns produce a native macOS template image; low-quota warning switches to semantic color.
+        let healthyImg = try #require(StatusBarQuotaRenderer.makeImage(columns: both.columns))
+        #expect(healthyImg.isTemplate)
+        #expect(healthyImg.size.height == 22 && healthyImg.size.width > 95 && healthyImg.size.width < 160)
+
+        let warnCols = [
+            StatusBarQuotaColumn(group: 0, header: "AGY 5H", remainingPercent: 95),
+            StatusBarQuotaColumn(group: 0, header: "AGY 7D", remainingPercent: 22),
+            StatusBarQuotaColumn(group: 1, header: "CODEX", remainingPercent: 8),
+        ]
+        let warnImg = try #require(StatusBarQuotaRenderer.makeImage(columns: warnCols))
+        #expect(!warnImg.isTemplate)
+
         let codexOnly = QuotaPresentation.statusBarSummary(codex: codex, agy: nil, lang: .en)
-        #expect(codexOnly.title == " 85%")
+        #expect(codexOnly.columns == [
+            StatusBarQuotaColumn(group: 1, header: "CODEX 5H", remainingPercent: 60),
+            StatusBarQuotaColumn(group: 1, header: "CODEX 7D", remainingPercent: 66),
+        ])
 
         let agyOnly = QuotaPresentation.statusBarSummary(codex: nil, agy: agy, lang: .en)
-        #expect(agyOnly.title == " A99%")
+        #expect(agyOnly.columns == [
+            StatusBarQuotaColumn(group: 0, header: "AGY 5H", remainingPercent: 95),
+            StatusBarQuotaColumn(group: 0, header: "AGY 7D", remainingPercent: 33),
+        ])
+
+        #expect(StatusBarQuotaRenderer.makeImage(columns: []) == nil)
+
+        // Optional Retina 2x visual preview dump on realistic Dark & Light macOS menu bar strips.
+        if let dumpDir = ProcessInfo.processInfo.environment["GRAVDEX_RENDER_PREVIEW_DIR"] {
+            let base = URL(fileURLWithPath: dumpDir, isDirectory: true)
+            try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+            func renderStrip(columns: [StatusBarQuotaColumn], dark: Bool, filename: String) throws {
+                let img = try #require(StatusBarQuotaRenderer.makeImage(columns: columns))
+                let scale: CGFloat = 2
+                let stripW = img.size.width + 48
+                let stripH: CGFloat = 28
+                let pxW = Int(stripW * scale), pxH = Int(stripH * scale)
+                let rep = try #require(NSBitmapImageRep(
+                    bitmapDataPlanes: nil, pixelsWide: pxW, pixelsHigh: pxH,
+                    bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                    colorSpaceName: .calibratedRGB, bytesPerRow: 0, bitsPerPixel: 0
+                ))
+                rep.size = NSSize(width: stripW, height: stripH)
+                NSGraphicsContext.saveGraphicsState()
+                let ctx = try #require(NSGraphicsContext(bitmapImageRep: rep))
+                NSGraphicsContext.current = ctx
+                let appearance = try #require(NSAppearance(named: dark ? .darkAqua : .aqua))
+                appearance.performAsCurrentDrawingAppearance {
+                    let bg = dark
+                        ? NSColor(srgbRed: 0.22, green: 0.28, blue: 0.38, alpha: 1.0)
+                        : NSColor(srgbRed: 0.87, green: 0.90, blue: 0.94, alpha: 1.0)
+                    bg.setFill()
+                    NSRect(x: 0, y: 0, width: stripW, height: stripH).fill()
+                    // Draw template images in real menu-bar white/black just as NSStatusBarButton does.
+                    if img.isTemplate {
+                        let tinted = NSImage(size: img.size, flipped: false) { rect in
+                            img.draw(in: rect)
+                            (dark ? NSColor.white : NSColor.black).set()
+                            rect.fill(using: .sourceAtop)
+                            return true
+                        }
+                        tinted.draw(in: NSRect(x: 24, y: (stripH - img.size.height) * 0.5, width: img.size.width, height: img.size.height))
+                    } else {
+                        img.draw(in: NSRect(x: 24, y: (stripH - img.size.height) * 0.5, width: img.size.width, height: img.size.height))
+                    }
+                }
+                NSGraphicsContext.restoreGraphicsState()
+                if let png = rep.representation(using: .png, properties: [:]) {
+                    try png.write(to: base.appendingPathComponent(filename))
+                }
+            }
+            try renderStrip(columns: both.columns, dark: true, filename: "menubar-healthy-dark.png")
+            try renderStrip(columns: both.columns, dark: false, filename: "menubar-healthy-light.png")
+            try renderStrip(columns: warnCols, dark: true, filename: "menubar-alert-dark.png")
+            try renderStrip(columns: warnCols, dark: false, filename: "menubar-alert-light.png")
+        }
     }
 
     @MainActor @Test func dualQuotaViewsRenderCleanlyInDarkAndLight() throws {

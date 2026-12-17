@@ -114,22 +114,48 @@ enum QuotaPresentation {
         )
     }
 
-    static func statusBarSummary(codex: QuotaPayload?, agy: AgyQuotaPayload?, lang: AppLanguage) -> (title: String, tooltip: String) {
-        let agyRem = agy?.primaryRemainingPercent
-        let codexRem = codex?.available == true
-            ? (codex?.primary?.remaining_percent ?? codex?.secondary?.remaining_percent).map { max(0, min(100, $0)) }
-            : nil
-
-        let title: String
-        if let a = agyRem, let c = codexRem {
-            title = " A\(a)% · C\(c)%"
-        } else if let c = codexRem {
-            title = " \(c)%"
-        } else if let a = agyRem {
-            title = " A\(a)%"
-        } else {
-            title = ""
+    static func statusBarColumns(codex: QuotaPayload?, agy: AgyQuotaPayload?) -> [StatusBarQuotaColumn] {
+        var cols: [StatusBarQuotaColumn] = []
+        if let agy, agy.available, let primary = agy.primaryGroup {
+            if let short = primary.shortBucket {
+                cols.append(StatusBarQuotaColumn(
+                    group: 0,
+                    header: "AGY 5H",
+                    remainingPercent: max(0, min(100, short.remaining_percent))
+                ))
+            }
+            if let week = primary.weeklyBucket {
+                cols.append(StatusBarQuotaColumn(
+                    group: 0,
+                    header: "AGY 7D",
+                    remainingPercent: max(0, min(100, week.remaining_percent))
+                ))
+            }
+            if cols.isEmpty, let first = primary.buckets.first {
+                cols.append(StatusBarQuotaColumn(
+                    group: 0,
+                    header: "AGY",
+                    remainingPercent: max(0, min(100, first.remaining_percent))
+                ))
+            }
         }
+        if let codex, codex.available {
+            let primaryRem = codex.primary.map { max(0, min(100, $0.remaining_percent)) }
+            let secondaryRem = codex.secondary.map { max(0, min(100, $0.remaining_percent)) }
+            if cols.isEmpty, let p = primaryRem, let s = secondaryRem {
+                let pTag = (codex.primary?.window_minutes ?? 300) >= 1440 ? "CODEX 7D" : "CODEX 5H"
+                let sTag = (codex.secondary?.window_minutes ?? 10080) >= 1440 ? "CODEX 7D" : "CODEX 5H"
+                cols.append(StatusBarQuotaColumn(group: 1, header: pTag, remainingPercent: p))
+                cols.append(StatusBarQuotaColumn(group: 1, header: sTag, remainingPercent: s))
+            } else if let rem = primaryRem ?? secondaryRem {
+                cols.append(StatusBarQuotaColumn(group: 1, header: "CODEX", remainingPercent: rem))
+            }
+        }
+        return cols
+    }
+
+    static func statusBarSummary(codex: QuotaPayload?, agy: AgyQuotaPayload?, lang: AppLanguage) -> (columns: [StatusBarQuotaColumn], tooltip: String) {
+        let columns = statusBarColumns(codex: codex, agy: agy)
 
         var lines: [String] = []
         if let agy, agy.available {
@@ -165,7 +191,150 @@ enum QuotaPresentation {
         let tip = lines.isEmpty
             ? GravdexL10n.text("Gravdex · 双引擎配额自动同步", "Gravdex · Dual-Engine Auto Quota Sync", lang: lang)
             : lines.joined(separator: "\n")
-        return (title, tip)
+        return (columns, tip)
+    }
+}
+
+// MARK: - Swiss-Style Dual-Row macOS Menu Bar Renderer
+
+struct StatusBarQuotaColumn: Equatable {
+    let group: Int // 0 = Antigravity, 1 = Codex
+    let header: String
+    let remainingPercent: Int
+
+    var isCritical: Bool { remainingPercent <= 10 }
+    var isWarning: Bool { remainingPercent > 10 && remainingPercent <= 30 }
+}
+
+enum StatusBarQuotaRenderer {
+    static let barHeight: CGFloat = 22
+
+    static func makeImage(columns: [StatusBarQuotaColumn]) -> NSImage? {
+        guard !columns.isEmpty else { return nil }
+        let hasAlertColor = columns.contains { $0.isWarning || $0.isCritical }
+
+        let headerFont = NSFont.systemFont(ofSize: 6.8, weight: .semibold)
+        let digitFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        let pctFont = NSFont.systemFont(ofSize: 7.8, weight: .medium)
+        let headerKern: CGFloat = 0.45
+
+        let outerPad: CGFloat = 3
+        let intraGap: CGFloat = 10
+        let dividerGap: CGFloat = 8
+        let dividerWidth: CGFloat = 1
+
+        struct LayoutSlot {
+            let column: StatusBarQuotaColumn
+            let x: CGFloat
+            let width: CGFloat
+            let dividerBeforeX: CGFloat?
+        }
+
+        func measureHeader(_ text: String) -> CGSize {
+            let s = NSAttributedString(string: text, attributes: [.font: headerFont, .kern: headerKern])
+            return s.size()
+        }
+
+        func measureValue(_ percent: Int) -> CGSize {
+            let s = NSMutableAttributedString(string: "\(percent)", attributes: [.font: digitFont])
+            s.append(NSAttributedString(string: "%", attributes: [.font: pctFont, .kern: 0.2]))
+            return s.size()
+        }
+
+        var slots: [LayoutSlot] = []
+        slots.reserveCapacity(columns.count)
+        var cursor = outerPad
+        var prevGroup: Int?
+        for col in columns {
+            var divX: CGFloat?
+            if let prev = prevGroup {
+                if prev != col.group {
+                    cursor += dividerGap
+                    divX = cursor
+                    cursor += dividerWidth + dividerGap
+                } else {
+                    cursor += intraGap
+                }
+            }
+            let hSize = measureHeader(col.header)
+            let vSize = measureValue(col.remainingPercent)
+            let w = ceil(max(hSize.width, vSize.width))
+            slots.append(LayoutSlot(column: col, x: cursor, width: w, dividerBeforeX: divX))
+            cursor += w
+            prevGroup = col.group
+        }
+        let totalWidth = ceil(cursor + outerPad)
+        let size = NSSize(width: totalWidth, height: barHeight)
+
+        let image = NSImage(size: size, flipped: true) { _ in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            ctx.setAllowsAntialiasing(true)
+            ctx.setShouldSmoothFonts(true)
+
+            let match = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .vibrantDark, .aqua, .vibrantLight])
+            let isDark = match == .darkAqua || match == .vibrantDark
+            let primaryColor: NSColor = hasAlertColor
+                ? (isDark ? NSColor(srgbRed: 0.96, green: 0.97, blue: 0.99, alpha: 1.0)
+                          : NSColor(srgbRed: 0.08, green: 0.10, blue: 0.14, alpha: 1.0))
+                : NSColor.labelColor
+            let headerColor = primaryColor.withAlphaComponent(isDark ? 0.62 : 0.56)
+            let dividerColor = primaryColor.withAlphaComponent(isDark ? 0.26 : 0.22)
+            let warnColor = isDark
+                ? NSColor(srgbRed: 0.985, green: 0.745, blue: 0.140, alpha: 1.0)
+                : NSColor(srgbRed: 0.706, green: 0.325, blue: 0.035, alpha: 1.0)
+            let critColor = isDark
+                ? NSColor(srgbRed: 1.000, green: 0.445, blue: 0.445, alpha: 1.0)
+                : NSColor(srgbRed: 0.780, green: 0.133, blue: 0.133, alpha: 1.0)
+
+            for slot in slots {
+                if let divX = slot.dividerBeforeX {
+                    ctx.setFillColor(dividerColor.cgColor)
+                    let divRect = CGRect(x: divX, y: 4.5, width: dividerWidth, height: barHeight - 9.0)
+                    ctx.addPath(CGPath(roundedRect: divRect, cornerWidth: 0.5, cornerHeight: 0.5, transform: nil))
+                    ctx.fillPath()
+                }
+
+                let headerAttr = NSAttributedString(
+                    string: slot.column.header,
+                    attributes: [
+                        .font: headerFont,
+                        .foregroundColor: headerColor,
+                        .kern: headerKern,
+                    ]
+                )
+                let hSize = headerAttr.size()
+                let hx = slot.x + (slot.width - hSize.width) * 0.5
+                headerAttr.draw(at: NSPoint(x: hx, y: 1.5))
+
+                let valColor: NSColor
+                if slot.column.isCritical {
+                    valColor = critColor
+                } else if slot.column.isWarning {
+                    valColor = warnColor
+                } else {
+                    valColor = primaryColor
+                }
+                let valAttr = NSMutableAttributedString(
+                    string: "\(slot.column.remainingPercent)",
+                    attributes: [.font: digitFont, .foregroundColor: valColor]
+                )
+                valAttr.append(NSAttributedString(
+                    string: "%",
+                    attributes: [
+                        .font: pctFont,
+                        .foregroundColor: valColor.withAlphaComponent(0.76),
+                        .kern: 0.2,
+                    ]
+                ))
+                let vSize = valAttr.size()
+                let vx = slot.x + (slot.width - vSize.width) * 0.5
+                valAttr.draw(at: NSPoint(x: vx, y: 8.8))
+            }
+            return true
+        }
+        // Use native macOS template vibrancy whenever all quotas are healthy; switch to adaptive semantic color only on warnings.
+        image.isTemplate = !hasAlertColor
+        return image
     }
 }
 
