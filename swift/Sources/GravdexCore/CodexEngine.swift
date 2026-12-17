@@ -98,6 +98,7 @@ final class CodexEngine: @unchecked Sendable {
     let telemetryStore: TelemetryStore
     let bindingStore: BindingStore
     let codexCatalog: CodexCatalog
+    let agyQuotaService: AgyQuotaService
     private let configURL: URL
     private let quotaURL: URL
     private let binaryLookup: () -> String?
@@ -146,6 +147,12 @@ final class CodexEngine: @unchecked Sendable {
     private var planType: String?
     private var quotaCache: (fetchedMono: TimeInterval, payload: QuotaPayload)?
     private var quotaRefreshing: DispatchGroup?
+    private var codexQuotaLastAttemptMono: TimeInterval?
+    private var codexQuotaLastSuccessMono: TimeInterval?
+    private var codexQuotaConsecutiveFailures: Int = 0
+    private var codexQuotaMissingBinary: Bool = false
+    private var codexLastActivityMono: TimeInterval?
+    private var codexQuotaFromPush: Bool = false
     private let diskModelLock = NSLock()
     private let diskModelURL: URL
     private var diskModelCache: (files: ProjectDirectorySnapshot, stamp: FileStamp, options: [CodexModelOption])?
@@ -160,7 +167,9 @@ final class CodexEngine: @unchecked Sendable {
          bindingStore: BindingStore = BindingStore(), quotaURL: URL = GravdexPaths.quotaCacheFile,
          configURL: URL = GravdexPaths.codexConfigToml,
          codexCatalog: CodexCatalog? = nil,
-         binaryLookup: @escaping () -> String? = CodexDiscovery.findCodexBinary) {
+         binaryLookup: @escaping () -> String? = CodexDiscovery.findCodexBinary,
+         agyQuotaURL: URL? = nil,
+         agyBinaryLookup: @escaping () -> String? = AgyDiscovery.findAgyBinary) {
         self.configURL = configURL
         let codexHome = configURL.deletingLastPathComponent()
         self.codexCatalog = codexCatalog ?? CodexCatalog(codexHome: codexHome)
@@ -172,6 +181,11 @@ final class CodexEngine: @unchecked Sendable {
         jobStore.bindings = bindingStore
         telemetryStore.bindings = bindingStore
         self.quotaURL = quotaURL
+        let resolvedAgyURL = agyQuotaURL ?? (quotaURL == GravdexPaths.quotaCacheFile
+            ? GravdexPaths.agyQuotaCacheFile
+            : quotaURL.deletingLastPathComponent().appendingPathComponent("agy-quota-cache.json"))
+        self.agyQuotaService = AgyQuotaService(cacheURL: resolvedAgyURL, binaryLookup: agyBinaryLookup)
+        self.agyQuotaService.onUpdated = { [weak self] in self?.notifyUI() }
         loadQuotaDiskCache()
         recordDiag(source: "mcp", level: "info", message: "Gravdex v\(GravdexMeta.version) pure Swift engine initialized (pid=\(getpid()))")
     }
@@ -542,6 +556,12 @@ final class CodexEngine: @unchecked Sendable {
             }
             return
         }
+        if let method = obj["method"] as? String,
+           method == "account/rateLimits/updated",
+           let params = obj["params"] as? [String: Any] {
+            handleRateLimitsNotification(params, process: process)
+            return
+        }
         if let params = obj["params"] as? [String: Any],
            let tid = params["threadId"] as? String {
             stateLock.lock()
@@ -641,6 +661,7 @@ final class CodexEngine: @unchecked Sendable {
         for s in allSems { s.signal() }
         for w in startupWaiters { w.sem.signal() }
         if let sp = startupProc, sp.isRunning { sp.terminate() }
+        agyQuotaService.shutdown()
 
         lifecycleLock.lock()
         terminateProcLocked()
@@ -794,7 +815,10 @@ final class CodexEngine: @unchecked Sendable {
               let q = try? JSONDecoder().decode(QuotaPayload.self, from: data),
               q.available else { return }
         let age = max(0.0, Date().timeIntervalSince1970 - (q.fetched_at ?? 0))
-        quotaCache = (ProcessInfo.processInfo.systemUptime - age, q)
+        let mono = QuotaClock.now() - age
+        quotaCache = (mono, q)
+        codexQuotaLastSuccessMono = mono
+        codexQuotaLastAttemptMono = mono
     }
 
     func getCachedQuota() -> QuotaPayload? {
@@ -803,9 +827,156 @@ final class CodexEngine: @unchecked Sendable {
         return quotaCache?.payload
     }
 
+    func getCachedAgyQuota() -> AgyQuotaPayload? {
+        agyQuotaService.getCachedQuota()
+    }
+
+    func isQuotaSyncing() -> Bool {
+        stateLock.withLock { quotaRefreshing != nil } || agyQuotaService.isRefreshing()
+    }
+
+    func isCodexQuotaLivePush() -> Bool {
+        stateLock.withLock { codexQuotaFromPush }
+    }
+
+    static func parseQuotaWindow(_ raw: Any?) -> QuotaWindow? {
+        guard let d = raw as? [String: Any] else { return nil }
+        let used: Int
+        if let i = d["usedPercent"] as? Int {
+            used = max(0, min(100, i))
+        } else if let dbl = d["usedPercent"] as? Double, dbl.isFinite {
+            used = Int(round(max(0.0, min(100.0, dbl))))
+        } else {
+            return nil
+        }
+        let mins: Int
+        if let i = d["windowDurationMins"] as? Int {
+            mins = max(0, i)
+        } else if let dbl = d["windowDurationMins"] as? Double, dbl.isFinite {
+            mins = Int(max(0.0, min(Double(Int.max / 2), dbl)))
+        } else {
+            mins = 0
+        }
+        let resets: Double?
+        if let dbl = d["resetsAt"] as? Double, dbl.isFinite, dbl > 86400 {
+            resets = dbl
+        } else if let i = d["resetsAt"] as? Int, i > 86400 {
+            resets = Double(i)
+        } else {
+            resets = nil
+        }
+        return QuotaWindow(
+            used_percent: used,
+            remaining_percent: max(0, min(100, 100 - used)),
+            window_minutes: mins,
+            resets_at: resets
+        )
+    }
+
+    /// Merges a sparse `account/rateLimits/updated` server notification into the latest cached snapshot.
+    private func handleRateLimitsNotification(_ params: [String: Any], process: Process) {
+        guard let rl = params["rateLimits"] as? [String: Any] else { return }
+        let limitId = (rl["limitId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // Reject specialized non-primary alias buckets unconditionally so they never poison primary quota.
+        guard limitId == nil || limitId == "" || limitId == "codex" else { return }
+        let pWin = Self.parseQuotaWindow(rl["primary"])
+        let sWin = Self.parseQuotaWindow(rl["secondary"])
+        let pushedPlan = (rl["planType"] as? String)?.nonempty
+        guard pWin != nil || sWin != nil || pushedPlan != nil else { return }
+
+        let nowEpoch = Date().timeIntervalSince1970
+        let nowMono = QuotaClock.now()
+        let merged: QuotaPayload? = stateLock.withLock {
+            guard proc === process else { return nil }
+            let previous = quotaCache?.payload
+            let primary = pWin ?? previous?.primary
+            let secondary = sWin ?? previous?.secondary
+            guard primary != nil || secondary != nil else { return nil }
+            let nextPlan = pushedPlan ?? previous?.plan_type ?? planType
+            if let pushedPlan { planType = pushedPlan }
+            let updated = QuotaPayload(
+                available: true,
+                mode: "chatgpt_official",
+                plan_type: nextPlan,
+                primary: primary,
+                secondary: secondary,
+                reset_credits_available: previous?.reset_credits_available ?? 0,
+                fetched_at: nowEpoch,
+                reason: nil
+            )
+            quotaCache = (nowMono, updated)
+            codexQuotaLastSuccessMono = nowMono
+            codexQuotaLastAttemptMono = nowMono
+            codexQuotaConsecutiveFailures = 0
+            codexQuotaMissingBinary = false
+            codexQuotaFromPush = true
+            return updated
+        }
+        guard let merged else { return }
+        let targetURL = quotaURL
+        quotaQueue.async {
+            try? GravdexPaths.atomicWriteJSON(merged, to: targetURL)
+        }
+        notifyUI()
+    }
+
+    /// Non-blocking adaptive auto-refresh check for Codex official quota.
+    @discardableResult
+    func refreshCodexQuotaIfNeeded(isVisible: Bool, lowPowerMode: Bool) -> Bool {
+        let nowMono = QuotaClock.now()
+        let nowEpoch = Date().timeIntervalSince1970
+        let group: DispatchGroup? = stateLock.withLock {
+            guard !shuttingDown, quotaRefreshing == nil else { return nil }
+            let cachedPayload = quotaCache?.payload
+            var resets: [Double] = []
+            if let r = cachedPayload?.primary?.resets_at { resets.append(r) }
+            if let r = cachedPayload?.secondary?.resets_at { resets.append(r) }
+            let hadActivity: Bool
+            if let act = codexLastActivityMono {
+                hadActivity = act > (codexQuotaLastSuccessMono ?? -Double.infinity) + 2.0
+            } else {
+                hadActivity = false
+            }
+            let ctx = QuotaRefreshPolicy.Context(
+                nowMono: nowMono,
+                nowEpoch: nowEpoch,
+                isVisible: isVisible,
+                lowPowerMode: lowPowerMode,
+                lastAttemptMono: codexQuotaLastAttemptMono,
+                lastSuccessMono: codexQuotaLastSuccessMono,
+                lastFetchedEpoch: cachedPayload?.fetched_at,
+                consecutiveFailures: codexQuotaConsecutiveFailures,
+                missingBinary: codexQuotaMissingBinary,
+                resetTimestamps: resets,
+                hadRecentActivity: hadActivity,
+                codexRunning: proc?.isRunning == true && procReady
+            )
+            guard QuotaRefreshPolicy.shouldRefreshCodex(ctx) else { return nil }
+            let next = DispatchGroup()
+            next.enter()
+            quotaRefreshing = next
+            return next
+        }
+        guard let group else { return false }
+        quotaQueue.async { [weak self] in
+            guard let self else {
+                group.leave()
+                return
+            }
+            defer {
+                self.stateLock.withLock {
+                    if self.quotaRefreshing === group { self.quotaRefreshing = nil }
+                }
+                group.leave()
+            }
+            _ = self.fetchQuotaLive(preserveValidOnFailure: true)
+        }
+        return true
+    }
+
     @discardableResult
     func refreshQuota(force: Bool = false) -> QuotaPayload {
-        let now = ProcessInfo.processInfo.systemUptime
+        let now = QuotaClock.now()
         stateLock.lock()
         let cached = quotaCache
         if !force, let cached, now - cached.fetchedMono < (cached.payload.available ? 60 : 10) {
@@ -834,7 +1005,7 @@ final class CodexEngine: @unchecked Sendable {
                 engine.stateLock.withLock { engine.quotaRefreshing = nil }
                 group.leave()
             }
-            return engine.fetchQuotaLive()
+            return engine.fetchQuotaLive(preserveValidOnFailure: !force)
         }
         if !force, let cached {
             quotaQueue.async { [weak self] in
@@ -849,29 +1020,20 @@ final class CodexEngine: @unchecked Sendable {
         return runRefresh(self)
     }
 
-    private func fetchQuotaLive() -> QuotaPayload {
+    private func fetchQuotaLive(preserveValidOnFailure: Bool = false) -> QuotaPayload {
         var payload: QuotaPayload
+        var missingBinary = false
         do {
             try ensureStarted()
             let raw = try sendRequest(method: "account/rateLimits/read", params: [:], timeout: 15.0)
             let rl = (raw["rateLimits"] as? [String: Any]) ?? [:]
             let credits = (raw["rateLimitResetCredits"] as? [String: Any]) ?? [:]
-            func fmtWin(_ w: Any?) -> QuotaWindow? {
-                guard let d = w as? [String: Any] else { return nil }
-                let used = max(0, min(100, (d["usedPercent"] as? Int) ?? 0))
-                return QuotaWindow(
-                    used_percent: used,
-                    remaining_percent: max(0, min(100, 100 - used)),
-                    window_minutes: (d["windowDurationMins"] as? Int) ?? 0,
-                    resets_at: d["resetsAt"] as? Double ?? (d["resetsAt"] as? Int).map(Double.init)
-                )
-            }
-            let pWin = fmtWin(rl["primary"])
-            let sWin = fmtWin(rl["secondary"])
+            let pWin = Self.parseQuotaWindow(rl["primary"])
+            let sWin = Self.parseQuotaWindow(rl["secondary"])
             payload = QuotaPayload(
                 available: (pWin != nil || sWin != nil),
                 mode: "chatgpt_official",
-                plan_type: (rl["planType"] as? String) ?? stateLock.withLock { planType },
+                plan_type: (rl["planType"] as? String)?.nonempty ?? stateLock.withLock { planType },
                 primary: pWin,
                 secondary: sWin,
                 reset_credits_available: (credits["availableCount"] as? Int) ?? 0,
@@ -879,6 +1041,9 @@ final class CodexEngine: @unchecked Sendable {
                 reason: nil
             )
         } catch {
+            if (error as NSError).domain == "GravdexCodex" && (error as NSError).code == 404 {
+                missingBinary = true
+            }
             payload = QuotaPayload(
                 available: false,
                 mode: "unavailable",
@@ -890,16 +1055,33 @@ final class CodexEngine: @unchecked Sendable {
                 reason: error.localizedDescription
             )
         }
-        // Record completion uptime so failure backoff and success TTL cover the full interval.
-        let doneMono = ProcessInfo.processInfo.systemUptime
+        // Record completion monotonic time so failure backoff and success TTL cover the full interval.
+        let doneMono = QuotaClock.now()
+        let finalPayload: QuotaPayload
         stateLock.lock()
-        quotaCache = (doneMono, payload)
+        codexQuotaLastAttemptMono = doneMono
+        codexQuotaMissingBinary = missingBinary
+        if payload.available {
+            codexQuotaLastSuccessMono = doneMono
+            codexQuotaConsecutiveFailures = 0
+            codexQuotaFromPush = false
+            quotaCache = (doneMono, payload)
+            finalPayload = payload
+        } else {
+            codexQuotaConsecutiveFailures += 1
+            if preserveValidOnFailure, let existing = quotaCache, existing.payload.available {
+                finalPayload = existing.payload
+            } else {
+                quotaCache = (doneMono, payload)
+                finalPayload = payload
+            }
+        }
         stateLock.unlock()
         if payload.available {
             try? GravdexPaths.atomicWriteJSON(payload, to: quotaURL)
         }
         notifyUI()
-        return payload
+        return finalPayload
     }
 
     func listCodexThreads(limit: Int = 50, force: Bool = false) -> [CodexThreadInfo] {
@@ -1704,6 +1886,7 @@ final class CodexEngine: @unchecked Sendable {
             throw NSError(domain: "GravdexCodex", code: 500, userInfo: [NSLocalizedDescriptionKey: err])
         }
         let durationMs = Int((ProcessInfo.processInfo.systemUptime - t0) * 1000.0)
+        stateLock.withLock { codexLastActivityMono = QuotaClock.now() }
         let text = finalAgentText.isEmpty ? streamedText : finalAgentText
         if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             throw NSError(domain: "GravdexCodex", code: 502, userInfo: [

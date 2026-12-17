@@ -255,7 +255,7 @@ import Testing
 
     @MainActor private func isolatedModel(in dir: URL, language: AppLanguage = .zh) -> (GravdexViewModel, BindingStore) {
         let bindings = BindingStore(bindingsURL: dir.appendingPathComponent("b"), agySessionsURL: dir.appendingPathComponent("a"), runtimeCtxURL: dir.appendingPathComponent("r"), projectsDir: dir, databaseURL: dir.appendingPathComponent("agy.db"), annotationsDir: dir.appendingPathComponent("annotations"), languageProvider: { language })
-        let engine = CodexEngine(jobStore: JobFileStore(dir: dir), telemetryStore: TelemetryStore(fileURL: dir.appendingPathComponent("t")), bindingStore: bindings, quotaURL: dir.appendingPathComponent("q"), configURL: dir.appendingPathComponent("c"), binaryLookup: { nil })
+        let engine = CodexEngine(jobStore: JobFileStore(dir: dir), telemetryStore: TelemetryStore(fileURL: dir.appendingPathComponent("t")), bindingStore: bindings, quotaURL: dir.appendingPathComponent("q"), configURL: dir.appendingPathComponent("c"), binaryLookup: { nil }, agyBinaryLookup: { nil })
         return (GravdexViewModel(engine: engine, language: language), bindings)
     }
 

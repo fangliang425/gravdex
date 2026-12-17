@@ -315,21 +315,23 @@ struct QuotaRingGauge: View {
     let remainingPercent: Int
     var size: CGFloat = 28
     let palette: GravdexPalette
+    var baseColor: Color? = nil
+    var lineWidth: CGFloat = 2.6
 
     private var strokeColor: Color {
         let used = 100 - max(0, min(100, remainingPercent))
         if used >= 90 { return palette.err }
         if used >= 70 { return palette.warn }
-        return palette.accent
+        return baseColor ?? palette.accent
     }
 
     var body: some View {
         ZStack {
             Circle()
-                .stroke(palette.borderStrong.opacity(0.7), lineWidth: 2.6)
+                .stroke(palette.borderStrong.opacity(0.65), lineWidth: lineWidth)
             Circle()
                 .trim(from: 0, to: CGFloat(max(0, min(100, remainingPercent))) / 100.0)
-                .stroke(strokeColor, style: StrokeStyle(lineWidth: 2.6, lineCap: .round))
+                .stroke(strokeColor, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
                 .rotationEffect(.degrees(-90))
                 .animation(.easeOut(duration: 0.35), value: remainingPercent)
         }

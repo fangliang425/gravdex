@@ -25,6 +25,9 @@ enum GravdexPaths {
     static var quotaCacheFile: URL {
         configDir.appendingPathComponent("codex-mcp-quota-cache.json")
     }
+    static var agyQuotaCacheFile: URL {
+        configDir.appendingPathComponent("gravdex-agy-quota-cache.json")
+    }
     static var bindingsFile: URL {
         if let env = ProcessInfo.processInfo.environment["GRAVDEX_BINDINGS_FILE"], !env.isEmpty {
             return URL(fileURLWithPath: env)

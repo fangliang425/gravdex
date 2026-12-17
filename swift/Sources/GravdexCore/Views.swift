@@ -2,7 +2,6 @@
 
 import AppKit
 import SwiftUI
-import UserNotifications
 
 // MARK: - Reactive MainActor ViewModel
 
@@ -10,6 +9,9 @@ struct UIStateSnapshot {
     let stats: TelemetryStats
     let jobs: [JobRecord]
     let quota: QuotaPayload?
+    var agyQuota: AgyQuotaPayload? = nil
+    var codexQuotaLivePush: Bool = false
+    var quotaSyncing: Bool = false
     let sampledProcess: Bool
     let runtime: RuntimeSnapshot
     let bindings: [SessionBinding]
@@ -76,8 +78,11 @@ final class GravdexViewModel: ObservableObject {
     @Published var stats = TelemetryStats()
     @Published var jobs: [JobRecord] = [] { didSet { rebuildJobCaches() } }
     @Published var quota: QuotaPayload? = nil
+    @Published var agyQuota: AgyQuotaPayload? = nil
+    @Published private(set) var codexQuotaLivePush = false
+    @Published private(set) var quotaSyncing = false
     @Published var runtime = RuntimeSnapshot()
-    @Published var agySessions: [AgySession] = [] { didSet { rebuildSessionCaches() } }
+    @Published var agySessions: [AgySession] = [] { didSet { rebuildSessionCaches(); trackAgyActivity() } }
     @Published var codexThreads: [CodexThreadInfo] = []
     @Published private(set) var modelOptions: [CodexModelOption] = [] { didSet { rebuildModelOptionCaches() } }
     @Published private(set) var syncedProjects = Set<String>()
@@ -237,10 +242,9 @@ final class GravdexViewModel: ObservableObject {
     }
     private var timer: Timer?
     private var toastTask: DispatchWorkItem?
-    @Published var isMainWindowVisible = false { didSet { updateTimer() } }
-    @Published var isPopoverShown = false { didSet { updateTimer() } }
+    @Published var isMainWindowVisible = false { didSet { updateTimer(); if isMainWindowVisible && activeTab == .overview { scheduleAutoQuotaRefresh() } } }
+    @Published var isPopoverShown = false { didSet { updateTimer(); if isPopoverShown { scheduleAutoQuotaRefresh() } } }
     @Published var fullScreen = false
-    @Published var refreshingQuota = false
     @Published var resetting = false
     @Published var cancelling = Set<String>()
     @Published var isSendingMessage = false
@@ -253,6 +257,9 @@ final class GravdexViewModel: ObservableObject {
     private var needsFullRefresh = false
     private var lastRefresh = -Double.infinity
     private var reloadTopologyAfterFetch = false
+    private var agyActivityFingerprint: String? = nil
+    private var lastAgyActivityMono: TimeInterval? = nil
+    var isQuotaSurfaceVisible: Bool { isPopoverShown || (isMainWindowVisible && activeTab == .overview) }
     var refreshInterval: Double {
         if isPopoverShown || !runningJobs.isEmpty || (isMainWindowVisible && activeTab == .runtime) {
             return 1
@@ -266,7 +273,9 @@ final class GravdexViewModel: ObservableObject {
             NSApp?.keyWindow?.makeFirstResponder(nil)
             activeTab = tab
         }
-        if tab == .topology {
+        if tab == .overview && changed {
+            scheduleAutoQuotaRefresh()
+        } else if tab == .topology {
             if codexThreads.isEmpty {
                 refreshTopology(force: false)
             } else if changed {
@@ -275,6 +284,53 @@ final class GravdexViewModel: ObservableObject {
         } else if tab == .runtime && changed {
             refreshLocalState()
         }
+    }
+
+    private func trackAgyActivity() {
+        let fingerprint = agySessions.prefix(24).map { "\($0.id)|\($0.run_state)|\($0.update_time)" }.joined(separator: "\n")
+        if let prev = agyActivityFingerprint {
+            if prev != fingerprint {
+                agyActivityFingerprint = fingerprint
+                lastAgyActivityMono = QuotaClock.now()
+            }
+        } else if !agySessions.isEmpty {
+            agyActivityFingerprint = fingerprint
+        }
+    }
+
+    func scheduleAutoQuotaRefresh(force: Bool = false) {
+        guard observing || force else { return }
+        let visible = isQuotaSurfaceVisible
+        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        let agyActivityMono = lastAgyActivityMono
+        let agyFetchedEpoch = agyQuota?.fetched_at
+        let hadAgyActivity: Bool
+        if let act = agyActivityMono {
+            if let fetched = agyFetchedEpoch {
+                let age = max(0.0, Date().timeIntervalSince1970 - fetched)
+                let fetchedMono = QuotaClock.now() - age
+                hadAgyActivity = act > fetchedMono + 2.0
+            } else {
+                hadAgyActivity = true
+            }
+        } else {
+            hadAgyActivity = false
+        }
+        let startedCodex = engine.refreshCodexQuotaIfNeeded(isVisible: visible, lowPowerMode: lowPower)
+        let startedAgy = engine.agyQuotaService.refreshIfNeeded(
+            isVisible: visible,
+            lowPowerMode: lowPower,
+            hadRecentActivity: hadAgyActivity,
+            force: force
+        )
+        if (startedCodex || startedAgy) && !quotaSyncing {
+            quotaSyncing = true
+        }
+    }
+
+    func handleSystemWake() {
+        refreshLocalState()
+        scheduleAutoQuotaRefresh()
     }
 
     func startObserving() {
@@ -291,15 +347,11 @@ final class GravdexViewModel: ObservableObject {
         }
         refreshLocalState()
         refreshTopology(force: false)
-        // Warm official quota asynchronously without blocking launch
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let q = self?.engine.refreshQuota(force: false)
-            DispatchQueue.main.async {
-                guard let self else { return }
-                if let q, self.quota != q { self.quota = q }
-                self.onMenuBarNeedsUpdate?()
-            }
-        }
+        // Hydrate cached quotas immediately and schedule adaptive background sync for both providers.
+        if let cachedCodex = engine.getCachedQuota(), quota != cachedCodex { quota = cachedCodex }
+        if let cachedAgy = engine.getCachedAgyQuota(), agyQuota != cachedAgy { agyQuota = cachedAgy }
+        onMenuBarNeedsUpdate?()
+        scheduleAutoQuotaRefresh()
     }
 
     func startRefreshTimer() {
@@ -318,6 +370,7 @@ final class GravdexViewModel: ObservableObject {
                 if frequent || ProcessInfo.processInfo.systemUptime - self.lastRefresh >= 5 {
                     self.refreshLocalState(periodic: true)
                 }
+                self.scheduleAutoQuotaRefresh()
             }
         }
         next.tolerance = interval * 0.1
@@ -364,6 +417,9 @@ final class GravdexViewModel: ObservableObject {
                 stats: stats,
                 jobs: jobs,
                 quota: engine.getCachedQuota(),
+                agyQuota: engine.getCachedAgyQuota(),
+                codexQuotaLivePush: engine.isCodexQuotaLivePush(),
+                quotaSyncing: engine.isQuotaSyncing(),
                 sampledProcess: sampleProcess,
                 runtime: engine.buildRuntimeSnapshot(sampleProcess: sampleProcess),
                 bindings: doc?.bindings ?? [],
@@ -405,6 +461,9 @@ final class GravdexViewModel: ObservableObject {
             selectedJobId = first.id
         }
         if quota != snapshot.quota { quota = snapshot.quota }
+        if agyQuota != snapshot.agyQuota { agyQuota = snapshot.agyQuota }
+        if codexQuotaLivePush != snapshot.codexQuotaLivePush { codexQuotaLivePush = snapshot.codexQuotaLivePush }
+        if quotaSyncing != snapshot.quotaSyncing { quotaSyncing = snapshot.quotaSyncing }
         var rt = snapshot.runtime
         if !snapshot.sampledProcess || !((isMainWindowVisible && activeTab == .runtime) || isPopoverShown) {
             rt.appUptimeSec = runtime.appUptimeSec
@@ -499,24 +558,6 @@ final class GravdexViewModel: ObservableObject {
                     self.updatingLogin = false
                     self.showToast(self.t("自启设置失败：\(error.localizedDescription)", "Launch-at-login failed: \(error.localizedDescription)"))
                 }
-            }
-        }
-    }
-
-    func refreshQuotaForce() {
-        guard !refreshingQuota else { return }
-        refreshingQuota = true
-        showToast(t("正在同步官方配额…", "Syncing official quota…"))
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            let q = self.engine.refreshQuota(force: true)
-            DispatchQueue.main.async {
-                self.refreshingQuota = false
-                if self.quota != q { self.quota = q }
-                self.onMenuBarNeedsUpdate?()
-                self.showToast(q.available
-                    ? self.t("官方配额已刷新", "Official quota refreshed")
-                    : self.t("刷新失败：\(q.reason ?? "请稍后重试")", "Refresh failed: \(q.reason ?? "Please retry later")"))
             }
         }
     }
@@ -1400,33 +1441,16 @@ struct GravdexRootView: View {
             .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(palette.surface))
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(palette.border, lineWidth: 1))
 
-            // 3. Official Codex Quota Card (Dual 28px Ring Gauges)
-            VStack(alignment: .leading, spacing: 11) {
-                HStack {
-                    Label(t("Codex 官方额度", "Official Codex Quota"), systemImage: "gauge.with.dots.needle.67percent")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundColor(palette.text)
-                    Spacer()
-                    if let quota = vm.quota {
-                        if quota.available {
-                            StatusPill(text: (quota.plan_type?.uppercased() ?? "PRO") + t(" · 官方 RPC 实时同步", " · Live Official RPC"), color: palette.ok)
-                        } else {
-                            let reason = quota.reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                            let shortReason = reason.isEmpty ? t("暂无额度", "Unavailable") : String(reason.prefix(24)) + (reason.count > 24 ? "…" : "")
-                            StatusPill(text: t("同步异常 · ", "Sync Issue · ") + shortReason, color: palette.warn).help(reason)
-                        }
-                    } else {
-                        StatusPill(text: t("同步中…", "Syncing…"), color: palette.muted)
-                    }
-                    Button(t("刷新额度", "Refresh Quota")) { vm.refreshQuotaForce() }.disabled(vm.refreshingQuota)
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                }
-                QuotaCards(quota: vm.quota, palette: palette, compact: false, language: vm.language, windowCard: quotaCard)
-            }
-            .padding(16)
-            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(palette.surface))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(palette.border, lineWidth: 1))
+            // 3. Unified Dual-Platform Quota Card (Antigravity + Codex, Auto-Synced)
+            DualQuotaOverviewCard(
+                agyQuota: vm.agyQuota,
+                codexQuota: vm.quota,
+                codexLivePush: vm.codexQuotaLivePush,
+                syncing: vm.quotaSyncing,
+                compact: compact,
+                palette: palette,
+                language: vm.language
+            )
 
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 11), count: compact ? 2 : 4), spacing: 11) {
                 kpiCard(title: t("调用次数（今日 / 累计）", "Calls (Today / Total)"), icon: "bolt.fill") {
@@ -1824,48 +1848,6 @@ struct GravdexRootView: View {
         return GravdexFmt.jobStatusLabel(j.status, lang: vm.language)
     }
 
-    private func quotaCard(title: String, win: QuotaWindow?) -> some View {
-        let rem = win?.remaining_percent ?? 0
-        let used = win?.used_percent ?? 0
-        let fillCol = used >= 90 ? palette.err : (used >= 70 ? palette.warn : palette.accent)
-        return HStack(spacing: 13) {
-            QuotaRingGauge(remainingPercent: win != nil ? rem : 0, size: 30, palette: palette)
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text(title).font(.system(size: 12, weight: .semibold)).foregroundColor(palette.muted)
-                    Spacer()
-                    Text(win != nil ? t("剩余 \(rem)%", "\(rem)% left") : t("暂无数据", "No data"))
-                        .font(.system(size: 15.5, weight: .bold, design: .monospaced))
-                        .foregroundColor(palette.text)
-                }
-                GeometryReader { g in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(palette.surface)
-                        if win != nil {
-                            let clamped = max(0, min(100, rem))
-                            if clamped > 0 {
-                                Capsule().fill(fillCol).frame(width: min(g.size.width, max(CGFloat(4), g.size.width * CGFloat(clamped) / CGFloat(100))))
-                            }
-                        }
-                    }
-                }
-                .frame(height: 6)
-                .overlay(Capsule().stroke(palette.border, lineWidth: 1))
-                HStack {
-                    Text(win != nil ? t("已用 \(used)%", "\(used)% used") : "—")
-                    Spacer()
-                    Text(GravdexFmt.resetCountdown(win?.resets_at, lang: vm.language))
-                }
-                .font(.system(size: 10.5))
-                .foregroundColor(palette.subtle)
-            }
-        }
-        .padding(13)
-        .frame(maxWidth: .infinity)
-        .background(RoundedRectangle(cornerRadius: 11).fill(palette.surfaceSoft))
-        .overlay(RoundedRectangle(cornerRadius: 11).stroke(palette.border, lineWidth: 1))
-    }
-
     private func kpiCard<Content: View>(title: String, icon: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
@@ -2225,44 +2207,6 @@ enum SecondaryQuotaCard: Equatable {
     }
 }
 
-private struct QuotaCards<WindowCard: View>: View {
-    let quota: QuotaPayload?
-    let palette: GravdexPalette
-    let compact: Bool
-    var language: AppLanguage = GravdexL10n.current
-    let windowCard: (String, QuotaWindow?) -> WindowCard
-
-    private func t(_ zh: String, _ en: String) -> String { GravdexL10n.text(zh, en, lang: language) }
-
-    var body: some View {
-        HStack(spacing: compact ? 8 : 12) {
-            let primary = quota?.primary
-            windowCard(GravdexFmt.quotaWindowTitle(primary, fallback: t("5 小时额度", "5-Hour Limit"), lang: language), primary)
-            switch SecondaryQuotaCard(quota: quota, lang: language) {
-            case let .window(title, window):
-                windowCard(title, window)
-            case let .resetCredits(credits):
-                HStack(spacing: compact ? 9 : 13) {
-                    Image(systemName: "arrow.clockwise.circle")
-                        .font(.system(size: compact ? 28 : 30))
-                        .foregroundColor(palette.ok)
-                    VStack(alignment: .leading, spacing: compact ? 1 : 5) {
-                        Text(t("额外重置额度", "Reset Credits")).font(.system(size: compact ? 10 : 12)).foregroundColor(palette.muted)
-                        Text(t("\(credits) 次可用", "\(credits) available")).font(.system(size: compact ? 13 : 15.5, weight: .bold, design: .monospaced))
-                            .foregroundColor(palette.text)
-                        Text(t("官方重置次数", "Official reset passes")).font(.system(size: compact ? 9.5 : 10.5)).foregroundColor(palette.muted)
-                    }
-                }
-                .padding(compact ? 9 : 13)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 10).fill(compact ? palette.surface : palette.surfaceSoft))
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.border, lineWidth: 1))
-            }
-        }
-        .fixedSize(horizontal: false, vertical: true)
-    }
-}
-
 struct MenuBarPopoverView: View {
     @ObservedObject var vm: GravdexViewModel
     @Environment(\.colorScheme) private var sysScheme
@@ -2310,9 +2254,24 @@ struct MenuBarPopoverView: View {
                         .foregroundColor(palette.muted)
                 }
                 Spacer()
-                Button(t("连线画布", "Wiring")) { vm.onOpenMainWindow?(.topology) }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                Button {
+                    vm.onOpenMainWindow?(.topology)
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Text(t("连线画布", "Wiring")).lineLimit(1)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 8.5, weight: .bold))
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(palette.accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(palette.accent.opacity(palette.isDark ? 0.14 : 0.10)))
+                    .overlay(Capsule().strokeBorder(palette.accent.opacity(palette.isDark ? 0.30 : 0.22), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
             }
             .padding(.horizontal, 11)
             .padding(.vertical, 8)
@@ -2353,8 +2312,15 @@ struct MenuBarPopoverView: View {
                 .popoverCard(palette)
             }
 
-            // 4. Dual Official Quota Mini-Rings
-            QuotaCards(quota: vm.quota, palette: palette, compact: true, language: vm.language, windowCard: miniQuota)
+            // 4. Unified Dual-Platform Quota Panel (Antigravity + Codex, Auto-Synced)
+            PopoverQuotaPanel(
+                agyQuota: vm.agyQuota,
+                codexQuota: vm.quota,
+                codexLivePush: vm.codexQuotaLivePush,
+                syncing: vm.quotaSyncing,
+                palette: palette,
+                language: vm.language
+            )
 
             // 5. Running Job Interrupt Strip (only when busy)
             if let active = vm.foregroundJob {
@@ -2378,96 +2344,13 @@ struct MenuBarPopoverView: View {
                 .popoverCard(palette)
             }
 
-            // 6. Primary Open Window Button
-            Button {
-                vm.onOpenMainWindow?(.overview)
-            } label: {
-                Text(t("打开 Gravdex 主控制台", "Open Gravdex Console"))
-                    .foregroundColor(.white)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 5)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(palette.accent)
-
-            // 7. Quick Controls
-            HStack(spacing: 6) {
-                Button(t("刷新额度", "Quota")) { vm.refreshQuotaForce() }.disabled(vm.refreshingQuota).frame(maxWidth: .infinity)
-                Button(t("重载 Codex", "Reload")) { vm.resetCodexEngine() }.disabled(vm.resetting).frame(maxWidth: .infinity)
-                Button(t("退出 Gravdex", "Quit")) { vm.onQuitRequested?() }
-                    .tint(.red)
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-
-            if let error = vm.serverBindError { Text(error).font(.caption).foregroundColor(palette.warn) }
-            if let toast = vm.toastMessage { Text(toast).font(.caption).foregroundColor(palette.text).allowsHitTesting(false) }
-
-            // 8. Optional Quiet Toggles & Language Switch
-            HStack(spacing: 12) {
-                Toggle(t("完成通知", "Notify"), isOn: $vm.notifyEnabled)
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 11))
-                    .onChange(of: vm.notifyEnabled) { on in
-                        UserDefaults.standard.set(on, forKey: GravdexMeta.notifyPrefKey)
-                        if on {
-                            guard GravdexMeta.supportsUserNotifications else { vm.notifyEnabled = false; vm.showToast(t("请从 App 打开以启用通知", "Open Gravdex.app to enable notifications")); return }
-                            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
-                                if !granted {
-                                    DispatchQueue.main.async {
-                                        guard vm.notifyEnabled else { return }
-                                        UserDefaults.standard.set(false, forKey: GravdexMeta.notifyPrefKey)
-                                        vm.notifyEnabled = false
-                                        vm.showToast(t("通知权限未开启", "Notification permission denied"))
-                                    }
-                                }
-                            }
-                        }
-                    }
-                Toggle(t("开机自启", "Launch at Login"), isOn: Binding(get: { vm.launchAtLogin }, set: vm.setLaunchAtLogin))
-                    .disabled(vm.updatingLogin)
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 11))
-
-                Spacer()
-
-                Button {
-                    vm.toggleLanguage()
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "globe")
-                        Text(vm.language.toggleLabel)
-                    }
-                    .font(.system(size: 10.5, weight: .semibold))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-            }
+            // 6. Refined Primary CTA, Native Preferences & Utility Dock
+            PopoverControlDeck(vm: vm, isDark: isDark, palette: palette)
         }
         .padding(14)
-        .frame(width: 356)
+        .frame(width: 368)
         .foregroundColor(palette.text)
         .background(palette.bg.opacity(0.96))
         .preferredColorScheme(isDark ? .dark : .light)
     }
-
-    private func miniQuota(_ title: String, _ win: QuotaWindow?) -> some View {
-        HStack(spacing: 9) {
-            QuotaRingGauge(remainingPercent: win?.remaining_percent ?? 0, size: 28, palette: palette)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title).font(.system(size: 10)).foregroundColor(palette.muted)
-                Text(win != nil ? t("剩余 \(win!.remaining_percent)%", "\(win!.remaining_percent)% left") : "—")
-                    .font(.system(size: 13, weight: .bold, design: .monospaced))
-                Text(GravdexFmt.resetCountdown(win?.resets_at, lang: vm.language))
-                    .font(.system(size: 9.5)).foregroundColor(palette.muted).lineLimit(1)
-            }
-        }
-        .padding(9)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .popoverCard(palette)
-    }
-
-
 }

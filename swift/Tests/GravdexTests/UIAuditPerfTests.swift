@@ -38,7 +38,8 @@ struct UIAuditPerfTests {
             bindingStore: bindings,
             quotaURL: dir.appendingPathComponent("q"),
             configURL: dir.appendingPathComponent("c"),
-            binaryLookup: { binary }
+            binaryLookup: { binary },
+            agyBinaryLookup: { nil }
         )
         return (GravdexViewModel(engine: engine, language: language), bindings)
     }

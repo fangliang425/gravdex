@@ -72,6 +72,7 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     public func applicationDidFinishLaunching(_ notification: Notification) {
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(reopenWindow(_:)), name: GravdexMeta.reopenNotificationName, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(powerOff(_:)), name: NSWorkspace.willPowerOffNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(systemDidWake(_:)), name: NSWorkspace.didWakeNotification, object: nil)
         setupAppMenu()
         setupStatusBar()
         wireCallbacks()
@@ -128,6 +129,7 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     }
 
     @objc private func reopenWindow(_ note: Notification) { showMainWindow(tab: nil) }
+    @objc private func systemDidWake(_ note: Notification) { vm.handleSystemWake() }
     @objc private func powerOff(_ note: Notification) {
         confirmedQuit = true
         if quitAlertVisible { NSApp.abortModal() }
@@ -293,7 +295,10 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             Task { @MainActor in self?.showMainWindow(tab: nil) }
         }
         CodexEngine.shared.onJobTerminal = { [weak self] job in
-            Task { @MainActor in self?.maybePostNotification(job) }
+            Task { @MainActor in
+                self?.maybePostNotification(job)
+                self?.vm.scheduleAutoQuotaRefresh()
+            }
         }
         if GravdexMeta.supportsUserNotifications {
             UNUserNotificationCenter.current().delegate = self
@@ -311,6 +316,7 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             btn.image = icons[key]
             lastIcon = key
         }
+        let summary = QuotaPresentation.statusBarSummary(codex: vm.quota, agy: vm.agyQuota, lang: vm.language)
         let title: String
         if offline {
             title = GravdexL10n.text(" 端口占用", " Port Busy", lang: vm.language)
@@ -318,12 +324,11 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             let sec = max(0, active.elapsed_ms) / 1000
             let m = sec / 60, s = sec % 60
             title = m > 0 ? (s < 10 ? " \(m)m0\(s)s" : " \(m)m\(s)s") : " \(s)s"
-        } else if let rem = vm.quota?.primary?.remaining_percent {
-            title = " \(max(0, min(100, rem)))%"
         } else {
-            title = ""
+            title = summary.title
         }
         if btn.title != title { btn.title = title }
+        if btn.toolTip != summary.tooltip { btn.toolTip = summary.tooltip }
     }
 
     func showMainWindow(tab: MainTab?) {

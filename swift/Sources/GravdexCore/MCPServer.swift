@@ -424,6 +424,7 @@ enum MCPDispatcher {
                 "by_model": stats.byModel.map { ["model": $0.model, "calls": $0.calls, "total_tokens": $0.totalTokens, "efforts": $0.efforts] }
             ]
             let out: [String: Any] = ["stats": counters, "quota": engine.getCachedQuota()?.toDict() ?? NSNull(),
+                                      "agy_quota": engine.getCachedAgyQuota()?.toDict() ?? NSNull(),
                                       "jobs": jobs.map { $0.toDict() }]
             return (jsonText(out), out)
         case "codex_open_status":
