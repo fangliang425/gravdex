@@ -381,15 +381,18 @@ struct EffortSignalBars: View {
     let effort: String
     let palette: GravdexPalette
 
-    private var level: Int {
+    static func barLevel(for effort: String) -> Int {
         switch effort.lowercased() {
-        case "low": return 1
+        case "none": return 0
+        case "minimal", "low": return 1
         case "medium": return 2
         case "high": return 3
-        case "xhigh", "max", "ultra": return 4
+        case "xhigh", "max", "ultra", "persistent": return 4
         default: return 1
         }
     }
+
+    private var level: Int { Self.barLevel(for: effort) }
 
     var body: some View {
         HStack(spacing: 4) {
