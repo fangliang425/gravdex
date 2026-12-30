@@ -18,6 +18,7 @@ struct WireTakeover: Identifiable {
     let model: String
     let effort: String
     let tier: String?
+    var permissionMode: CodexPermissionMode = .defaultMode
     var phase = Phase.checking
     var restartIssue: RestartIssue?
     var conflict = CodexEngine.ThreadConflict.external
@@ -84,7 +85,7 @@ struct WireTakeover: Identifiable {
                 defer { writes.leave() }
                 return try store.upsertBinding(agyId: agy.id, agyTitle: agy.title, codexId: codex.id, codexTitle: codex.name,
                                                cwd: agy.workspace_path, model: model, effort: effort, codexCwd: codex.cwd,
-                                               serviceTier: tier, rules: rules, commitNewWire: {
+                                               serviceTier: tier, permissionMode: permissionMode, rules: rules, commitNewWire: {
                     guard gate.close() else { throw CancellationError() }
                 })
             })

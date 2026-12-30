@@ -105,6 +105,7 @@ final class CodexEngine: @unchecked Sendable {
 
     var onStateChanged: (() -> Void)?
     var onJobTerminal: ((JobRecord) -> Void)?
+    var onApprovalRequested: ((PendingApprovalRequest) -> Void)?
 
     private let lifecycleLock = NSLock()
     private let writeLock = NSLock()
@@ -117,9 +118,14 @@ final class CodexEngine: @unchecked Sendable {
     private var stdinHandle: FileHandle?
     private var nextId: Int = 1
     private var pending: [Int: PendingRPC] = [:]
+    private var pendingApprovals: [PendingApprovalEntry] = []
+    private var approvalActivityMono: [String: TimeInterval] = [:]
+    private var abortingThreads = Set<String>()
+    private var interactiveApprovalsEnabled: Bool = true
     private var turnIDs: [String: String] = [:]
     private var threadChannels: [String: ThreadEventChannel] = [:]
     private var activeWireIDs: [String: String] = [:]
+    private var activeTurnOwners: [String: TurnOwner] = [:]
     private var threadLocks: [String: (lock: NSLock, users: Int)] = [:]
     private var persistentThreads: [String: PersistentThreadMeta] = [:]
     private let ownershipQueue = DispatchQueue(label: "Gravdex.thread-ownership", qos: .utility, attributes: .concurrent)
@@ -169,8 +175,10 @@ final class CodexEngine: @unchecked Sendable {
          codexCatalog: CodexCatalog? = nil,
          binaryLookup: @escaping () -> String? = CodexDiscovery.findCodexBinary,
          agyQuotaURL: URL? = nil,
-         agyBinaryLookup: @escaping () -> String? = AgyDiscovery.findAgyBinary) {
+         agyBinaryLookup: @escaping () -> String? = AgyDiscovery.findAgyBinary,
+         interactiveApprovalsEnabled: Bool = true) {
         self.configURL = configURL
+        self.interactiveApprovalsEnabled = interactiveApprovalsEnabled
         let codexHome = configURL.deletingLastPathComponent()
         self.codexCatalog = codexCatalog ?? CodexCatalog(codexHome: codexHome)
         diskModelURL = codexHome.appendingPathComponent("models_cache.json")
@@ -526,8 +534,13 @@ final class CodexEngine: @unchecked Sendable {
             pending.removeAll()
             channels = Array(threadChannels.values)
             threadChannels.removeAll()
+            activeWireIDs.removeAll()
+            activeTurnOwners.removeAll()
+            abortingThreads.removeAll()
             turnIDs.removeAll()
             persistentThreads.removeAll()
+            pendingApprovals.removeAll()
+            approvalActivityMono.removeAll()
         }
         stateLock.unlock()
         if let fh = oldStdin { writeLock.withLock { try? fh.close() } }
@@ -537,13 +550,225 @@ final class CodexEngine: @unchecked Sendable {
         scheduleOwnershipRecovery()
     }
 
+    // MARK: - Interactive Approval Queue (Codex App-Server ServerRequest)
+
+    func setInteractiveApprovalsEnabled(_ enabled: Bool) {
+        stateLock.withLock { interactiveApprovalsEnabled = enabled }
+    }
+
+    func listPendingApprovals() -> [PendingApprovalRequest] {
+        stateLock.withLock { pendingApprovals.map(\.request) }
+    }
+
+    func hasPendingApproval(threadId: String) -> Bool {
+        stateLock.withLock { pendingApprovals.contains { $0.request.threadId == threadId } }
+    }
+
+    private func consumeApprovalActivity(threadId: String) -> TimeInterval? {
+        stateLock.withLock { approvalActivityMono.removeValue(forKey: threadId) }
+    }
+
+    /// Restores the active turn owner's phase out of `"waiting"` once no pending approvals remain for `threadId`.
+    /// Must be called with `stateLock` held. Returns an updated background job snapshot to persist outside the lock.
+    private func restoreActiveTurnPhaseLocked(threadId: String) -> (JobRecord, UInt64)? {
+        guard !pendingApprovals.contains(where: { $0.request.threadId == threadId }),
+              let owner = activeTurnOwners[threadId] else { return nil }
+        let now = Date().timeIntervalSince1970
+        let resumedNote = GravdexL10n.text("Codex 继续执行…", "Codex resumed…")
+        switch owner {
+        case .background(let jid):
+            guard var job = jobs[jid], job.status == "running", job.phase == OrbPhase.waiting.rawValue else { return nil }
+            job.phase = job.steps.isEmpty
+                ? OrbPhase.thinking.rawValue
+                : OrbPhase.resolve(isRunning: true, status: job.status, steps: job.steps).rawValue
+            job.progress_note = job.steps.last?.label ?? resumedNote
+            job.elapsed_ms = GravdexFmt.nonnegativeInt((now - job.started_at_ts) * 1000)
+            job.updated_at_ts = now
+            jobs[jid] = job
+            let ver = (jobVersions[jid] ?? 0) &+ 1
+            jobVersions[jid] = ver
+            return (job, ver)
+        case .synchronous(let cid):
+            guard var call = liveCalls[cid], call.status == "running", call.phase == OrbPhase.waiting.rawValue else { return nil }
+            call.phase = call.steps.isEmpty
+                ? OrbPhase.thinking.rawValue
+                : OrbPhase.resolve(isRunning: true, status: call.status, steps: call.steps).rawValue
+            call.progress_note = call.steps.last?.label ?? resumedNote
+            call.elapsed_ms = GravdexFmt.nonnegativeInt((now - call.started_at_ts) * 1000)
+            call.updated_at_ts = now
+            liveCalls[cid] = call
+            return nil
+        }
+    }
+
+    @discardableResult
+    func resolveApproval(id: String, decision: ApprovalDecision) -> Bool {
+        var restoredJob: (JobRecord, UInt64)?
+        var rejectedInvalid = false
+        let entry: PendingApprovalEntry? = stateLock.withLock {
+            guard let idx = pendingApprovals.firstIndex(where: { $0.id == id }) else { return nil }
+            let candidate = pendingApprovals[idx]
+            guard candidate.request.allows(decision) else {
+                rejectedInvalid = true
+                return nil
+            }
+            let removed = pendingApprovals.remove(at: idx)
+            approvalActivityMono[removed.request.threadId] = ProcessInfo.processInfo.systemUptime
+            restoredJob = restoreActiveTurnPhaseLocked(threadId: removed.request.threadId)
+            guard proc === removed.process else { return nil }
+            return removed
+        }
+        if let (job, ver) = restoredJob { persistJob(job, version: ver) }
+        guard let entry else {
+            if !rejectedInvalid { notifyUI(immediate: true) }
+            return false
+        }
+        let result = entry.responseResult(for: decision)
+        replyQueue.async {
+            try? self.sendJSON(["id": entry.rpcId.jsonValue, "result": result], expected: entry.process, allowDuringInit: true)
+        }
+        recordDiag(
+            source: "approval",
+            level: decision == .decline || decision == .cancel ? "warn" : "info",
+            message: "Resolved \(entry.method) with \(decision.rawValue) (\(entry.request.projectName))"
+        )
+        notifyUI(immediate: true)
+        return true
+    }
+
+    private func dismissApprovals(threadId: String, turnId: String? = nil, decision: ApprovalDecision? = nil) {
+        var restoredJob: (JobRecord, UInt64)?
+        let removed: [PendingApprovalEntry] = stateLock.withLock {
+            var matched: [PendingApprovalEntry] = []
+            pendingApprovals.removeAll { entry in
+                let sameThread = entry.request.threadId == threadId
+                let sameTurn = turnId == nil || entry.request.turnId == nil || entry.request.turnId == turnId
+                if sameThread && sameTurn {
+                    if proc === entry.process { matched.append(entry) }
+                    return true
+                }
+                return false
+            }
+            if !matched.isEmpty {
+                approvalActivityMono[threadId] = ProcessInfo.processInfo.systemUptime
+                restoredJob = restoreActiveTurnPhaseLocked(threadId: threadId)
+            }
+            return matched
+        }
+        if let (job, ver) = restoredJob { persistJob(job, version: ver) }
+        guard !removed.isEmpty else { return }
+        if let decision {
+            for entry in removed {
+                let effectiveDecision: ApprovalDecision = entry.request.allows(decision) ? decision : .decline
+                let result = entry.responseResult(for: effectiveDecision)
+                replyQueue.async {
+                    try? self.sendJSON(["id": entry.rpcId.jsonValue, "result": result], expected: entry.process, allowDuringInit: true)
+                }
+            }
+        }
+        notifyUI(immediate: true)
+    }
+
+    private enum ApprovalQueueOutcome {
+        case queued(((PendingApprovalRequest) -> Void)?)
+        case autoReply(ApprovalDecision, String)
+        case unsupported
+    }
+
+    private func handleServerRequest(_ obj: [String: Any], method: String, rpcId: RPCRequestID, process: Process) {
+        let params = (obj["params"] as? [String: Any]) ?? [:]
+        if ApprovalKind.from(method: method) != nil {
+            let tid = (params["threadId"] as? String ?? params["conversationId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let ownedContext: (bindingId: String?, fallbackCwd: String)? = stateLock.withLock {
+                guard proc === process, !shuttingDown, !tid.isEmpty, threadChannels[tid] != nil else { return nil }
+                let bid = activeWireIDs[tid]
+                let cwd = persistentThreads[tid]?.cwd ?? ""
+                return (bid, cwd)
+            }
+            if let ctx = ownedContext,
+               let entry = PendingApprovalEntry.parse(
+                   rpcId: rpcId,
+                   method: method,
+                   params: params,
+                   process: process,
+                   bindingId: ctx.bindingId,
+                   fallbackCwd: ctx.fallbackCwd
+               ) {
+                let wireStillActive = ctx.bindingId.map { bindingStore.activeIDs.contains($0) } ?? true
+                let outcome: ApprovalQueueOutcome = stateLock.withLock {
+                    guard proc === process, !shuttingDown, threadChannels[tid] != nil else {
+                        return .unsupported
+                    }
+                    if abortingThreads.contains(tid) {
+                        let dec: ApprovalDecision = entry.request.canCancelTurn ? .cancel : .decline
+                        return .autoReply(dec, "Auto-\(dec.rawValue) \(method) during turn shutdown")
+                    }
+                    if !wireStillActive {
+                        return .autoReply(.decline, "Auto-declined \(method) because wire was disconnected")
+                    }
+                    if case .background(let jid) = activeTurnOwners[tid], jobs[jid]?.status != "running" {
+                        let dec: ApprovalDecision = entry.request.canCancelTurn ? .cancel : .decline
+                        return .autoReply(dec, "Auto-\(dec.rawValue) \(method) for non-running job \(jid)")
+                    }
+                    if !interactiveApprovalsEnabled {
+                        let dec: ApprovalDecision = entry.request.canCancelTurn ? .cancel : .decline
+                        return .autoReply(dec, "Declined interactive approval \(method) in headless CLI mode; open Gravdex.app for interactive approvals")
+                    }
+                    pendingApprovals.removeAll { $0.rpcId == rpcId && $0.process === process }
+                    pendingApprovals.append(entry)
+                    approvalActivityMono[tid] = ProcessInfo.processInfo.systemUptime
+                    let note = GravdexL10n.text(
+                        "等待批准：\(entry.request.summaryLine(lang: .zh))",
+                        "Awaiting approval: \(entry.request.summaryLine(lang: .en))"
+                    )
+                    if let owner = activeTurnOwners[tid] {
+                        switch owner {
+                        case .background(let jid):
+                            if var job = jobs[jid], job.status == "running" {
+                                job.phase = OrbPhase.waiting.rawValue
+                                job.progress_note = note
+                                job.updated_at_ts = Date().timeIntervalSince1970
+                                jobs[jid] = job
+                            }
+                        case .synchronous(let cid):
+                            if var call = liveCalls[cid], call.status == "running" {
+                                call.phase = OrbPhase.waiting.rawValue
+                                call.progress_note = note
+                                call.updated_at_ts = Date().timeIntervalSince1970
+                                liveCalls[cid] = call
+                            }
+                        }
+                    }
+                    return .queued(onApprovalRequested)
+                }
+                switch outcome {
+                case .queued(let callback):
+                    recordDiag(source: "approval", level: "warn", message: "Awaiting user approval for \(method) (\(entry.request.projectName))")
+                    notifyUI(immediate: true)
+                    callback?(entry.request)
+                    return
+                case .autoReply(let decision, let diag):
+                    let result = entry.responseResult(for: decision)
+                    replyQueue.async {
+                        try? self.sendJSON(["id": entry.rpcId.jsonValue, "result": result], expected: process, allowDuringInit: true)
+                    }
+                    recordDiag(source: "approval", level: "warn", message: diag)
+                    return
+                case .unsupported:
+                    break
+                }
+            }
+        }
+        // Reject unsupported or unowned server-initiated requests cleanly so Codex never hangs.
+        replyQueue.async { try? self.sendJSON([
+            "id": rpcId.jsonValue,
+            "error": ["code": -32601, "message": "Server requests are disabled."],
+        ], expected: process, allowDuringInit: true) }
+    }
+
     private func handleRPCLine(_ obj: [String: Any], process: Process) {
-        if obj["method"] != nil, let reqId = obj["id"] {
-            // Reject server-initiated requests cleanly
-            replyQueue.async { try? self.sendJSON([
-                "id": reqId,
-                "error": ["code": -32601, "message": "Server requests are disabled."],
-            ], expected: process, allowDuringInit: true) }
+        if let method = obj["method"] as? String, let rpcId = RPCRequestID(obj["id"]) {
+            handleServerRequest(obj, method: method, rpcId: rpcId, process: process)
             return
         }
         if let reqId = obj["id"] as? Int, obj["method"] == nil {
@@ -562,6 +787,31 @@ final class CodexEngine: @unchecked Sendable {
             handleRateLimitsNotification(params, process: process)
             return
         }
+        if let method = obj["method"] as? String,
+           method == "serverRequest/resolved",
+           let params = obj["params"] as? [String: Any],
+           let resolvedId = RPCRequestID(params["requestId"]) {
+            var restoredJobs: [(JobRecord, UInt64)] = []
+            let removed = stateLock.withLock { () -> Bool in
+                guard proc === process else { return false }
+                let before = pendingApprovals.count
+                var touchedThreads = Set<String>()
+                for entry in pendingApprovals where entry.rpcId == resolvedId && entry.process === process {
+                    approvalActivityMono[entry.request.threadId] = ProcessInfo.processInfo.systemUptime
+                    touchedThreads.insert(entry.request.threadId)
+                }
+                pendingApprovals.removeAll { $0.rpcId == resolvedId && $0.process === process }
+                for tid in touchedThreads {
+                    if let restored = restoreActiveTurnPhaseLocked(threadId: tid) {
+                        restoredJobs.append(restored)
+                    }
+                }
+                return pendingApprovals.count != before
+            }
+            for (job, ver) in restoredJobs { persistJob(job, version: ver) }
+            if removed { notifyUI(immediate: true) }
+            return
+        }
         if let params = obj["params"] as? [String: Any],
            let tid = params["threadId"] as? String {
             stateLock.lock()
@@ -571,7 +821,11 @@ final class CodexEngine: @unchecked Sendable {
                 persistentThreads.removeValue(forKey: tid)
                 claimingThreads.remove(tid)
                 threadChannels.removeValue(forKey: tid)
+                activeWireIDs.removeValue(forKey: tid)
+                activeTurnOwners.removeValue(forKey: tid)
+                abortingThreads.remove(tid)
                 turnIDs.removeValue(forKey: tid)
+                pendingApprovals.removeAll { $0.request.threadId == tid && $0.process === process }
             }
             stateLock.unlock()
             if closed {
@@ -596,8 +850,13 @@ final class CodexEngine: @unchecked Sendable {
         pending.removeAll()
         let channels = Array(threadChannels.values)
         threadChannels.removeAll()
+        activeWireIDs.removeAll()
+        activeTurnOwners.removeAll()
+        abortingThreads.removeAll()
         turnIDs.removeAll()
         persistentThreads.removeAll()
+        pendingApprovals.removeAll()
+        approvalActivityMono.removeAll()
         stateLock.unlock()
 
         // Close stdin and wake blocked waiters immediately before waiting on process exit.
@@ -1403,7 +1662,8 @@ final class CodexEngine: @unchecked Sendable {
     func disconnectWire(_ wire: SessionBinding) throws {
         let tid = wire.codex_thread_id
         let result = Result { try bindingStore.deleteBinding(id: wire.id) }
-        // Never interrupt an in-flight turn. Release it as soon as it finishes.
+        // Never interrupt an in-flight turn. Decline any awaiting approval so the turn can finish and release the thread.
+        dismissApprovals(threadId: tid, decision: .decline)
         let lock = threadLock(for: tid)
         if lock.try() {
             defer { lock.unlock(); releaseThreadLock(tid) }
@@ -1588,7 +1848,7 @@ final class CodexEngine: @unchecked Sendable {
         }
     }
 
-    private typealias EffectiveTaskParams = (model: String, effort: String, tier: String, threadId: String, preventConcurrent: Bool, binding: SessionBinding)
+    private typealias EffectiveTaskParams = (model: String, effort: String, tier: String, permissionMode: CodexPermissionMode, effectiveSandbox: String, policy: WorkspacePolicy?, threadId: String, preventConcurrent: Bool, binding: SessionBinding)
     typealias TaskResult = (dict: [String: Any], files: [ChangedFile], diffStat: String, tokens: TokenUsage?, durationMs: Int, text: String, threadId: String, turnId: String?, model: String, effort: String, tier: String?)
 
     private func resolveEffectiveParams(cwd: String?, model: String?, effort: String?, serviceTier: String?,
@@ -1606,12 +1866,15 @@ final class CodexEngine: @unchecked Sendable {
         }
         let result = try PolicyEngine.apply(policy: policy, model: binding.model?.nonempty ?? model?.nonempty,
                                             effort: binding.reasoning_effort?.nonempty ?? effort?.nonempty, sandbox: sandbox,
-                                            threadId: binding.codex_thread_id)
+                                            threadId: binding.codex_thread_id, permissionMode: binding.permissionMode)
+        if result.permissionMode != binding.permissionMode {
+            recordDiag(source: "approval", level: "warn", message: "Workspace policy allow_sandbox restricted \(binding.permissionMode.rawValue) to \(result.permissionMode.rawValue)")
+        }
         let tier = CodexServiceTierOption.canonicalID(binding.service_tier?.nonempty ?? serviceTier?.nonempty ?? defs.serviceTier)
-        return (result.model ?? defs.model, result.effort ?? defs.reasoningEffort, tier, binding.codex_thread_id, result.preventConcurrent, binding)
+        return (result.model ?? defs.model, result.effort ?? defs.reasoningEffort, tier, result.permissionMode, result.effectiveSandbox, policy, binding.codex_thread_id, result.preventConcurrent, binding)
     }
 
-    private enum TurnOwner {
+    private enum TurnOwner: Equatable {
         case background(String)
         case synchronous(String)
     }
@@ -1641,13 +1904,15 @@ final class CodexEngine: @unchecked Sendable {
         model: String,
         effort: String,
         serviceTier: String,
+        permissionMode: CodexPermissionMode,
+        policy: WorkspacePolicy?,
         threadId: String,
         binding: SessionBinding,
         timeoutSec: TimeInterval,
         owner: TurnOwner,
         onProgress: ((String, String?, String) -> Void)? = nil,
         onMilestone: ((String, String) -> Void)? = nil
-    ) throws -> (text: String, threadId: String, turnId: String?, model: String, effort: String, tier: String?, durationMs: Int, tokens: TokenUsage?) {
+    ) throws -> (text: String, threadId: String, turnId: String?, model: String, effort: String, tier: String?, permissionMode: CodexPermissionMode, effectiveSandbox: String, durationMs: Int, tokens: TokenUsage?) {
         let t0 = ProcessInfo.processInfo.systemUptime
         let jobId: String?
         let callId: String?
@@ -1660,20 +1925,27 @@ final class CodexEngine: @unchecked Sendable {
             guard available > 0 else { throw POSIXError(.ETIMEDOUT) }
             return min(available, maximum)
         }
-        func verifyWire() throws {
+        @discardableResult
+        func verifyWire() throws -> SessionBinding {
             let current = try bindingStore.resolveBinding(agyId: binding.agy_conversation_id, cwd: cwd)
-            guard current?.id == binding.id, current?.codex_thread_id == threadId,
-                  current?.rules == binding.rules else {
+            guard let current, current.id == binding.id, current.codex_thread_id == threadId,
+                  current.rules == binding.rules else {
                 throw NSError(domain: "GravdexBinding", code: 403, userInfo: [NSLocalizedDescriptionKey: GravdexL10n.text("任务排队期间连线已切换，请重新派发。", "Wire changed while queued; please dispatch again.")])
             }
+            return current
         }
         try checkJob(jobId)
-        try verifyWire()
+        let initialWire = try verifyWire()
+        let initialEffectiveMode = try PolicyEngine.apply(
+            policy: policy, model: model, effort: effort, sandbox: sandbox,
+            threadId: threadId, permissionMode: initialWire.permissionMode
+        ).permissionMode
+        let initialEffectiveSandbox = initialEffectiveMode.effectiveSandbox(for: sandbox)
         if let callId {
             let now = Date().timeIntervalSince1970
             let call = JobRecord(
                 job_id: callId, binding_id: binding.id, status: "running", phase: "connecting",
-                cwd: cwd, sandbox: sandbox, effective_sandbox: sandbox, model: model, reasoning_effort: effort,
+                cwd: cwd, sandbox: sandbox, effective_sandbox: initialEffectiveSandbox, model: model, reasoning_effort: effort,
                 service_tier: serviceTier, thread_id: threadId, turn_id: nil,
                 prompt_preview: String(GravdexFmt.redactSensitive(prompt).prefix(240)),
                 progress_note: GravdexL10n.text("正在连接", "Connecting"), summary_text: "",
@@ -1693,6 +1965,8 @@ final class CodexEngine: @unchecked Sendable {
         stateLock.lock()
         threadChannels[activeTid] = channel
         activeWireIDs[activeTid] = binding.id
+        activeTurnOwners[activeTid] = owner
+        abortingThreads.remove(activeTid)
         if let callId { liveCalls[callId]?.thread_id = activeTid }
         let prevMeta = persistentThreads[activeTid]
         persistentThreads[activeTid] = PersistentThreadMeta(
@@ -1703,9 +1977,14 @@ final class CodexEngine: @unchecked Sendable {
         if jobId == nil { notifyUI() }
 
         defer {
+            stateLock.withLock { _ = abortingThreads.insert(activeTid) }
+            dismissApprovals(threadId: activeTid, decision: .cancel)
             stateLock.lock()
+            approvalActivityMono.removeValue(forKey: activeTid)
             if threadChannels[activeTid] == nil || threadChannels[activeTid] === channel {
                 activeWireIDs.removeValue(forKey: activeTid)
+                activeTurnOwners.removeValue(forKey: activeTid)
+                abortingThreads.remove(activeTid)
             }
             if threadChannels[activeTid] === channel {
                 turnIDs.removeValue(forKey: activeTid)
@@ -1716,30 +1995,46 @@ final class CodexEngine: @unchecked Sendable {
 
         onProgress?(activeTid, nil, GravdexL10n.text("已连接会话，开始思考…", "Connected to thread, thinking…"))
 
-        let sandboxPolicy: [String: Any] = sandbox == "read-only"
-            ? ["type": "readOnly"]
-            : ["type": "workspaceWrite", "networkAccess": false]
+        try checkJob(jobId)
+        let latestWire = try verifyWire()
+        // Re-read the wire's live permissionMode right before turn/start so queued turns
+        // honor permission downgrades made while waiting on threadLock, and stay clamped by policy.
+        let livePolicyCheck = try PolicyEngine.apply(
+            policy: policy, model: model, effort: effort, sandbox: sandbox,
+            threadId: activeTid, permissionMode: latestWire.permissionMode
+        )
+        let effectiveMode = livePolicyCheck.permissionMode
+        let policyOverrides = effectiveMode.turnStartOverrides(sandbox: sandbox)
+        let effectiveSandbox = policyOverrides.effectiveSandbox
+        if let callId {
+            stateLock.withLock { liveCalls[callId]?.effective_sandbox = effectiveSandbox }
+        } else if let jobId {
+            updateRunningJob(jobId) { j, _ in j.effective_sandbox = effectiveSandbox }
+        }
 
-        let turnParams: [String: Any] = [
+        var turnParams: [String: Any] = [
             "threadId": activeTid,
             "input": [["type": "text", "text": binding.rules.discussionOnly
                 ? "仅参与方案讨论，提供反例、取舍和建议。不要执行命令、修改文件或承担实施任务。\n\n" + prompt
                 : prompt]],
             "cwd": cwd,
-            "approvalPolicy": "never",
-            "sandboxPolicy": sandboxPolicy,
+            "approvalPolicy": policyOverrides.approvalPolicy,
+            "sandboxPolicy": policyOverrides.sandboxPolicy,
             "model": model,
             "effort": effort,
             "serviceTier": serviceTier,
         ]
+        if let reviewer = policyOverrides.approvalsReviewer {
+            turnParams["approvalsReviewer"] = reviewer
+        }
 
-        try checkJob(jobId)
-        try verifyWire()
         let turnRes: [String: Any]
         do {
             turnRes = try sendRequest(method: "turn/start", params: turnParams, timeout: remaining(30))
         } catch {
             if (error as NSError).code == 504 && sandbox == "workspace-write" {
+                stateLock.withLock { _ = abortingThreads.insert(activeTid) }
+                dismissApprovals(threadId: activeTid, turnId: nil, decision: .cancel)
                 awaitWriterStop(thread: activeTid, turn: nil, channel: channel)
             }
             throw error
@@ -1794,11 +2089,19 @@ final class CodexEngine: @unchecked Sendable {
         var turnFailedErr: String?
 
         while true {
+            // Do not charge user approval review time against the turn's idle timeout.
+            if hasPendingApproval(threadId: activeTid) {
+                lastActivity = ProcessInfo.processInfo.systemUptime
+            } else if let wake = consumeApprovalActivity(threadId: activeTid), wake > lastActivity {
+                lastActivity = wake
+            }
             let idle = ProcessInfo.processInfo.systemUptime - lastActivity
             // timeout_sec is the turn's idle budget. A matching event renews it.
             // Startup RPCs still share their original bounded startup budget.
             let rem = timeoutSec - idle
             if rem <= 0 {
+                stateLock.withLock { _ = abortingThreads.insert(activeTid) }
+                dismissApprovals(threadId: activeTid, turnId: turnId, decision: .cancel)
                 if let tidTurn = turnId {
                     _ = try? sendRequest(method: "turn/interrupt", params: ["threadId": activeTid, "turnId": tidTurn], timeout: 5.0)
                 }
@@ -1842,8 +2145,11 @@ final class CodexEngine: @unchecked Sendable {
                             let phase: OrbPhase = completed ? .thinking : .phase(for: kind)
                             let step = JobStep(ts: GravdexFmt.nowISO(), kind: kind, label: label)
                             stateLock.withLock {
-                                liveCalls[callId]?.phase = phase.rawValue
-                                liveCalls[callId]?.progress_note = label
+                                let awaiting = pendingApprovals.contains { $0.request.threadId == activeTid }
+                                if !awaiting {
+                                    liveCalls[callId]?.phase = phase.rawValue
+                                    liveCalls[callId]?.progress_note = label
+                                }
                                 liveCalls[callId]?.updated_at_ts = Date().timeIntervalSince1970
                                 liveCalls[callId]?.steps.append(step)
                                 if let count = liveCalls[callId]?.steps.count, count > 40 {
@@ -1855,6 +2161,51 @@ final class CodexEngine: @unchecked Sendable {
                         onMilestone?(kind, label)
                         if onMilestone == nil { onProgress?(activeTid, turnId, label) }
                     }
+                }
+            } else if method == "item/autoApprovalReview/started" || method == "item/autoApprovalReview/completed" {
+                let review = (params["review"] as? [String: Any]) ?? [:]
+                let status = (review["status"] as? String) ?? ""
+                let label: String
+                if method == "item/autoApprovalReview/started" {
+                    label = GravdexL10n.text("Codex 正在自动风控审查…", "Auto-reviewing action…")
+                } else {
+                    switch status {
+                    case "approved":
+                        label = GravdexL10n.text("自动风控已放行", "Auto-review approved")
+                    case "denied":
+                        label = GravdexL10n.text("自动风控已拒绝", "Auto-review denied")
+                    case "timedOut":
+                        label = GravdexL10n.text("自动风控超时", "Auto-review timed out")
+                    case "aborted":
+                        label = GravdexL10n.text("自动风控已中止", "Auto-review aborted")
+                    default:
+                        label = GravdexL10n.text("自动风控已结束", "Auto-review finished")
+                    }
+                }
+                if let callId {
+                    let step = JobStep(ts: GravdexFmt.nowISO(), kind: "auto_review", label: label)
+                    stateLock.withLock {
+                        if !pendingApprovals.contains(where: { $0.request.threadId == activeTid }) {
+                            liveCalls[callId]?.progress_note = label
+                        }
+                        liveCalls[callId]?.updated_at_ts = Date().timeIntervalSince1970
+                        liveCalls[callId]?.steps.append(step)
+                        if let count = liveCalls[callId]?.steps.count, count > 40 {
+                            liveCalls[callId]?.steps.removeFirst(count - 40)
+                        }
+                    }
+                    notifyUI()
+                }
+                onMilestone?("auto_review", label)
+                if onMilestone == nil { onProgress?(activeTid, turnId, label) }
+            } else if method == "autoApprovalReview/strictReviewRequired" {
+                let label = GravdexL10n.text("已进入严格风控模式", "Strict auto-review enabled")
+                recordDiag(source: "approval", level: "warn", message: label)
+                onMilestone?("auto_review", label)
+                if onMilestone == nil { onProgress?(activeTid, turnId, label) }
+            } else if method == "guardianWarning" {
+                if let msg = (params["message"] as? String)?.nonempty {
+                    recordDiag(source: "approval", level: "warn", message: msg)
                 }
             } else if method == "thread/tokenUsage/updated" {
                 let tu = (params["tokenUsage"] as? [String: Any]) ?? [:]
@@ -1893,16 +2244,19 @@ final class CodexEngine: @unchecked Sendable {
                 NSLocalizedDescriptionKey: GravdexL10n.text("Codex 已结束，但没有返回最终答复。", "Codex finished without a final answer.")
             ])
         }
-        return (text, activeTid, turnId, model, effort, serviceTier, durationMs, lastTokens)
+        return (text, activeTid, turnId, model, effort, serviceTier, effectiveMode, effectiveSandbox, durationMs, lastTokens)
     }
 
     // Acknowledging an interrupt does not mean the process has stopped writing.
     // Keep both locks until a terminal event, confirmed idle state or EOF.
     private func awaitWriterStop(thread: String, turn: String?, channel: ThreadEventChannel) {
         var target = turn
+        stateLock.withLock { _ = abortingThreads.insert(thread) }
+        dismissApprovals(threadId: thread, turnId: target, decision: .cancel)
         while stateLock.withLock({ threadChannels[thread] === channel }) {
             let next = channel.pop(timeout: 2)
             if next.timedOut {
+                dismissApprovals(threadId: thread, turnId: target, decision: .cancel)
                 let result = try? sendRequest(method: "thread/read", params: ["threadId": thread, "includeTurns": false], timeout: 5)
                 let info = result?["thread"] as? [String: Any]
                 let status = (info?["status"] as? [String: Any])?["type"] as? String
@@ -1947,7 +2301,9 @@ final class CodexEngine: @unchecked Sendable {
 
             let res = try executeTurn(
                 prompt: prompt, cwd: targetCwd, sandbox: "read-only",
-                model: resolved.model, effort: resolved.effort, serviceTier: resolved.tier, threadId: resolved.threadId, binding: resolved.binding,
+                model: resolved.model, effort: resolved.effort, serviceTier: resolved.tier,
+                permissionMode: resolved.permissionMode, policy: resolved.policy,
+                threadId: resolved.threadId, binding: resolved.binding,
                 timeoutSec: timeoutSec, owner: .synchronous(callId)
             )
             defer { finishLiveCall(callId, text: res.text, tokens: res.tokens) }
@@ -1967,6 +2323,7 @@ final class CodexEngine: @unchecked Sendable {
             return [
                 "status": "completed", "thread_id": res.threadId, "turn_id": res.turnId ?? "",
                 "model": res.model, "reasoning_effort": res.effort, "service_tier": res.tier ?? "",
+                "permission_mode": resolved.permissionMode.rawValue,
                 "effective_sandbox": "read-only", "sandbox": "read-only", "cwd": targetCwd, "duration_ms": res.durationMs,
                 "token_usage": res.tokens?.toDict() as Any, "text": res.text,
             ]
@@ -2050,11 +2407,13 @@ final class CodexEngine: @unchecked Sendable {
         let started = ProcessInfo.processInfo.systemUptime
         var steps: [JobStep] = []
         let beforeMap = GitAudit.snapshotStatus(cwd: cwd)
-        let turnResult: (text: String, threadId: String, turnId: String?, model: String, effort: String, tier: String?, durationMs: Int, tokens: TokenUsage?)
+        let turnResult: (text: String, threadId: String, turnId: String?, model: String, effort: String, tier: String?, permissionMode: CodexPermissionMode, effectiveSandbox: String, durationMs: Int, tokens: TokenUsage?)
         do {
             turnResult = try executeTurn(
                 prompt: prompt, cwd: cwd, sandbox: sandbox,
-                model: resolved.model, effort: resolved.effort, serviceTier: resolved.tier, threadId: resolved.threadId, binding: resolved.binding,
+                model: resolved.model, effort: resolved.effort, serviceTier: resolved.tier,
+                permissionMode: resolved.permissionMode, policy: resolved.policy,
+                threadId: resolved.threadId, binding: resolved.binding,
                 timeoutSec: timeoutSec, owner: jobId.map(TurnOwner.background) ?? .synchronous(ownerId),
                 onProgress: onProgress, onMilestone: { kind, label in
                     steps.append(JobStep(ts: GravdexFmt.nowISO(), kind: kind, label: label))
@@ -2068,7 +2427,7 @@ final class CodexEngine: @unchecked Sendable {
             let failedMs = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
             telemetryStore.appendRecord(bindingId: resolved.binding.id, callId: jobId == nil ? ownerId : nil,
                 tool: jobId == nil ? "codex_run_task" : "codex_start_task", status: "failed",
-                model: resolved.model, effort: resolved.effort, serviceTier: resolved.tier, sandbox: sandbox, cwd: cwd,
+                model: resolved.model, effort: resolved.effort, serviceTier: resolved.tier, sandbox: resolved.effectiveSandbox, cwd: cwd,
                 threadId: resolved.threadId, jobId: jobId, durationMs: failedMs, tokenUsage: nil,
                 promptPreview: prompt, summaryPreview: "", steps: steps, changedFiles: [], diffStat: "", error: error.localizedDescription
             )
@@ -2091,7 +2450,7 @@ final class CodexEngine: @unchecked Sendable {
 
         telemetryStore.appendRecord(bindingId: resolved.binding.id, callId: jobId == nil ? ownerId : nil,
             tool: jobId == nil ? "codex_run_task" : "codex_start_task", status: "completed",
-            model: turnResult.model, effort: turnResult.effort, serviceTier: turnResult.tier, sandbox: sandbox, cwd: cwd,
+            model: turnResult.model, effort: turnResult.effort, serviceTier: turnResult.tier, sandbox: turnResult.effectiveSandbox, cwd: cwd,
             threadId: turnResult.threadId, jobId: jobId, durationMs: turnResult.durationMs,
             tokenUsage: turnResult.tokens, promptPreview: prompt, summaryPreview: turnResult.text,
             steps: steps, changedFiles: files, diffStat: diffStat, error: nil
@@ -2109,7 +2468,8 @@ final class CodexEngine: @unchecked Sendable {
         let outDict: [String: Any] = [
             "status": "completed", "thread_id": turnResult.threadId, "turn_id": turnResult.turnId ?? "",
             "model": turnResult.model, "reasoning_effort": turnResult.effort, "service_tier": turnResult.tier ?? "",
-            "effective_sandbox": sandbox, "sandbox": sandbox, "cwd": cwd, "duration_ms": turnResult.durationMs,
+            "permission_mode": turnResult.permissionMode.rawValue,
+            "effective_sandbox": turnResult.effectiveSandbox, "sandbox": sandbox, "cwd": cwd, "duration_ms": turnResult.durationMs,
             "token_usage": turnResult.tokens?.toDict() ?? NSNull(), "text": turnResult.text,
             "steps": steps.map { $0.toDict() }, "changed_files": files.map { $0.toDict() }, "diff_stat": diffStat,
         ]
@@ -2158,7 +2518,7 @@ final class CodexEngine: @unchecked Sendable {
 
         let job = JobRecord(
             job_id: jid, binding_id: resolved.binding.id, status: "running", phase: "connecting",
-            cwd: cwd, sandbox: sandbox, effective_sandbox: sandbox, model: resolved.model, reasoning_effort: resolved.effort,
+            cwd: cwd, sandbox: sandbox, effective_sandbox: resolved.effectiveSandbox, model: resolved.model, reasoning_effort: resolved.effort,
             service_tier: resolved.tier, thread_id: resolved.threadId, turn_id: nil,
             prompt_preview: preview, progress_note: GravdexL10n.text("启动中…", "Starting…"), summary_text: "",
             started_at_ts: nowTs, started_at_iso: GravdexFmt.nowISO(), updated_at_ts: nowTs,
@@ -2197,7 +2557,7 @@ final class CodexEngine: @unchecked Sendable {
                                  "Could not save the job. Nothing was started. Check the jobs directory and free space.")])
         }
         if job.binding_id == nil { jobStore.pruneOld() }
-        recordDiag(source: "job", level: "info", message: "Started job \(jid) (effective_sandbox=\(sandbox), \(GravdexFmt.projectName(cwd)))")
+        recordDiag(source: "job", level: "info", message: "Started job \(jid) (effective_sandbox=\(resolved.effectiveSandbox), \(GravdexFmt.projectName(cwd)))")
         notifyUI()
 
         // Run blocking turn execution on a dedicated OS thread rather than DispatchQueue.global(),
@@ -2246,18 +2606,23 @@ final class CodexEngine: @unchecked Sendable {
                     prompt: prompt, cwd: cwd, sandbox: sandbox, timeoutSec: timeoutSec,
                     jobId: jid, bridgeDirection: bridgeDirection, resolved: resolved,
                     onProgress: { tid, turnId, note in
-                        self.updateRunningJob(jid) { j in
+                        self.updateRunningJob(jid) { j, awaitingApproval in
                             j.thread_id = tid
-                            if let t = turnId { j.turn_id = t; j.phase = OrbPhase.thinking.rawValue }
-                            j.progress_note = note
+                            if let t = turnId { j.turn_id = t }
+                            if !awaitingApproval {
+                                if turnId != nil { j.phase = OrbPhase.thinking.rawValue }
+                                j.progress_note = note
+                            }
                         }
                     },
                     onMilestone: { kind, label in
-                        self.updateRunningJob(jid) { j in
+                        self.updateRunningJob(jid) { j, awaitingApproval in
                             j.steps.append(JobStep(ts: GravdexFmt.nowISO(), kind: kind, label: label))
                             if j.steps.count > 40 { j.steps.removeFirst(j.steps.count - 40) }
-                            j.progress_note = label
-                            j.phase = j.orbPhase.rawValue
+                            if !awaitingApproval {
+                                j.progress_note = label
+                                j.phase = OrbPhase.resolve(isRunning: true, status: j.status, steps: j.steps).rawValue
+                            }
                         }
                     }
                 )
@@ -2325,14 +2690,17 @@ final class CodexEngine: @unchecked Sendable {
         return job
     }
 
-    private func updateRunningJob(_ jid: String, mutate: (inout JobRecord) -> Void) {
+    private func updateRunningJob(_ jid: String, mutate: (inout JobRecord, Bool) -> Void) {
         let now = Date().timeIntervalSince1970
         stateLock.lock()
         guard var j = jobs[jid], j.status == "running" else {
             stateLock.unlock()
             return
         }
-        mutate(&j)
+        let awaitingApproval = j.thread_id.map { tid in
+            activeTurnOwners[tid] == .background(jid) && pendingApprovals.contains { $0.request.threadId == tid }
+        } ?? false
+        mutate(&j, awaitingApproval)
         j.elapsed_ms = GravdexFmt.nonnegativeInt((now - j.started_at_ts) * 1000)
         j.updated_at_ts = now
         jobs[jid] = j
@@ -2400,6 +2768,11 @@ final class CodexEngine: @unchecked Sendable {
         guard !j.isTerminal else { stateLock.unlock(); return try visibleJob(j) }
         let tid = j.thread_id
         let turnId = j.turn_id
+        let isActiveOwner = tid.map { activeTurnOwners[$0] == .background(jobId) } ?? false
+        let activeTurnId = turnId ?? tid.flatMap { turnIDs[$0] }
+        if isActiveOwner, let t = tid {
+            abortingThreads.insert(t)
+        }
         if j.status == "running" {
             j.status = "cancelled"
             j.phase = "failed"
@@ -2417,6 +2790,9 @@ final class CodexEngine: @unchecked Sendable {
         // Persist cancelled status and wake waiters immediately before turn/interrupt RPC.
         persistJob(j, version: ver)
         for s in sems { s.signal() }
+        if isActiveOwner, let t = tid {
+            dismissApprovals(threadId: t, turnId: activeTurnId, decision: .cancel)
+        }
         if let t = tid, let turn = turnId {
             _ = try? sendRequest(method: "turn/interrupt", params: ["threadId": t, "turnId": turn], timeout: 5.0)
         }

@@ -478,26 +478,44 @@ enum PolicyEngine {
         effort: String?,
         sandbox: String,
         threadId: String?,
+        permissionMode: CodexPermissionMode = .defaultMode,
         globalURL: URL = GravdexPaths.configDir.appendingPathComponent("codex-mcp-policy.json")
-    ) throws -> (model: String?, effort: String?, threadId: String?, preventConcurrent: Bool) {
-        try apply(policy: loadPolicy(cwd: cwd, globalURL: globalURL), model: model, effort: effort, sandbox: sandbox, threadId: threadId)
+    ) throws -> (model: String?, effort: String?, threadId: String?, preventConcurrent: Bool, permissionMode: CodexPermissionMode, effectiveSandbox: String) {
+        try apply(policy: loadPolicy(cwd: cwd, globalURL: globalURL), model: model, effort: effort, sandbox: sandbox, threadId: threadId, permissionMode: permissionMode)
     }
 
-    static func apply(policy: WorkspacePolicy?, model: String?, effort: String?, sandbox: String, threadId: String?)
-        throws -> (model: String?, effort: String?, threadId: String?, preventConcurrent: Bool) {
+    static func apply(
+        policy: WorkspacePolicy?,
+        model: String?,
+        effort: String?,
+        sandbox: String,
+        threadId: String?,
+        permissionMode: CodexPermissionMode = .defaultMode
+    ) throws -> (model: String?, effort: String?, threadId: String?, preventConcurrent: Bool, permissionMode: CodexPermissionMode, effectiveSandbox: String) {
         guard let pol = policy else {
-            return (model, effort, threadId, true)
+            return (model, effort, threadId, true, permissionMode, permissionMode.effectiveSandbox(for: sandbox))
         }
         if pol.codex_disabled == true {
             throw NSError(domain: "GravdexPolicy", code: 403, userInfo: [
                 NSLocalizedDescriptionKey: "Policy violation: Codex collaboration is disabled for this workspace (.codex-mcp-policy.json).",
             ])
         }
-        if let allowed = pol.allow_sandbox, !allowed.isEmpty, !allowed.contains(sandbox) {
-            throw NSError(domain: "GravdexPolicy", code: 400, userInfo: [
-                NSLocalizedDescriptionKey: "Policy violation: sandbox '\(sandbox)' is not allowed (allowed: \(allowed.joined(separator: ", "))).",
-            ])
+        var effectiveMode = permissionMode
+        if let allowed = pol.allow_sandbox, !allowed.isEmpty {
+            if sandbox == "workspace-write",
+               effectiveMode == .fullAccess,
+               !allowed.contains("danger-full-access"),
+               allowed.contains("workspace-write") {
+                effectiveMode = .ask
+            }
+            let effectiveSandbox = effectiveMode.effectiveSandbox(for: sandbox)
+            if !allowed.contains(effectiveSandbox) {
+                throw NSError(domain: "GravdexPolicy", code: 400, userInfo: [
+                    NSLocalizedDescriptionKey: "Policy violation: sandbox '\(effectiveSandbox)' is not allowed (allowed: \(allowed.joined(separator: ", "))).",
+                ])
+            }
         }
+        let effectiveSandbox = effectiveMode.effectiveSandbox(for: sandbox)
         var effThread = threadId?.trimmingCharacters(in: .whitespaces)
         if effThread?.isEmpty == true { effThread = nil }
         if pol.use_gravdex_bindings != true, let pinned = pol.pinned_thread_id?.trimmingCharacters(in: .whitespaces), !pinned.isEmpty {
@@ -511,7 +529,7 @@ enum PolicyEngine {
         }
         let effModel = (model?.isEmpty == false ? model : nil) ?? (pol.default_model?.isEmpty == false ? pol.default_model : nil)
         let effEffort = (effort?.isEmpty == false ? effort : nil) ?? (pol.default_reasoning_effort?.isEmpty == false ? pol.default_reasoning_effort : nil)
-        return (effModel, effEffort, effThread, pol.prevent_concurrent_writers ?? true)
+        return (effModel, effEffort, effThread, pol.prevent_concurrent_writers ?? true, effectiveMode, effectiveSandbox)
     }
 }
 
@@ -2053,6 +2071,7 @@ final class BindingStore {
         model: String?,
         effort: String?,
         enabled: Bool = true, codexCwd: String? = nil, serviceTier: String? = nil,
+        permissionMode: CodexPermissionMode? = nil,
         rules: WireRules? = nil, commitNewWire: (() throws -> Void)? = nil
     ) throws -> SessionBinding {
         if let reason = rules?.validationError(languageProvider()) { throw Self.denied(reason) }
@@ -2090,6 +2109,7 @@ final class BindingStore {
                 if let m = model { b.model = m.isEmpty ? nil : m }
                 if let e = effort { b.reasoning_effort = e.isEmpty ? nil : e }
                 if let tier = serviceTier { b.service_tier = tier.isEmpty ? nil : tier }
+                if let permissionMode { b.permission_mode = permissionMode.rawValue }
                 if let rules { b.collaboration = rules }
                 b.enabled = enabled
                 b.updated_at = now
@@ -2106,6 +2126,7 @@ final class BindingStore {
                     model: model?.isEmpty == true ? nil : model,
                     reasoning_effort: effort?.isEmpty == true ? nil : effort,
                     service_tier: serviceTier?.isEmpty == true ? nil : serviceTier,
+                    permission_mode: permissionMode?.rawValue,
                     enabled: enabled,
                     created_at: now,
                     updated_at: now,
@@ -2211,7 +2232,7 @@ final class BindingStore {
         }
     }
 
-    func updateBindingConfig(id: String, model: String?, effort: String?, serviceTier: String?) throws -> (SessionBinding, GeminiSyncOutcome) {
+    func updateBindingConfig(id: String, model: String?, effort: String?, serviceTier: String?, permissionMode: CodexPermissionMode? = nil) throws -> (SessionBinding, GeminiSyncOutcome) {
         try lock.withLock {
             var outcome = GeminiSyncOutcome.skipped
             let wire = try editDocument(projects: { $0.bindings.filter { $0.id == id }.map(\.cwd) },
@@ -2220,6 +2241,7 @@ final class BindingStore {
                 doc.bindings[i].model = model?.isEmpty == false ? model : nil
                 doc.bindings[i].reasoning_effort = effort?.isEmpty == false ? effort : nil
                 doc.bindings[i].service_tier = serviceTier?.isEmpty == false ? serviceTier : nil
+                if let permissionMode { doc.bindings[i].permission_mode = permissionMode.rawValue }
                 doc.bindings[i].updated_at = GravdexFmt.nowISO()
                 return doc.bindings[i]
             }

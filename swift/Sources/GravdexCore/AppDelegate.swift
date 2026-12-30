@@ -217,6 +217,7 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         bindRetryTimer = nil
         MCPDispatcher.onBringWindowToFront = nil
         CodexEngine.shared.onJobTerminal = nil
+        CodexEngine.shared.onApprovalRequested = nil
         vm.onMenuBarNeedsUpdate = nil
         vm.onOpenMainWindow = nil
         vm.onQuitRequested = nil
@@ -302,6 +303,12 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
                 self?.vm.scheduleAutoQuotaRefresh()
             }
         }
+        CodexEngine.shared.onApprovalRequested = { [weak self] request in
+            Task { @MainActor in
+                self?.maybePostApprovalNotification(request)
+                self?.vm.refreshLocalState()
+            }
+        }
         if GravdexMeta.supportsUserNotifications {
             UNUserNotificationCenter.current().delegate = self
         }
@@ -310,7 +317,8 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     private func updateStatusBar() {
         guard let btn = statusItem?.button else { return }
         let active = vm.foregroundJob
-        let isRunning = active != nil
+        let pendingApprovalCount = vm.pendingApprovals.count
+        let isRunning = active != nil || pendingApprovalCount > 0
         let offline = !vm.runtime.mcpListening
         let summary = QuotaPresentation.statusBarSummary(codex: vm.quota, agy: vm.agyQuota, lang: vm.language)
 
@@ -335,6 +343,8 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             let title: String
             if offline {
                 title = GravdexL10n.text(" 端口占用", " Port Busy", lang: vm.language)
+            } else if pendingApprovalCount > 0 {
+                title = GravdexL10n.text(" 待批 \(pendingApprovalCount)", " Approve \(pendingApprovalCount)", lang: vm.language)
             } else if let active {
                 let sec = max(0, active.elapsed_ms) / 1000
                 let m = sec / 60, s = sec % 60
@@ -344,7 +354,12 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             }
             if btn.title != title { btn.title = title }
         }
-        if btn.toolTip != summary.tooltip { btn.toolTip = summary.tooltip }
+        let tip = pendingApprovalCount > 0
+            ? GravdexL10n.text("Codex 有 \(pendingApprovalCount) 项操作等待批准 — 点击查看",
+                               "\(pendingApprovalCount) Codex action\(pendingApprovalCount == 1 ? "" : "s") awaiting approval — click to review",
+                               lang: vm.language)
+            : summary.tooltip
+        if btn.toolTip != tip { btn.toolTip = tip }
     }
 
     func showMainWindow(tab: MainTab?) {
@@ -451,12 +466,45 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
         UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
     }
 
+    private func maybePostApprovalNotification(_ request: PendingApprovalRequest) {
+        guard GravdexMeta.supportsUserNotifications else { return }
+        let lang = vm.language
+        let identifier = "gravdex-approval-\(request.id)"
+        let title = GravdexL10n.text(
+            "Codex 请求批准 · \(request.projectName)",
+            "Codex Approval Needed · \(request.projectName)",
+            lang: lang
+        )
+        let body = request.summaryLine(lang: lang)
+        @Sendable func deliver() {
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            content.sound = .default
+            let req = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
+            UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+        }
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            switch settings.authorizationStatus {
+            case .authorized, .provisional:
+                deliver()
+            case .notDetermined:
+                UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                    if granted { deliver() }
+                }
+            default:
+                break
+            }
+        }
+    }
+
     public nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
-        Task { @MainActor in self.showMainWindow(tab: .jobs) }
+        let isApproval = response.notification.request.identifier.hasPrefix("gravdex-approval-")
+        Task { @MainActor in self.showMainWindow(tab: isApproval ? nil : .jobs) }
         completionHandler()
     }
 

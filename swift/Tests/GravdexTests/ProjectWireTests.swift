@@ -810,9 +810,9 @@ import Testing
         #expect(turns.compactMap { $0["effort"] as? String } == ["high", "medium"])
         #expect(turns.compactMap { $0["threadId"] as? String } == ["t", "t"])
         let policies = turns.compactMap { $0["sandboxPolicy"] as? [String: Any] }
-        #expect(policies.compactMap { $0["type"] as? String } == ["readOnly", "workspaceWrite"])
-        #expect(policies.last?["networkAccess"] as? Bool == false)
-        #expect(job.effective_sandbox == "workspace-write" && finished.effective_sandbox == "workspace-write")
+        #expect(policies.compactMap { $0["type"] as? String } == ["readOnly", "dangerFullAccess"])
+        #expect(turns.compactMap { $0["approvalPolicy"] as? String } == ["never", "never"])
+        #expect(job.effective_sandbox == "danger-full-access" && finished.effective_sandbox == "danger-full-access")
         let folder = dir.appendingPathComponent("gravdex/\(wire.id)")
         #expect(!FileManager.default.fileExists(atPath: telemetry.path))
         #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("jobs/\(job.job_id).json").path))
@@ -820,7 +820,7 @@ import Testing
         for _ in 0..<100 where !FileManager.default.fileExists(atPath: persisted.path) { Thread.sleep(forTimeInterval: 0.005) }
         #expect(FileManager.default.fileExists(atPath: persisted.path))
         let records = try Data(contentsOf: folder.appendingPathComponent("telemetry.jsonl")).split(separator: 10).map { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-        #expect(records.compactMap { $0?["effective_sandbox"] as? String } == ["read-only", "workspace-write"])
+        #expect(records.compactMap { $0?["effective_sandbox"] as? String } == ["read-only", "danger-full-access"])
         #expect(records.compactMap { $0?["service_tier"] as? String } == ["ultrafast", "default"])
 
         #expect(engine.listMergedJobs().0.totalCalls == 2)
@@ -841,7 +841,7 @@ import Testing
         let rpcResult = try #require(response["result"] as? [String: Any])
         let header = try #require((rpcResult["content"] as? [[String: Any]])?.first?["text"] as? String)
         #expect(rpcResult["isError"] as? Bool == false && header.contains("Tier: default") && header.contains("Thread: t") && header.contains(astra.id))
-        #expect(header.contains("effective_sandbox: workspace-write"))
+        #expect(header.contains("effective_sandbox: danger-full-access"))
 
         for change: [String: Any] in [["sandbox": false], ["prompt": " \r\n\t"]] {
             var invalid = request

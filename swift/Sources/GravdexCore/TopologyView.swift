@@ -636,7 +636,7 @@ struct TopologyStudioView: View, Equatable {
                     }
                     .padding(.trailing, 8)
                 }
-                .portAnchor("leftViewport").frame(minHeight: 150, maxHeight: .infinity)
+                .portAnchor("leftViewport").frame(minHeight: 96, maxHeight: .infinity)
                 .onChange(of: active?.agy_conversation_id) { id in
                     if let id { reader.scrollTo(id, anchor: .center) }
                 }
@@ -663,22 +663,41 @@ struct TopologyStudioView: View, Equatable {
 
     private func configGroup<Content: View>(_ label: String, @ViewBuilder picker: () -> Content) -> some View {
         HStack(spacing: 4) {
-            Text(label).font(.system(size: 11, weight: .medium)).foregroundColor(palette.muted)
+            Text(label)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(palette.muted)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
             picker().labelsHidden().fixedSize()
         }
     }
 
     private func configurationBar(_ wire: SessionBinding) -> some View {
-        let settings = modelSettings(wire).disabled(!wire.enabled)
+        let primaryRow = modelSettingsPrimary(wire).disabled(!wire.enabled)
+        let secondaryRow = modelSettingsSecondary(wire).disabled(!wire.enabled)
+        let singleRow = HStack(spacing: 8) {
+            primaryRow
+            configDivider
+            secondaryRow
+        }
         let actions = wireActions(wire)
         return ViewThatFits(in: .horizontal) {
             HStack(spacing: 8) {
-                settings
+                singleRow
                 Spacer(minLength: 4)
                 actions
             }
-            VStack(spacing: 8) {
-                HStack { settings; Spacer(minLength: 0) }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack { singleRow; Spacer(minLength: 0) }
+                actions
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) { primaryRow; Spacer(minLength: 0) }
+                HStack(spacing: 8) { secondaryRow; Spacer(minLength: 4); actions }
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) { primaryRow; Spacer(minLength: 0) }
+                HStack(spacing: 8) { secondaryRow; Spacer(minLength: 0) }
                 actions
             }
         }
@@ -687,7 +706,7 @@ struct TopologyStudioView: View, Equatable {
         .padding(.horizontal, 5).padding(.vertical, 3)
     }
 
-    private func modelSettings(_ wire: SessionBinding) -> some View {
+    private func modelSettingsPrimary(_ wire: SessionBinding) -> some View {
         let model = wire.model ?? vm.runtime.defaultModel
         let option = vm.modelOption(for: model)
         let effort = wire.reasoning_effort ?? vm.runtime.defaultEffort
@@ -711,7 +730,15 @@ struct TopologyStudioView: View, Equatable {
                     ForEach(values, id: \.self) { Text($0).tag($0) }
                 }
             }
-            configDivider
+        }
+    }
+
+    private func modelSettingsSecondary(_ wire: SessionBinding) -> some View {
+        let model = wire.model ?? vm.runtime.defaultModel
+        let option = vm.modelOption(for: model)
+        let effort = wire.reasoning_effort ?? vm.runtime.defaultEffort
+        let tier = CodexServiceTierOption.canonicalID(wire.service_tier ?? vm.runtime.serviceTier)
+        return HStack(spacing: 8) {
             configGroup(t("速度", "Speed")) {
                 Picker(t("速度", "Speed"), selection: Binding(get: { tier }, set: { value in
                     if let option { vm.configure(wire, model: option, effort: effort, tier: value) }
@@ -720,6 +747,17 @@ struct TopologyStudioView: View, Equatable {
                     if !values.contains(where: { $0.id == tier }) { Text(vm.speedLabel(tier, model: model)).tag(tier) }
                     ForEach(values) { Text($0.label(lang: vm.language)).tag($0.id) }
                 }
+            }
+            configDivider
+            configGroup(t("权限", "Access")) {
+                PermissionModePicker(
+                    mode: wire.permissionMode,
+                    discussionOnly: wire.rules.discussionOnly,
+                    disabled: !wire.enabled || vm.savingConfiguration,
+                    palette: palette,
+                    language: vm.language,
+                    onSelect: { mode in vm.configurePermission(wire, mode: mode) }
+                )
             }
         }
     }
@@ -898,7 +936,7 @@ struct TopologyStudioView: View, Equatable {
                     }
                     .padding(.leading, 8)
                 }
-                .portAnchor("rightViewport").frame(minHeight: 150, maxHeight: .infinity)
+                .portAnchor("rightViewport").frame(minHeight: 96, maxHeight: .infinity)
                 .onChange(of: active?.codex_thread_id) { id in
                     if let id { reader.scrollTo(id, anchor: .center) }
                 }

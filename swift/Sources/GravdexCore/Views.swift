@@ -2,6 +2,7 @@
 
 import AppKit
 import SwiftUI
+import UserNotifications
 
 // MARK: - Reactive MainActor ViewModel
 
@@ -17,6 +18,7 @@ struct UIStateSnapshot {
     let bindings: [SessionBinding]
     let sessions: [AgySession]
     let messages: [BridgeMessage]
+    var pendingApprovals: [PendingApprovalRequest] = []
     var syncedProjects: Set<String> = []
     var modelOptions: [CodexModelOption]? = nil
     var includesBindings: Bool = true
@@ -91,6 +93,8 @@ final class GravdexViewModel: ObservableObject {
     @Published var bridgeMessages: [BridgeMessage] = [] {
         didSet { feedRevision &+= 1 }
     }
+    @Published var pendingApprovals: [PendingApprovalRequest] = [] { didSet { updateTimer() } }
+    @Published private(set) var resolvingApprovals = Set<String>()
     private(set) var feedRevision = 0
     @Published var wireEditor: WireEditor?
     @Published private(set) var takeovers: [WireTakeover] = []
@@ -250,6 +254,7 @@ final class GravdexViewModel: ObservableObject {
     @Published var isSendingMessage = false
     private let refreshQueue = DispatchQueue(label: "gravdex.ui.refresh", qos: .userInitiated)
     private let wireQueue = DispatchQueue(label: "gravdex.ui.wires", qos: .userInitiated)
+    private let approvalQueue = DispatchQueue(label: "gravdex.ui.approval", qos: .userInitiated)
     var scheduledRefreshInterval: TimeInterval? { timer?.timeInterval }
     private var observing = false
     private var isRefreshing = false
@@ -261,7 +266,7 @@ final class GravdexViewModel: ObservableObject {
     private var lastAgyActivityMono: TimeInterval? = nil
     var isQuotaSurfaceVisible: Bool { isPopoverShown || (isMainWindowVisible && activeTab == .overview) }
     var refreshInterval: Double {
-        if isPopoverShown || !runningJobs.isEmpty || (isMainWindowVisible && activeTab == .runtime) {
+        if isPopoverShown || !runningJobs.isEmpty || !pendingApprovals.isEmpty || (isMainWindowVisible && activeTab == .runtime) {
             return 1
         }
         return isMainWindowVisible ? 5 : 60
@@ -366,7 +371,7 @@ final class GravdexViewModel: ObservableObject {
         let next = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.observing else { return }
-                let frequent = self.isPopoverShown || self.activeTab == .runtime || !self.runningJobs.isEmpty
+                let frequent = self.isPopoverShown || self.activeTab == .runtime || !self.runningJobs.isEmpty || !self.pendingApprovals.isEmpty
                 if frequent || ProcessInfo.processInfo.systemUptime - self.lastRefresh >= 5 {
                     self.refreshLocalState(periodic: true)
                 }
@@ -425,6 +430,7 @@ final class GravdexViewModel: ObservableObject {
                 bindings: doc?.bindings ?? [],
                 sessions: sessions,
                 messages: messages,
+                pendingApprovals: engine.listPendingApprovals(),
                 syncedProjects: synced,
                 modelOptions: options,
                 includesBindings: includeBindings,
@@ -472,6 +478,11 @@ final class GravdexViewModel: ObservableObject {
             rt.codexRssMb = runtime.codexRssMb
         }
         if runtime != rt { runtime = rt }
+        if pendingApprovals != snapshot.pendingApprovals {
+            pendingApprovals = snapshot.pendingApprovals
+            let liveIds = Set(snapshot.pendingApprovals.map(\.id))
+            if !resolvingApprovals.isEmpty { resolvingApprovals.formIntersection(liveIds) }
+        }
         if snapshot.includesSyncedProjects && syncedProjects != snapshot.syncedProjects {
             syncedProjects = snapshot.syncedProjects
         }
@@ -685,7 +696,7 @@ final class GravdexViewModel: ObservableObject {
             let effort = codex.reasoning_effort.isEmpty ? runtime.defaultEffort : codex.reasoning_effort
             let choice = modelOptionsById[model]?.selection(effort: effort, tier: runtime.serviceTier)
             let request = WireTakeover(pair: pair, rules: rules, model: model, effort: choice?.effort ?? effort,
-                                       tier: choice?.tier ?? runtime.serviceTier)
+                                       tier: choice?.tier ?? runtime.serviceTier, permissionMode: .defaultMode)
             takeovers.append(request)
             attemptTakeover(request)
         }
@@ -909,24 +920,98 @@ final class GravdexViewModel: ObservableObject {
         }
     }
 
-    func configure(_ wire: SessionBinding, model: CodexModelOption, effort: String?, tier: String?) {
+    func configure(_ wire: SessionBinding, model: CodexModelOption, effort: String?, tier: String?, permissionMode: CodexPermissionMode? = nil) {
         guard !savingConfiguration else { return }
         savingConfiguration = true
         let choice = model.selection(effort: effort, tier: tier)
         refreshQueue.async { [weak self, engine] in
-            let result = Result { try engine.bindingStore.updateBindingConfig(id: wire.id, model: model.id, effort: choice.effort, serviceTier: choice.tier) }
+            let result = Result {
+                try engine.bindingStore.updateBindingConfig(
+                    id: wire.id, model: model.id, effort: choice.effort,
+                    serviceTier: choice.tier, permissionMode: permissionMode
+                )
+            }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.savingConfiguration = false
                 switch result {
                 case .success(let (updated, outcome)):
                     if let i = self.bindings.firstIndex(where: { $0.id == wire.id }) { self.bindings[i] = updated }
-                    self.showToast(self.configLabel(updated) + (outcome == .skipped
+                    let summary = permissionMode.map { $0.title(lang: self.language) } ?? self.configLabel(updated)
+                    self.showToast(summary + (outcome == .skipped
                         ? self.t(" · GEMINI.md 同步失败", " · GEMINI.md sync failed")
                         : self.t(" · 已保存", " · Saved")))
                     self.refreshLocalState()
                 case .failure(let error): self.showToast(error.localizedDescription)
                 }
+            }
+        }
+    }
+
+    func configurePermission(_ wire: SessionBinding, mode: CodexPermissionMode) {
+        guard !savingConfiguration else { return }
+        savingConfiguration = true
+        if mode != .fullAccess && GravdexMeta.supportsUserNotifications {
+            UNUserNotificationCenter.current().getNotificationSettings { settings in
+                if settings.authorizationStatus == .notDetermined {
+                    UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+                }
+            }
+        }
+        refreshQueue.async { [weak self, engine] in
+            let result = Result {
+                try engine.bindingStore.updateBindingConfig(
+                    id: wire.id, model: wire.model, effort: wire.reasoning_effort,
+                    serviceTier: wire.service_tier, permissionMode: mode
+                )
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.savingConfiguration = false
+                switch result {
+                case .success(let (updated, outcome)):
+                    if let i = self.bindings.firstIndex(where: { $0.id == wire.id }) { self.bindings[i] = updated }
+                    let suffix: String
+                    if outcome == .skipped {
+                        suffix = self.t(" · GEMINI.md 同步失败", " · GEMINI.md sync failed")
+                    } else if self.runningJob(for: wire) != nil {
+                        suffix = self.t(" · 已保存（下轮生效）", " · Saved (next turn)")
+                    } else {
+                        suffix = self.t(" · 已生效", " · Active")
+                    }
+                    self.showToast(mode.title(lang: self.language) + suffix)
+                    self.refreshLocalState()
+                case .failure(let error): self.showToast(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    func resolveApproval(_ request: PendingApprovalRequest, decision: ApprovalDecision) {
+        guard !resolvingApprovals.contains(request.id) else { return }
+        resolvingApprovals.insert(request.id)
+        approvalQueue.async { [weak self, engine] in
+            let resolved = engine.resolveApproval(id: request.id, decision: decision)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.resolvingApprovals.remove(request.id)
+                self.pendingApprovals.removeAll { $0.id == request.id }
+                if GravdexMeta.supportsUserNotifications {
+                    UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["gravdex-approval-\(request.id)"])
+                }
+                if resolved {
+                    let msg: String
+                    switch decision {
+                    case .accept: msg = self.t("已允许本次操作", "Allowed once")
+                    case .acceptForSession: msg = self.t("已允许本会话同类操作", "Allowed for session")
+                    case .decline: msg = self.t("已拒绝该操作", "Declined action")
+                    case .cancel: msg = self.t("已拒绝并中断回合", "Declined and aborted turn")
+                    }
+                    self.showToast(msg)
+                } else {
+                    self.showToast(self.t("该审批请求已失效或已被处理", "Approval request already expired or resolved"))
+                }
+                self.refreshLocalState()
             }
         }
     }
@@ -1087,6 +1172,15 @@ struct GravdexRootView: View {
 
             VStack(spacing: 0) {
                 topBar
+                if !vm.pendingApprovals.isEmpty {
+                    ApprovalBannerStack(
+                        requests: vm.pendingApprovals,
+                        resolving: vm.resolvingApprovals,
+                        palette: palette,
+                        language: vm.language,
+                        onDecide: { req, decision in vm.resolveApproval(req, decision: decision) }
+                    )
+                }
                 if let warning = vm.desktopWarning {
                     HStack {
                         Label(warning, systemImage: "exclamationmark.triangle").foregroundColor(palette.warn)
@@ -1198,7 +1292,9 @@ struct GravdexRootView: View {
                 Text("Gravdex")
                     .font(.system(size: 15.5, weight: .bold))
                     .foregroundColor(palette.text)
-                if !vm.runningJobs.isEmpty {
+                if !vm.pendingApprovals.isEmpty {
+                    StatusPill(text: t("待批准 \(vm.pendingApprovals.count)", "\(vm.pendingApprovals.count) Approval\(vm.pendingApprovals.count == 1 ? "" : "s")"), color: palette.warn, dot: true)
+                } else if !vm.runningJobs.isEmpty {
                     StatusPill(text: t("\(vm.runningJobs.count) 运行中", "\(vm.runningJobs.count) Running"), color: palette.warn, dot: true)
                 } else if vm.runtime.mcpListening {
                     StatusPill(text: t("纯 Swift 单进程 · MCP 就绪", "Pure Swift · MCP Ready"), color: palette.ok, dot: true)
@@ -2227,13 +2323,26 @@ struct MenuBarPopoverView: View {
                 Text("Gravdex")
                     .font(.system(size: 14.5, weight: .bold))
                 Spacer()
-                if !vm.runningJobs.isEmpty {
+                if !vm.pendingApprovals.isEmpty {
+                    StatusPill(text: t("待批准 \(vm.pendingApprovals.count)", "Approve \(vm.pendingApprovals.count)"), color: palette.warn, dot: true).padding(0.5)
+                } else if !vm.runningJobs.isEmpty {
                     StatusPill(text: t("\(vm.runningJobs.count) 运行中", "\(vm.runningJobs.count) Running"), color: palette.warn, dot: true).padding(0.5)
                 } else if vm.runtime.mcpListening {
                     StatusPill(text: t("MCP 运行健康", "MCP Healthy"), color: palette.ok, dot: true).padding(0.5)
                 } else {
                     StatusPill(text: t("端口异常", "Port Issue"), color: palette.err, dot: true).padding(0.5)
                 }
+            }
+
+            // 1b. Pending Interactive Approval Card (highest priority when Codex asks)
+            if !vm.pendingApprovals.isEmpty {
+                PopoverApprovalCard(
+                    requests: vm.pendingApprovals,
+                    resolving: vm.resolvingApprovals,
+                    palette: palette,
+                    language: vm.language,
+                    onDecide: { req, decision in vm.resolveApproval(req, decision: decision) }
+                )
             }
 
             // 2. Active Session Wire Card

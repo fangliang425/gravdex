@@ -1091,6 +1091,7 @@ struct SessionBinding: Codable, Equatable, Identifiable {
     var model: String?
     var reasoning_effort: String?
     var service_tier: String? = nil
+    var permission_mode: String? = nil
     var enabled: Bool
     var created_at: String?
     var updated_at: String?
@@ -1105,6 +1106,7 @@ struct SessionBinding: Codable, Equatable, Identifiable {
     }
 
     var rules: WireRules { collaboration ?? WireRules() }
+    var permissionMode: CodexPermissionMode { CodexPermissionMode(canonical: permission_mode) ?? .defaultMode }
 }
 
 struct BindingsDocument: Codable {
@@ -1308,6 +1310,7 @@ extension SessionBinding {
         model = try fields.decodeIfPresent(String.self, forKey: .model)
         reasoning_effort = try fields.decodeIfPresent(String.self, forKey: .reasoning_effort)
         service_tier = try fields.decodeIfPresent(String.self, forKey: .service_tier)
+        permission_mode = try fields.decodeIfPresent(String.self, forKey: .permission_mode)
         enabled = try fields.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         created_at = try fields.decodeIfPresent(String.self, forKey: .created_at)
         updated_at = try fields.decodeIfPresent(String.self, forKey: .updated_at)

@@ -25,6 +25,7 @@ struct GravdexPalette: Equatable {
     let warn: Color
     let err: Color
     let purple: Color
+    let primaryButton: Color
 
     static let dark = GravdexPalette(buildDark: true)
     static let light = GravdexPalette(buildDark: false)
@@ -55,6 +56,9 @@ struct GravdexPalette: Equatable {
         warn = Self.tone(isDark, 0xf59e0b, 0xa74d08)
         err = Self.tone(isDark, 0xff7171, 0xc62222)
         purple = Self.tone(isDark, 0x999ffa, 0x6d28d9)
+        primaryButton = isDark
+            ? Color(.sRGB, red: 0.145, green: 0.388, blue: 0.922)
+            : Color(.sRGB, red: 0.114, green: 0.306, blue: 0.847)
     }
 
     static func == (lhs: GravdexPalette, rhs: GravdexPalette) -> Bool {
@@ -545,6 +549,7 @@ struct StatusPill: View {
     let text: String
     let color: Color
     var dot: Bool = false
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         HStack(spacing: 5) {
@@ -557,7 +562,16 @@ struct StatusPill: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
-        .background(Capsule().fill(color.opacity(0.13)))
+        .background {
+            if colorScheme == .light {
+                ZStack {
+                    Capsule().fill(Color.white)
+                    Capsule().fill(color.opacity(0.08))
+                }
+            } else {
+                Capsule().fill(color.opacity(0.13))
+            }
+        }
         .overlay(Capsule().strokeBorder(color.opacity(0.32), lineWidth: 1))
     }
 }

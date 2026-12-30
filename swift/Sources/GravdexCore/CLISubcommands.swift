@@ -447,6 +447,9 @@ public enum CLISubcommands {
     private static func runMCPStdio(inlineCards: Bool) -> Int32 {
         Darwin.signal(SIGPIPE, SIG_IGN)
         let engine = CodexEngine.shared
+        // Headless CLI fallback has no UI to answer interactive ServerRequest approvals;
+        // desktop-relayed calls run inside Gravdex.app where interactive approvals stay enabled.
+        engine.setInteractiveApprovalsEnabled(false)
         let relay = StdioRelay(engine: engine)
         let group = DispatchGroup()
         let cards = inlineCards ? InlineCards(engine: engine, workers: group) : nil
