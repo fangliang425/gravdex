@@ -305,10 +305,10 @@ import Testing
         let preSignedArgs = try #require(preTool("codex_ask", ["prompt": "after-rotate-1"])["overwrite"] as? [String: Any])
         #expect(preSignedArgs["thread_id"] as? String == "t1")
 
-        // Rotate t1 -> t2 with handoff summary & default autoArchiveRotated == true (archiveOld: nil).
-        let rot1 = try #require(try engine.rotateWireContext(bindingId: wire.id, carrySummary: true, archiveOld: nil, reason: "manual"))
+        // Rotate t1 -> t2 (unprimed to exercise pending_handoff fallback retry path) with default autoArchiveRotated == true.
+        let rot1 = try #require(try engine.rotateWireContext(bindingId: wire.id, carrySummary: true, archiveOld: nil, reason: "manual", primeThread: false))
         #expect(rot1.previousThreadId == "t1" && rot1.wire.codex_thread_id == "t2" && rot1.wire.threadGeneration == 2)
-        #expect(rot1.archivedOldThread == true && rot1.carriedHandoff == true)
+        #expect(rot1.archivedOldThread == true && rot1.carriedHandoff == true && rot1.primedThread == false)
         #expect(try store.changedInstructions(conversation: "a", cwd: dir.path) == nil)
 
         // NOW collect the pending InlineCards card-... receipt from t1 AFTER wire rotated to t2!
@@ -431,8 +431,8 @@ import Testing
         ])
         #expect(((sub1Wait["result"] as? [String: Any])?["structuredContent"] as? [String: Any])?["thread_id"] as? String == "t2")
 
-        let rot2 = try #require(try engine.rotateWireContext(bindingId: wire.id, carrySummary: false, archiveOld: nil, reason: "manual-blank"))
-        #expect(rot2.wire.codex_thread_id == "t3" && rot2.archivedOldThread == false && rot2.carriedHandoff == false)
+        let rot2 = try #require(try engine.rotateWireContext(bindingId: wire.id, carrySummary: false, archiveOld: nil, reason: "manual-blank", primeThread: false))
+        #expect(rot2.wire.codex_thread_id == "t3" && rot2.archivedOldThread == false && rot2.carriedHandoff == false && rot2.primedThread == false)
 
         let sub2Send = try sendChild([
             "jsonrpc": "2.0", "id": 12, "method": "tools/call",
@@ -717,17 +717,19 @@ import Testing
         let after1 = try #require(store.loadDocument().bindings.first(where: { $0.id == wire.id }))
         #expect(after1.codex_thread_id == "t1" && after1.compactionCount == 1 && after1.contextWindowTokens == 0)
 
-        // 2. Second compaction reaches threshold == 2 -> auto-rotates t1 -> t-auto-2 and finishes archival cleanly.
+        // 2. Second compaction reaches threshold == 2 -> auto-rotates t1 -> t-auto-2, primes with handoff, and finishes archival cleanly.
         _ = try engine.ask(prompt: "compact-second", cwd: dir.path, model: nil, effort: nil, threadId: "t1", agyId: "a")
         try waitUntil {
             !engine.isRotatingContext(bindingId: wire.id)
                 && store.loadDocument().bindings.first(where: { $0.id == wire.id })?.codex_thread_id == "t-auto-2"
         }
         let after2 = try #require(store.loadDocument().bindings.first(where: { $0.id == wire.id }))
-        #expect(after2.threadGeneration == 2 && after2.compactionCount == 0 && after2.previousThreadIds == ["t1"] && after2.pending_handoff != nil)
+        // Handoff was already delivered inside the priming turn on t-auto-2, so pending_handoff is cleared (no duplicate).
+        #expect(after2.threadGeneration == 2 && after2.compactionCount == 0 && after2.generationTurnCount == 0
+            && after2.previousThreadIds == ["t1"] && after2.pending_handoff == nil)
 
         // 3. Async startTask hitting >= 85% context window triggers auto-rotation t-auto-2 -> t-auto-3!
-        //    Disabling carryHandoff must be respected by auto-rotation (no pending_handoff written).
+        //    Disabling carryHandoff must be respected by auto-rotation (priming prompt carries NO handoff, pending_handoff == nil).
         _ = try store.updateContextSettings(id: wire.id, carryHandoff: false)
         let hwJob = try engine.startTask(prompt: "high-window", cwd: dir.path, sandbox: "read-only", agyId: "a", bridgeDirection: "user_to_codex")
         let hwDone = try engine.waitTask(jobId: hwJob.job_id, maxWaitSec: 5)
@@ -752,6 +754,14 @@ import Testing
         let archivedIds = rpcs.filter { $0["method"] as? String == "thread/archive" }.compactMap { ($0["params"] as? [String: Any])?["threadId"] as? String }
         #expect(startCount == 2)
         #expect(archivedIds == ["t1", "t-auto-2"])
+        let primeTurns = rpcs.filter { $0["method"] as? String == "turn/start" }.compactMap { $0["params"] as? [String: Any] }.filter {
+            (((($0["input"] as? [[String: Any]])?.first?["text"] as? String) ?? "").contains("[Gravdex] Fresh context initialized"))
+        }
+        try #require(primeTurns.count == 2)
+        let prime2Text = ((primeTurns[0]["input"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
+        let prime3Text = ((primeTurns[1]["input"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
+        #expect(primeTurns[0]["threadId"] as? String == "t-auto-2" && prime2Text.contains("<gravdex_context_handoff>"))
+        #expect(primeTurns[1]["threadId"] as? String == "t-auto-3" && !prime3Text.contains("<gravdex_context_handoff>"))
 
         // 5. Manual rotation while busy throws exact 409; allowBusySkip returns nil; expectedThreadId mismatch returns nil; missing returns 404.
         try Data().write(to: holdFile)
@@ -803,6 +813,12 @@ import Testing
             elif m == "thread/start":
                 gen += 1
                 res = {"thread": {"id": f"vm-t{gen}", "cwd": str(root)}}
+            elif m == "turn/start":
+                tid = (req.get("params") or {}).get("threadId", "")
+                turn_id = f"vm-turn-{req['id']}"
+                print(json.dumps({"id": req["id"], "result": {"turn": {"id": turn_id}}}), flush=True)
+                print(json.dumps({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed"}}}), flush=True)
+                continue
             else:
                 res = {}
             print(json.dumps({"id": req["id"], "result": res}), flush=True)
@@ -1013,6 +1029,11 @@ import Testing
             elif method == "turn/start":
                 tid = params.get("threadId", "")
                 turn_id = f"turn-{req['id']}"
+                prompt_text = ((params.get("input") or [{}])[0] or {}).get("text", "")
+                if "[Gravdex] Fresh context initialized" in prompt_text:
+                    # Simulate offline priming failure so t3/t4 remain 0-turn threads omitted from thread/list!
+                    print(json.dumps({"id": req["id"], "error": {"code": -32000, "message": "offline-prime-skip"}}), flush=True)
+                    continue
                 if tid in st["threads"]:
                     st["threads"][tid]["turns"] += 1
                     st["threads"][tid]["preview"] = "first-turn-preview"
@@ -1134,5 +1155,261 @@ import Testing
         try engine.disconnectWire(liveW2)
         let afterDisconnect = engine.listCodexThreads(limit: 100, force: true)
         #expect(!afterDisconnect.contains { $0.id == "t4" })
+    }
+
+    // MARK: - 7. Canonical Project Assignment, Priming Visibility in Codex Desktop & Legacy Repair
+
+    @Test func projectAssignmentPrimingCodexDesktopVisibilityAndRepair() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let codexHome = dir.appendingPathComponent("codex-home", isDirectory: true)
+        try FileManager.default.createDirectory(at: codexHome, withIntermediateDirectories: true)
+        let stateDB = codexHome.appendingPathComponent("state_5.sqlite")
+        let projectDir = dir.appendingPathComponent("auto-trading-system", isDirectory: true)
+        try FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
+
+        // Seed real SQLite state_5.sqlite matching Codex Desktop's projects, project_roots, and threads tables.
+        let seedScript = #"""
+        import sqlite3, sys
+        db_path, proj_path = sys.argv[1], sys.argv[2]
+        db = sqlite3.connect(db_path)
+        db.executescript("""
+        CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}', position INTEGER NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
+        CREATE TABLE project_roots (project_id TEXT NOT NULL, position INTEGER NOT NULL, path TEXT NOT NULL, PRIMARY KEY (project_id, position));
+        CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, project_id TEXT, archived INTEGER NOT NULL DEFAULT 0, attached_thread_parent_id TEXT, updated_at INTEGER NOT NULL DEFAULT 0);
+        """)
+        db.execute("INSERT INTO projects VALUES ('proj-auto', 'auto-trading-system', '{}', 0, 1000, 1000)")
+        db.execute("INSERT INTO project_roots VALUES ('proj-auto', 0, ?)", (proj_path,))
+        db.execute("INSERT INTO threads VALUES ('t1', ?, 'proj-auto', 0, NULL, 1000)", (proj_path,))
+        db.execute("INSERT INTO threads VALUES ('t-unassigned', ?, NULL, 0, NULL, 1000)", (proj_path,))
+        db.execute("INSERT INTO threads VALUES ('t-stale-rot', ?, NULL, 0, NULL, 1000)", (proj_path,))
+        db.commit()
+        db.close()
+        """#
+        let seedProc = Process()
+        seedProc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        seedProc.arguments = ["-c", seedScript, stateDB.path, projectDir.path]
+        try seedProc.run()
+        seedProc.waitUntilExit()
+        try #require(seedProc.terminationStatus == 0)
+
+        let catalog = CodexCatalog(codexHome: codexHome)
+        #expect(catalog.canonicalAppServerProjectId(threadId: "t1", cwd: projectDir.path) == "proj-auto")
+        #expect(catalog.canonicalAppServerProjectId(threadId: nil, previousThreadIds: ["t1"], cwd: projectDir.path) == "proj-auto")
+        #expect(catalog.canonicalAppServerProjectId(threadId: "t-unassigned", cwd: projectDir.path) == "proj-auto")
+
+        let exe = dir.appendingPathComponent("codex-desktop-sim")
+        let rpcLog = dir.appendingPathComponent("desktop-rpc.jsonl")
+        let failPrimeFlag = dir.appendingPathComponent("fail-prime")
+        let rejectProjectIdFlag = dir.appendingPathComponent("reject-project-id")
+        let program = #"""
+        #!/usr/bin/python3
+        import json, pathlib, sys, time
+        root = pathlib.Path(__file__).parent
+        log = root / "desktop-rpc.jsonl"
+        seq = 1
+        threads = {
+            "t1": {"id": "t1", "cwd": str(root / "auto-trading-system"), "projectId": "proj-auto", "name": "Advisor", "preview": "initial", "archived": False, "updatedAt": 1000},
+            "t-unassigned": {"id": "t-unassigned", "cwd": str(root / "auto-trading-system"), "projectId": None, "name": "Legacy", "preview": "legacy", "archived": False, "updatedAt": 1001},
+            "t-stale-rot": {"id": "t-stale-rot", "cwd": str(root / "auto-trading-system"), "projectId": None, "name": "Advisor (#3)", "preview": "", "archived": False, "updatedAt": 1002},
+        }
+        exp_enabled = False
+        for line in sys.stdin:
+            req = json.loads(line)
+            if "id" not in req: continue
+            method = req["method"]
+            params = req.get("params") or {}
+            with log.open("a") as f:
+                f.write(json.dumps({"method": method, "params": params}) + "\n")
+            if method == "initialize":
+                exp_enabled = bool((params.get("capabilities") or {}).get("experimentalApi"))
+                print(json.dumps({"id": req["id"], "result": {"userAgent": "codex-desktop-sim"}}), flush=True)
+            elif method == "account/read":
+                print(json.dumps({"id": req["id"], "result": {"account": {"type": "chatgpt"}}}), flush=True)
+            elif method == "model/list":
+                print(json.dumps({"id": req["id"], "result": {"data": [{"id": "gpt-6.3-astra", "displayName": "Astra", "defaultReasoningEffort": "high", "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "high"}, {"reasoningEffort": "xhigh"}], "defaultServiceTier": "default", "serviceTiers": []}]}}), flush=True)
+            elif method == "thread/start":
+                if "projectId" in params and not exp_enabled:
+                    print(json.dumps({"id": req["id"], "error": {"code": -32600, "message": "experimentalApi required"}}), flush=True)
+                    continue
+                if "projectId" in params and (root / "reject-project-id").exists():
+                    print(json.dumps({"id": req["id"], "error": {"code": -32600, "message": "unknown projectId"}}), flush=True)
+                    continue
+                seq += 1
+                tid = f"t{seq}"
+                threads[tid] = {
+                    "id": tid, "cwd": params.get("cwd", ""), "projectId": params.get("projectId"),
+                    "name": "", "preview": "", "archived": False, "updatedAt": int(time.time())
+                }
+                print(json.dumps({"id": req["id"], "result": {"thread": {"id": tid, "cwd": params.get("cwd", ""), "projectId": params.get("projectId")}}}), flush=True)
+            elif method == "thread/name/set":
+                tid = params.get("threadId", "")
+                if tid in threads: threads[tid]["name"] = params.get("name", "")
+                print(json.dumps({"id": req["id"], "result": {}}), flush=True)
+            elif method == "thread/metadata/update":
+                tid = params.get("threadId", "")
+                if tid in threads and "projectId" in params:
+                    threads[tid]["projectId"] = params["projectId"]
+                print(json.dumps({"id": req["id"], "result": {"thread": threads.get(tid, {"id": tid})}}), flush=True)
+            elif method == "thread/resume":
+                tid = params.get("threadId", "")
+                t = threads.get(tid, {"id": tid, "cwd": str(root / "auto-trading-system"), "projectId": None, "preview": "existing"})
+                print(json.dumps({"id": req["id"], "result": {"thread": {"id": tid, "cwd": t["cwd"], "projectId": t.get("projectId"), "preview": t.get("preview", "")}}}), flush=True)
+            elif method == "thread/archive":
+                tid = params.get("threadId", "")
+                if tid in threads: threads[tid]["archived"] = True
+                print(json.dumps({"id": req["id"], "result": {}}), flush=True)
+            elif method == "thread/list":
+                pid = params.get("projectId")
+                rows = [
+                    t for t in threads.values()
+                    if not t["archived"] and t["preview"] != "" and (pid is None or t.get("projectId") == pid)
+                ]
+                print(json.dumps({"id": req["id"], "result": {"data": rows}}), flush=True)
+            elif method == "turn/start":
+                tid = params.get("threadId", "")
+                text = ((params.get("input") or [{}])[0] or {}).get("text", "")
+                if (root / "fail-prime").exists() and "[Gravdex] Fresh context initialized" in text:
+                    print(json.dumps({"id": req["id"], "error": {"code": -32000, "message": "rate-limited"}}), flush=True)
+                    continue
+                turn_id = f"turn-{req['id']}"
+                if tid in threads and threads[tid]["preview"] == "":
+                    threads[tid]["preview"] = text[:80]
+                print(json.dumps({"id": req["id"], "result": {"turn": {"id": turn_id}}}), flush=True)
+                if tid == "t2" and "[Gravdex] Fresh context initialized" in text:
+                    # Emit an unexpected server approval request during silent priming -> MUST auto-reply without queueing in GUI!
+                    print(json.dumps({"id": 9001, "method": "item/commandExecution/requestApproval", "params": {"threadId": tid, "turnId": turn_id, "itemId": "i-prime", "command": "ls"}}), flush=True)
+                    for reply_line in sys.stdin:
+                        reply = json.loads(reply_line)
+                        if reply.get("id") == 9001:
+                            with log.open("a") as f:
+                                f.write(json.dumps({"method": "__approval_reply", "params": reply}) + "\n")
+                            break
+                print(json.dumps({"method": "item/completed", "params": {"threadId": tid, "item": {"type": "agentMessage", "phase": "final_answer", "text": "Ready."}}}), flush=True)
+                print(json.dumps({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed"}}}), flush=True)
+            else:
+                print(json.dumps({"id": req["id"], "result": {}}), flush=True)
+        """#
+        try Data(program.utf8).write(to: exe)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: exe.path)
+
+        let store = makeStore(in: dir)
+        let wire = try store.upsertBinding(
+            agyId: "a-auto", agyTitle: "Advisor", codexId: "t1", codexTitle: "Advisor",
+            cwd: projectDir.path, model: "gpt-6.3-astra", effort: "xhigh"
+        )
+        _ = try store.appendMessage(bindingId: wire.id, agyId: "a-auto", codexId: "t1", direction: "codex_to_agy", content: "Previous conclusion ready.", status: "completed")
+
+        let engine = CodexEngine(
+            jobStore: JobFileStore(dir: dir.appendingPathComponent("jobs")),
+            telemetryStore: TelemetryStore(fileURL: dir.appendingPathComponent("stats")),
+            bindingStore: store,
+            quotaURL: dir.appendingPathComponent("q"),
+            configURL: dir.appendingPathComponent("defaults"),
+            codexCatalog: catalog,
+            binaryLookup: { exe.path },
+            agyBinaryLookup: { nil }
+        )
+        defer { engine.shutdown() }
+
+        // Warm model options so fastestPrimeEffort sees gpt-6.3-astra supports "low" even though wire uses "xhigh".
+        _ = engine.listModelOptions(force: true)
+
+        // 1. Default rotateWireContext (primeThread: true) assigns projectId="proj-auto", primes with read-only low-effort turn BEFORE archiving t1,
+        //    auto-cancels any unexpected approval during silent priming (zero GUI leak), absorbs handoff cleanly, and makes t2 IMMEDIATELY visible!
+        let rot1 = try #require(try engine.rotateWireContext(bindingId: wire.id, carrySummary: true, archiveOld: true, reason: "manual"))
+        #expect(rot1.wire.codex_thread_id == "t2" && rot1.primedThread == true && rot1.archivedOldThread == true && rot1.carriedHandoff == true)
+        #expect(rot1.wire.pending_handoff == nil && rot1.wire.generationTurnCount == 0)
+        #expect(engine.listPendingApprovals().isEmpty)
+
+        let visibleAfterRot = engine.listCodexThreads(limit: 50, force: true)
+        #expect(visibleAfterRot.contains { $0.id == "t2" && $0.preview.contains("<gravdex_context_handoff>") })
+        #expect(!visibleAfterRot.contains { $0.id == "t1" })
+
+        // 2. When priming fails (rate-limited/offline), rotation STILL succeeds cleanly with pending_handoff armed as fallback!
+        try Data().write(to: failPrimeFlag)
+        let rot2 = try #require(try engine.rotateWireContext(bindingId: wire.id, carrySummary: true, archiveOld: true, reason: "manual-offline"))
+        try FileManager.default.removeItem(at: failPrimeFlag)
+        #expect(rot2.wire.codex_thread_id == "t3" && rot2.primedThread == false && rot2.carriedHandoff == true)
+        #expect(rot2.wire.pending_handoff != nil)
+
+        // 3. createCodexThread (+ New) passes canonical projectId, AND retries cleanly without projectId if server rejects it.
+        let createdOk = try engine.createCodexThread(cwd: projectDir.path, name: "New In Project")
+        #expect(createdOk.id == "t4")
+        try Data().write(to: rejectProjectIdFlag)
+        let createdFallback = try engine.createCodexThread(cwd: projectDir.path, name: "Fallback Thread")
+        try FileManager.default.removeItem(at: rejectProjectIdFlag)
+        #expect(createdFallback.id == "t5")
+
+        // 4. Existing wire with project_id=NULL in state_5.sqlite gets auto-repaired via thread/metadata/update when claimed!
+        let legacyWire = try store.upsertBinding(
+            agyId: "a-legacy", agyTitle: "Legacy", codexId: "t-unassigned", codexTitle: "Legacy",
+            cwd: projectDir.path, model: "gpt-6.3-astra", effort: "high"
+        )
+        _ = try engine.ask(prompt: "ping-legacy", cwd: projectDir.path, model: nil, effort: nil, threadId: nil, agyId: legacyWire.agy_conversation_id)
+
+        // 5. Previously rotated 0-turn wire (project_id=NULL, preview="") self-heals on restoreWireOwnership():
+        //    repairs projectId AND runs one-shot startup priming so it immediately reappears in Codex Desktop!
+        let staleWireBase = try store.upsertBinding(
+            agyId: "a-stale", agyTitle: "StaleRot", codexId: "t-old-stale", codexTitle: "Advisor (#2)",
+            cwd: projectDir.path, model: "gpt-6.3-astra", effort: "xhigh"
+        )
+        _ = try store.rotateCodexThread(
+            id: staleWireBase.id,
+            expectedOldThreadId: "t-old-stale",
+            newThreadId: "t-stale-rot",
+            newTitle: "Advisor (#3)",
+            handoffSummary: "Recovered handoff"
+        )
+        engine.restoreWireOwnership()
+        try waitUntil {
+            store.loadDocument().bindings.first(where: { $0.id == staleWireBase.id })?.pending_handoff == nil
+                && engine.listCodexThreads(limit: 50, force: true).contains { $0.id == "t-stale-rot" && !$0.preview.isEmpty }
+        }
+
+        // Inspect exact RPC ordering and payloads!
+        let rpcs = try Data(contentsOf: rpcLog).split(separator: 10).compactMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let initRpc = try #require(rpcs.first { $0["method"] as? String == "initialize" })
+        #expect(((initRpc["params"] as? [String: Any])?["capabilities"] as? [String: Any])?["experimentalApi"] as? Bool == true)
+
+        let startRpcs = rpcs.filter { $0["method"] as? String == "thread/start" }
+        try #require(startRpcs.count == 5) // rot1(t2), rot2(t3), createdOk(t4), createdFallback rejected + retry(t5)
+        #expect((startRpcs[0]["params"] as? [String: Any])?["projectId"] as? String == "proj-auto")
+        #expect((startRpcs[1]["params"] as? [String: Any])?["projectId"] as? String == "proj-auto")
+        #expect((startRpcs[2]["params"] as? [String: Any])?["projectId"] as? String == "proj-auto")
+        #expect((startRpcs[3]["params"] as? [String: Any])?["projectId"] as? String == "proj-auto")
+        #expect((startRpcs[4]["params"] as? [String: Any])?["projectId"] == nil)
+
+        // Verify priming turn on t2 used readOnly sandbox, effort="low" (not wire's "xhigh"), serviceTier="default", and ran BEFORE thread/archive(t1)!
+        let primeIdx = try #require(rpcs.firstIndex {
+            $0["method"] as? String == "turn/start" && ($0["params"] as? [String: Any])?["threadId"] as? String == "t2"
+        })
+        let archiveT1Idx = try #require(rpcs.firstIndex {
+            $0["method"] as? String == "thread/archive" && ($0["params"] as? [String: Any])?["threadId"] as? String == "t1"
+        })
+        #expect(primeIdx < archiveT1Idx)
+        let primeParams = try #require(rpcs[primeIdx]["params"] as? [String: Any])
+        #expect(primeParams["effort"] as? String == "low")
+        #expect(primeParams["approvalPolicy"] as? String == "never")
+        #expect(primeParams["serviceTier"] as? String == "default")
+        #expect((primeParams["sandboxPolicy"] as? [String: Any])?["type"] as? String == "readOnly")
+        let primeText = (((primeParams["input"] as? [[String: Any]])?.first?["text"] as? String) ?? "")
+        #expect(primeText.contains("<gravdex_context_handoff>") && primeText.contains("Previous conclusion ready."))
+
+        // Verify unexpected server approval during silent priming was auto-cancelled immediately without queueing in GUI.
+        let primeApprovalReply = try #require(rpcs.first { $0["method"] as? String == "__approval_reply" })
+        #expect(((primeApprovalReply["params"] as? [String: Any])?["result"] as? [String: Any])?["decision"] as? String == "cancel")
+
+        // Verify claimThread auto-repaired BOTH t-unassigned and t-stale-rot with thread/metadata/update(projectId: "proj-auto"),
+        // and restoreWireOwnership primed t-stale-rot once with the recovered handoff!
+        let metaRepairs = rpcs.filter { $0["method"] as? String == "thread/metadata/update" }.compactMap { $0["params"] as? [String: Any] }
+        #expect(metaRepairs.contains { $0["threadId"] as? String == "t-unassigned" && $0["projectId"] as? String == "proj-auto" })
+        #expect(metaRepairs.contains { $0["threadId"] as? String == "t-stale-rot" && $0["projectId"] as? String == "proj-auto" })
+        let stalePrimeTurns = rpcs.filter {
+            $0["method"] as? String == "turn/start" && ($0["params"] as? [String: Any])?["threadId"] as? String == "t-stale-rot"
+        }
+        #expect(stalePrimeTurns.count == 1)
+        let stalePrimeText = (((stalePrimeTurns.first?["params"] as? [String: Any])?["input"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
+        #expect(stalePrimeText.contains("Recovered handoff"))
     }
 }

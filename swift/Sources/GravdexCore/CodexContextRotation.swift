@@ -110,6 +110,14 @@ enum CodexContextPolicy {
         let clean = sanitizeHandoffText(raw)
         return "<gravdex_context_handoff>\n\(clean)\n</gravdex_context_handoff>\n\n\(prompt)"
     }
+
+    static func buildPrimePrompt(generation: Int, handoff: String?) -> String {
+        let header = "[Gravdex] Fresh context initialized (generation #\(max(1, generation))). Acknowledge with a single word: Ready. Do not run commands or edit files."
+        guard let raw = handoff?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return header
+        }
+        return wrapPromptWithHandoff(handoff: raw, prompt: header)
+    }
 }
 
 struct CodexContextRotationResult: Sendable {
@@ -118,5 +126,6 @@ struct CodexContextRotationResult: Sendable {
     let newThread: CodexThreadInfo
     let archivedOldThread: Bool
     let carriedHandoff: Bool
+    let primedThread: Bool
     let reason: String
 }

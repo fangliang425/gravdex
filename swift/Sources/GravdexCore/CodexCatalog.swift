@@ -355,6 +355,67 @@ final class CodexCatalog {
         return (.assignedMismatch, stateCwdNorm)
     }
 
+    /// Resolves a canonical `state_*.sqlite` project ID for `thread/start` and `thread/metadata/update`
+    /// so newly created or rotated threads appear under the right project folder in Codex Desktop.
+    func canonicalAppServerProjectId(
+        threadId: String? = nil,
+        previousThreadIds: [String] = [],
+        cwd: String,
+        snapshot snap: Snapshot? = nil
+    ) -> String? {
+        let snap = snap ?? snapshot()
+        guard !snap.stateProjects.isEmpty else { return nil }
+        let normCwd = GravdexFmt.normPath(cwd)
+
+        func canonical(_ raw: String?) -> String? {
+            guard let id = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else { return nil }
+            if snap.stateProjects[id] != nil { return id }
+            if let mapped = snap.legacyToAppServerId[id], snap.stateProjects[mapped] != nil { return mapped }
+            return nil
+        }
+
+        func matchesWorkspace(_ projectId: String) -> Bool {
+            guard !normCwd.isEmpty, let project = snap.stateProjects[projectId] else { return true }
+            let allowed = allowedRoots(for: project, snapshot: snap)
+            return allowed.isEmpty || allowed.contains(where: { $0.norm == normCwd })
+        }
+
+        // 1. Prefer the thread's (or its newest predecessor's) existing canonical project assignment.
+        var candidateThreads: [String] = []
+        if let tid = threadId?.trimmingCharacters(in: .whitespacesAndNewlines), !tid.isEmpty {
+            candidateThreads.append(tid)
+        }
+        for prev in previousThreadIds.reversed() {
+            let trimmed = prev.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && !candidateThreads.contains(trimmed) {
+                candidateThreads.append(trimmed)
+            }
+        }
+        for tid in candidateThreads {
+            if let pid = canonical(snap.stateThreads[tid]?.projectId), matchesWorkspace(pid) {
+                return pid
+            }
+            if let pid = canonical(snap.globalAssignments[tid]), matchesWorkspace(pid) {
+                return pid
+            }
+        }
+
+        // 2. Fall back to the canonical project owning this workspace directory.
+        guard !normCwd.isEmpty else { return nil }
+        if let pid = canonical(snap.primaryRootOwner[normCwd]) {
+            return pid
+        }
+        let orderedProjects = snap.stateProjects.values.sorted {
+            $0.position != $1.position ? $0.position < $1.position : $0.id < $1.id
+        }
+        for project in orderedProjects {
+            if project.roots.contains(where: { GravdexFmt.normPath($0) == normCwd }) {
+                return project.id
+            }
+        }
+        return nil
+    }
+
     private func allowedRoots(for project: Project, snapshot snap: Snapshot) -> [(raw: String, norm: String)] {
         var valid: [(raw: String, norm: String)] = []
         var seen = Set<String>()
