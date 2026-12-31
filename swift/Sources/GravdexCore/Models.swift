@@ -1092,6 +1092,17 @@ struct SessionBinding: Codable, Equatable, Identifiable {
     var reasoning_effort: String?
     var service_tier: String? = nil
     var permission_mode: String? = nil
+    var previous_thread_ids: [String]? = nil
+    var thread_generation: Int? = nil
+    var auto_rotate_context: Bool? = nil
+    var auto_archive_rotated: Bool? = nil
+    var carry_handoff_summary: Bool? = nil
+    var compaction_count: Int? = nil
+    var generation_turn_count: Int? = nil
+    var last_context_tokens: Int? = nil
+    var context_window_tokens: Int? = nil
+    var pending_handoff: String? = nil
+    var last_rotated_at: String? = nil
     var enabled: Bool
     var created_at: String?
     var updated_at: String?
@@ -1100,13 +1111,41 @@ struct SessionBinding: Codable, Equatable, Identifiable {
     var collaboration: WireRules? = nil
     var historyHash: Data? = nil
 
+    func ownsThread(_ tid: String) -> Bool {
+        let clean = tid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return false }
+        return codex_thread_id == clean || (previous_thread_ids?.contains(clean) ?? false)
+    }
+
     func sameConnection(as other: Self) -> Bool {
         id == other.id && cwd == other.cwd && agy_conversation_id == other.agy_conversation_id &&
-            codex_thread_id == other.codex_thread_id
+            (ownsThread(other.codex_thread_id) || other.ownsThread(codex_thread_id))
     }
 
     var rules: WireRules { collaboration ?? WireRules() }
     var permissionMode: CodexPermissionMode { CodexPermissionMode(canonical: permission_mode) ?? .defaultMode }
+    var previousThreadIds: [String] { previous_thread_ids ?? [] }
+    var threadGeneration: Int { max(1, thread_generation ?? 1) }
+    var autoRotateContext: Bool { auto_rotate_context ?? true }
+    var autoArchiveRotated: Bool { auto_archive_rotated ?? true }
+    var carryHandoffSummary: Bool { carry_handoff_summary ?? true }
+    var compactionCount: Int { max(0, compaction_count ?? 0) }
+    var generationTurnCount: Int { max(0, generation_turn_count ?? 0) }
+    var lastContextTokens: Int { max(0, last_context_tokens ?? 0) }
+    var contextWindowTokens: Int { max(0, context_window_tokens ?? 0) }
+
+    var contextUsageRatio: Double {
+        guard contextWindowTokens > 0, lastContextTokens > 0 else { return 0 }
+        return min(1.0, Double(lastContextTokens) / Double(contextWindowTokens))
+    }
+
+    var shouldAutoRotate: Bool {
+        guard enabled && autoRotateContext else { return false }
+        if compactionCount >= CodexContextPolicy.autoRotateCompactionThreshold { return true }
+        if contextWindowTokens > 0 && contextUsageRatio >= CodexContextPolicy.autoRotateWindowRatio { return true }
+        if generationTurnCount >= CodexContextPolicy.autoRotateTurnThreshold { return true }
+        return false
+    }
 }
 
 struct BindingsDocument: Codable {
@@ -1311,6 +1350,17 @@ extension SessionBinding {
         reasoning_effort = try fields.decodeIfPresent(String.self, forKey: .reasoning_effort)
         service_tier = try fields.decodeIfPresent(String.self, forKey: .service_tier)
         permission_mode = try fields.decodeIfPresent(String.self, forKey: .permission_mode)
+        previous_thread_ids = try fields.decodeIfPresent([String].self, forKey: .previous_thread_ids)
+        thread_generation = try fields.decodeIfPresent(Int.self, forKey: .thread_generation)
+        auto_rotate_context = try fields.decodeIfPresent(Bool.self, forKey: .auto_rotate_context)
+        auto_archive_rotated = try fields.decodeIfPresent(Bool.self, forKey: .auto_archive_rotated)
+        carry_handoff_summary = try fields.decodeIfPresent(Bool.self, forKey: .carry_handoff_summary)
+        compaction_count = try fields.decodeIfPresent(Int.self, forKey: .compaction_count)
+        generation_turn_count = try fields.decodeIfPresent(Int.self, forKey: .generation_turn_count)
+        last_context_tokens = try fields.decodeIfPresent(Int.self, forKey: .last_context_tokens)
+        context_window_tokens = try fields.decodeIfPresent(Int.self, forKey: .context_window_tokens)
+        pending_handoff = try fields.decodeIfPresent(String.self, forKey: .pending_handoff)
+        last_rotated_at = try fields.decodeIfPresent(String.self, forKey: .last_rotated_at)
         enabled = try fields.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         created_at = try fields.decodeIfPresent(String.self, forKey: .created_at)
         updated_at = try fields.decodeIfPresent(String.self, forKey: .updated_at)

@@ -315,7 +315,7 @@ enum MCPDispatcher {
         func currentWire() throws -> SessionBinding {
             guard let current = try engine.bindingStore.resolveBinding(agyId: scope.agy_conversation_id, cwd: scope.cwd),
                   scope.sameConnection(as: current), scope.rules == current.rules else { throw POSIXError(.EACCES) }
-            return scope
+            return current
         }
         func owned(_ job: JobRecord) throws -> JobRecord {
             let wire = try currentWire()
@@ -341,7 +341,7 @@ enum MCPDispatcher {
                 agyId: args["agy_conversation_id"] as? String,
                 timeoutSec: turnTimeout(), expectedWire: args["binding_id"] as? String
             )
-            guard try currentWire().codex_thread_id == res["thread_id"] as? String else { throw POSIXError(.EACCES) }
+            guard try currentWire().ownsThread((res["thread_id"] as? String) ?? "") else { throw POSIXError(.EACCES) }
             return ("\(formatHeader(res))\n\((res["text"] as? String) ?? "")", res)
 
         case "codex_run_task":
@@ -356,7 +356,7 @@ enum MCPDispatcher {
                 timeoutSec: turnTimeout(),
                 agyId: args["agy_conversation_id"] as? String, expectedWire: args["binding_id"] as? String
             )
-            guard try currentWire().codex_thread_id == res.dict["thread_id"] as? String else { throw POSIXError(.EACCES) }
+            guard try currentWire().ownsThread((res.dict["thread_id"] as? String) ?? "") else { throw POSIXError(.EACCES) }
             return ("\(formatHeader(res.dict))\n\(res.text)", res.dict)
 
         case "codex_start_task":

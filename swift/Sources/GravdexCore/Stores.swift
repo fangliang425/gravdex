@@ -747,10 +747,15 @@ final class JobFileStore {
         listCache = nil
     }
 
+    func matchesWire(_ other: SessionBinding) -> Bool {
+        wire?.id == other.id && wire?.codex_thread_id == other.codex_thread_id &&
+            wire?.previousThreadIds == other.previousThreadIds
+    }
+
     private func belongsHere(_ job: JobRecord) -> Bool {
         guard let wire else { return true }
         return job.binding_id == wire.id && GravdexFmt.normPath(job.cwd) == wire.cwd &&
-            (job.thread_id == nil || job.thread_id == wire.codex_thread_id)
+            (job.thread_id == nil || wire.ownsThread(job.thread_id!))
     }
 
     // If jobs/ becomes read-only mid-turn, --wait must still see the
@@ -2159,12 +2164,15 @@ final class BindingStore {
         }
     }
 
-    func deleteBinding(id: String) throws {
+    @discardableResult
+    func deleteBinding(id: String) throws -> SessionBinding {
         lock.lock()
         defer { lock.unlock() }
-        try editDocument(projects: { $0.bindings.filter { $0.id == id }.map(\.cwd) }) { doc in
-            guard doc.bindings.filter({ $0.id == id }).count == 1 else { throw POSIXError(.ENOENT) }
+        return try editDocument(projects: { $0.bindings.filter { $0.id == id }.map(\.cwd) }) { doc in
+            let matches = doc.bindings.filter { $0.id == id }
+            guard matches.count == 1, let removed = matches.first else { throw POSIXError(.ENOENT) }
             doc.bindings.removeAll { $0.id == id }
+            return removed
         }
     }
 
@@ -2246,6 +2254,104 @@ final class BindingStore {
                 return doc.bindings[i]
             }
             return (wire, outcome)
+        }
+    }
+
+    func updateContextSettings(id: String, autoRotate: Bool? = nil, autoArchive: Bool? = nil, carryHandoff: Bool? = nil) throws -> SessionBinding {
+        try lock.withLock {
+            try editDocument { doc in
+                guard let i = doc.bindings.firstIndex(where: { $0.id == id }) else { throw Self.denied(t("连线已断开。", "Wire is disconnected.")) }
+                if let autoRotate { doc.bindings[i].auto_rotate_context = autoRotate }
+                if let autoArchive { doc.bindings[i].auto_archive_rotated = autoArchive }
+                if let carryHandoff { doc.bindings[i].carry_handoff_summary = carryHandoff }
+                doc.bindings[i].updated_at = GravdexFmt.nowISO()
+                return doc.bindings[i]
+            }
+        }
+    }
+
+    @discardableResult
+    func recordThreadMetrics(
+        id: String,
+        threadId: String,
+        completedTurn: Bool,
+        compactionsDelta: Int,
+        lastContextTokens: Int?,
+        contextWindowTokens: Int?,
+        clearHandoff: Bool
+    ) throws -> SessionBinding? {
+        try lock.withLock {
+            try editDocument { doc in
+                guard let i = doc.bindings.firstIndex(where: { $0.id == id }) else { return nil }
+                guard doc.bindings[i].codex_thread_id == threadId else { return doc.bindings[i] }
+                if completedTurn {
+                    doc.bindings[i].generation_turn_count = doc.bindings[i].generationTurnCount + 1
+                }
+                if compactionsDelta > 0 {
+                    doc.bindings[i].compaction_count = doc.bindings[i].compactionCount + compactionsDelta
+                }
+                if let last = lastContextTokens, last > 0 {
+                    doc.bindings[i].last_context_tokens = last
+                }
+                if let win = contextWindowTokens, win > 0 {
+                    doc.bindings[i].context_window_tokens = win
+                }
+                if clearHandoff {
+                    doc.bindings[i].pending_handoff = nil
+                }
+                doc.bindings[i].updated_at = GravdexFmt.nowISO()
+                return doc.bindings[i]
+            }
+        }
+    }
+
+    /// Atomically swaps a wire's active Codex thread ID to a newly created thread while preserving
+    /// wire identity, collaboration rules, settings, and historical ownership of previous threads.
+    func rotateCodexThread(
+        id: String,
+        expectedOldThreadId: String,
+        newThreadId: String,
+        newTitle: String,
+        handoffSummary: String?
+    ) throws -> SessionBinding {
+        guard !newThreadId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              newThreadId != expectedOldThreadId else {
+            throw POSIXError(.EINVAL)
+        }
+        return try lock.withLock {
+            try editDocument { doc in
+                guard let i = doc.bindings.firstIndex(where: { $0.id == id }) else {
+                    throw Self.denied(t("连线已断开。", "Wire is disconnected."))
+                }
+                guard doc.bindings[i].codex_thread_id == expectedOldThreadId else {
+                    throw Self.denied(t("连线线程已更新，请重试。", "Wire thread changed concurrently; please retry."))
+                }
+                if let occupant = doc.bindings.first(where: { $0.id != id && $0.codex_thread_id == newThreadId }) {
+                    throw Self.denied(t(
+                        "目标 Codex 线程已被「\(occupant.agy_title)」占用。",
+                        "Target Codex thread is already occupied by \"\(occupant.agy_title)\"."
+                    ))
+                }
+                var prev = doc.bindings[i].previousThreadIds
+                if !prev.contains(expectedOldThreadId) {
+                    prev.append(expectedOldThreadId)
+                }
+                if prev.count > CodexContextPolicy.maxPreviousThreadIds {
+                    prev.removeFirst(prev.count - CodexContextPolicy.maxPreviousThreadIds)
+                }
+                let now = GravdexFmt.nowISO()
+                doc.bindings[i].previous_thread_ids = prev
+                doc.bindings[i].codex_thread_id = newThreadId
+                if !newTitle.isEmpty { doc.bindings[i].codex_title = newTitle }
+                doc.bindings[i].thread_generation = doc.bindings[i].threadGeneration + 1
+                doc.bindings[i].compaction_count = 0
+                doc.bindings[i].generation_turn_count = 0
+                doc.bindings[i].last_context_tokens = 0
+                doc.bindings[i].pending_handoff = handoffSummary?.nonempty
+                doc.bindings[i].last_rotated_at = now
+                doc.bindings[i].updated_at = now
+                return doc.bindings[i]
+            }
         }
     }
 
@@ -2668,7 +2774,7 @@ final class BindingStore {
                 guard let idx = doc.bindings.firstIndex(where: { $0.id == bindingId }) else { throw POSIXError(.ENOENT) }
                 let wire = doc.bindings[idx]
                 guard !agyId.isEmpty, !codexId.isEmpty, agyId == wire.agy_conversation_id,
-                      codexId == wire.codex_thread_id else { throw POSIXError(.EINVAL) }
+                      wire.ownsThread(codexId) else { throw POSIXError(.EINVAL) }
                 try history.append(msg, to: wire)
                 doc.bindings[idx].last_activity_at = msg.ts
                 let count = max(0, wire.message_count ?? 0)

@@ -417,6 +417,7 @@ struct TopologyStudioView: View, Equatable {
         let visible, loading, creating, saving, docked: Bool
         let models: [CodexModelOption]
         let synced: Set<String>
+        let rotating: Set<String>
     }
     private let inputs: Inputs
 
@@ -429,7 +430,7 @@ struct TopologyStudioView: View, Equatable {
                         defaultEffort: vm.runtime.defaultEffort, tier: vm.runtime.serviceTier,
                         visible: vm.isMainWindowVisible, loading: vm.loadingTopology,
                         creating: vm.creatingThread, saving: vm.savingConfiguration, docked: vm.showsConversation,
-                        models: vm.modelOptions, synced: vm.syncedProjects)
+                        models: vm.modelOptions, synced: vm.syncedProjects, rotating: vm.rotatingWires)
     }
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
@@ -673,8 +674,8 @@ struct TopologyStudioView: View, Equatable {
     }
 
     private func configurationBar(_ wire: SessionBinding) -> some View {
-        let primaryRow = modelSettingsPrimary(wire).disabled(!wire.enabled)
-        let secondaryRow = modelSettingsSecondary(wire).disabled(!wire.enabled)
+        let primaryRow = modelSettingsPrimary(wire).disabled(!wire.enabled || vm.savingConfiguration)
+        let secondaryRow = modelSettingsSecondary(wire).disabled(!wire.enabled || vm.savingConfiguration)
         let singleRow = HStack(spacing: 8) {
             primaryRow
             configDivider
@@ -702,7 +703,6 @@ struct TopologyStudioView: View, Equatable {
             }
         }
         .pickerStyle(.menu).controlSize(.small)
-        .disabled(vm.savingConfiguration)
         .padding(.horizontal, 5).padding(.vertical, 3)
     }
 
@@ -777,6 +777,18 @@ struct TopologyStudioView: View, Equatable {
             Button { vm.wireEditor = .edit(wire) } label: {
                 Label(wire.rules.title(vm.language), systemImage: "slider.horizontal.3")
             }.help(t("编辑协作方式和规则", "Edit collaboration rules"))
+            WireContextButton(
+                wire: wire,
+                isBusy: vm.runningJob(for: wire) != nil || vm.runningThreadIds.contains(wire.codex_thread_id),
+                isRotating: vm.rotatingWires.contains(wire.id),
+                disabled: !wire.enabled,
+                palette: palette,
+                language: vm.language,
+                onRotate: { carrySummary in vm.rotateWireContext(wire, carrySummary: carrySummary) },
+                onToggleCarryHandoff: { enabled in vm.updateContextSettings(wire, carryHandoff: enabled) },
+                onToggleAutoRotate: { enabled in vm.updateContextSettings(wire, autoRotate: enabled) },
+                onToggleAutoArchive: { enabled in vm.updateContextSettings(wire, autoArchive: enabled) }
+            )
             Menu {
                 Button(t("复制 Codex ID", "Copy Codex ID")) {
                     NSPasteboard.general.clearContents()

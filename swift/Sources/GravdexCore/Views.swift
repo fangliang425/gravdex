@@ -19,6 +19,7 @@ struct UIStateSnapshot {
     let sessions: [AgySession]
     let messages: [BridgeMessage]
     var pendingApprovals: [PendingApprovalRequest] = []
+    var rotatingWires: Set<String> = []
     var syncedProjects: Set<String> = []
     var modelOptions: [CodexModelOption]? = nil
     var includesBindings: Bool = true
@@ -89,6 +90,9 @@ final class GravdexViewModel: ObservableObject {
     @Published private(set) var modelOptions: [CodexModelOption] = [] { didSet { rebuildModelOptionCaches() } }
     @Published private(set) var syncedProjects = Set<String>()
     @Published private(set) var savingConfiguration = false
+    @Published private(set) var rotatingWires = Set<String>()
+    private var manualRotatingWires = Set<String>()
+    private var engineRotatingWires = Set<String>()
     @Published var bindings: [SessionBinding] = [] { didSet { rebuildBindingCaches() } }
     @Published var bridgeMessages: [BridgeMessage] = [] {
         didSet { feedRevision &+= 1 }
@@ -164,7 +168,7 @@ final class GravdexViewModel: ObservableObject {
     var foregroundJob: JobRecord? { runningJobs.first { $0.turn_id != nil } ?? runningJobs.first }
 
     func runningJob(for wire: SessionBinding) -> JobRecord? {
-        let matches = runningJobs.lazy.filter { $0.binding_id == wire.id && $0.thread_id == wire.codex_thread_id }
+        let matches = runningJobs.lazy.filter { $0.binding_id == wire.id && ($0.thread_id.map(wire.ownsThread) ?? true) }
         return matches.first { $0.turn_id != nil } ?? matches.first
     }
     private var runningJobThreads = Set<String>()
@@ -262,6 +266,9 @@ final class GravdexViewModel: ObservableObject {
     private var needsFullRefresh = false
     private var lastRefresh = -Double.infinity
     private var reloadTopologyAfterFetch = false
+    private var reloadTopologyShowToast = false
+    private var lastSyncedRotatedCheck: Set<String> = []
+    private var contextSettingsGen: [String: UInt64] = [:]
     private var agyActivityFingerprint: String? = nil
     private var lastAgyActivityMono: TimeInterval? = nil
     var isQuotaSurfaceVisible: Bool { isPopoverShown || (isMainWindowVisible && activeTab == .overview) }
@@ -431,6 +438,7 @@ final class GravdexViewModel: ObservableObject {
                 sessions: sessions,
                 messages: messages,
                 pendingApprovals: engine.listPendingApprovals(),
+                rotatingWires: engine.rotatingWireIds(),
                 syncedProjects: synced,
                 modelOptions: options,
                 includesBindings: includeBindings,
@@ -483,6 +491,11 @@ final class GravdexViewModel: ObservableObject {
             let liveIds = Set(snapshot.pendingApprovals.map(\.id))
             if !resolvingApprovals.isEmpty { resolvingApprovals.formIntersection(liveIds) }
         }
+        if engineRotatingWires != snapshot.rotatingWires {
+            engineRotatingWires = snapshot.rotatingWires
+            let combined = manualRotatingWires.union(engineRotatingWires)
+            if rotatingWires != combined { rotatingWires = combined }
+        }
         if snapshot.includesSyncedProjects && syncedProjects != snapshot.syncedProjects {
             syncedProjects = snapshot.syncedProjects
         }
@@ -490,6 +503,7 @@ final class GravdexViewModel: ObservableObject {
             if bindings != snapshot.bindings {
                 bindings = snapshot.bindings
                 conversationDrafts = conversationDrafts.filter { bindingsById[$0.key] != nil }
+                syncMissingRotatedThreadsIfNeeded()
             }
             if agySessions != snapshot.sessions { agySessions = snapshot.sessions }
             if let aid = activeBindingId {
@@ -522,8 +536,34 @@ final class GravdexViewModel: ObservableObject {
         onMenuBarNeedsUpdate?()
     }
 
+    private func syncMissingRotatedThreadsIfNeeded() {
+        guard !codexThreads.isEmpty else { return }
+        let known = Set(codexThreads.map(\.id))
+        let missing = Set(bindings.compactMap { w -> String? in
+            guard w.enabled, !manualRotatingWires.contains(w.id), !known.contains(w.codex_thread_id) else { return nil }
+            return w.codex_thread_id
+        })
+        guard !missing.isEmpty else {
+            lastSyncedRotatedCheck.removeAll()
+            return
+        }
+        if loadingTopology {
+            reloadTopologyAfterFetch = true
+            return
+        }
+        guard !missing.isSubset(of: lastSyncedRotatedCheck) else { return }
+        lastSyncedRotatedCheck.formUnion(missing)
+        refreshTopology(force: true, showToast: false)
+    }
+
     func refreshTopology(force: Bool, showToast: Bool = true) {
-        guard !loadingTopology else { if force { reloadTopologyAfterFetch = true }; return }
+        guard !loadingTopology else {
+            if force {
+                reloadTopologyAfterFetch = true
+                if showToast { reloadTopologyShowToast = true }
+            }
+            return
+        }
         loadingTopology = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
@@ -532,11 +572,23 @@ final class GravdexViewModel: ObservableObject {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 if !liveOptions.isEmpty && self.modelOptions != liveOptions { self.modelOptions = liveOptions }
-                if self.codexThreads != threads { self.codexThreads = threads }
+                // Avoid wiping a populated thread list with an empty array on transient RPC failure,
+                // or flashing stale pre-rotation threads when a newer reload is already queued.
+                let skipStaleOverwrite = self.reloadTopologyAfterFetch && !self.codexThreads.isEmpty
+                if !skipStaleOverwrite && (!threads.isEmpty || self.codexThreads.isEmpty || self.bindings.isEmpty) {
+                    if self.codexThreads != threads { self.codexThreads = threads }
+                }
+                let known = Set(self.codexThreads.map(\.id))
+                self.lastSyncedRotatedCheck.subtract(known)
                 self.refreshLocalState()
                 self.loadingTopology = false
                 if force && showToast { self.showToast(self.t("已刷新 Antigravity 与 Codex 会话列表", "Refreshed Antigravity & Codex sessions")) }
-                if self.reloadTopologyAfterFetch { self.reloadTopologyAfterFetch = false; self.refreshTopology(force: true) }
+                if self.reloadTopologyAfterFetch {
+                    let nextToast = self.reloadTopologyShowToast
+                    self.reloadTopologyAfterFetch = false
+                    self.reloadTopologyShowToast = false
+                    self.refreshTopology(force: true, showToast: nextToast)
+                }
             }
         }
     }
@@ -1016,6 +1068,100 @@ final class GravdexViewModel: ObservableObject {
         }
     }
 
+    func updateContextSettings(_ wire: SessionBinding, autoRotate: Bool? = nil, autoArchive: Bool? = nil, carryHandoff: Bool? = nil) {
+        // Optimistically update the wire and serialize persistence on refreshQueue (never toggling
+        // savingConfiguration, so rapid switch flips inside the popover never drop clicks or dismiss it).
+        let gen = (contextSettingsGen[wire.id] ?? 0) &+ 1
+        contextSettingsGen[wire.id] = gen
+        if let i = bindings.firstIndex(where: { $0.id == wire.id }) {
+            if let autoRotate { bindings[i].auto_rotate_context = autoRotate }
+            if let autoArchive { bindings[i].auto_archive_rotated = autoArchive }
+            if let carryHandoff { bindings[i].carry_handoff_summary = carryHandoff }
+        }
+        refreshQueue.async { [weak self, engine] in
+            let result = Result {
+                try engine.bindingStore.updateContextSettings(
+                    id: wire.id, autoRotate: autoRotate, autoArchive: autoArchive, carryHandoff: carryHandoff
+                )
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let isLatest = self.contextSettingsGen[wire.id] == gen
+                switch result {
+                case .success(let updated):
+                    if isLatest, let i = self.bindings.firstIndex(where: { $0.id == wire.id }) {
+                        self.bindings[i] = updated
+                    }
+                    if let autoRotate {
+                        self.showToast(autoRotate
+                            ? self.t("已开启自动无感轮换", "Auto context rotation enabled")
+                            : self.t("已关闭自动无感轮换", "Auto context rotation disabled"))
+                    } else if let autoArchive {
+                        self.showToast(autoArchive
+                            ? self.t("已开启自动归档旧线程", "Auto-archive retired threads enabled")
+                            : self.t("已关闭自动归档旧线程", "Auto-archive retired threads disabled"))
+                    } else if let carryHandoff {
+                        self.showToast(carryHandoff
+                            ? self.t("已开启携带精炼交接摘要", "Carry handoff summary enabled")
+                            : self.t("已关闭携带精炼交接摘要", "Carry handoff summary disabled"))
+                    }
+                case .failure(let error):
+                    self.showToast(error.localizedDescription)
+                    if isLatest { self.refreshLocalState() }
+                }
+            }
+        }
+    }
+
+    func rotateWireContext(_ wire: SessionBinding, carrySummary: Bool) {
+        let id = wire.id
+        guard !rotatingWires.contains(id) else { return }
+        manualRotatingWires.insert(id)
+        rotatingWires = manualRotatingWires.union(engineRotatingWires)
+        wireQueue.async { [weak self, engine] in
+            let result = Result {
+                try engine.rotateWireContext(bindingId: id, carrySummary: carrySummary, archiveOld: nil, reason: "manual")
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.manualRotatingWires.remove(id)
+                self.rotatingWires = self.manualRotatingWires.union(self.engineRotatingWires)
+                switch result {
+                case .success(let rotated?):
+                    if let i = self.bindings.firstIndex(where: { $0.id == id }) { self.bindings[i] = rotated.wire }
+                    // Update resident thread snapshot immediately to avoid a 1-frame "Waiting for Codex" flash.
+                    if !self.runtime.persistentThreads.contains(where: { $0.threadId == rotated.newThread.id }) {
+                        self.runtime.persistentThreads.append(PersistentThreadMeta(
+                            threadId: rotated.newThread.id,
+                            model: rotated.newThread.model,
+                            reasoningEffort: rotated.newThread.reasoning_effort,
+                            cwd: rotated.newThread.cwd,
+                            turnCount: 0
+                        ))
+                    }
+                    if rotated.archivedOldThread {
+                        self.codexThreads.removeAll { $0.id == rotated.previousThreadId }
+                    }
+                    if !self.codexThreads.contains(where: { $0.id == rotated.newThread.id }) {
+                        self.codexThreads.insert(rotated.newThread, at: 0)
+                    }
+                    if self.loadingTopology {
+                        self.reloadTopologyAfterFetch = true
+                    }
+                    let note = rotated.carriedHandoff
+                        ? self.t("已无感换新上下文（第 \(rotated.wire.threadGeneration) 代 · 含交接摘要）", "Switched to fresh context (Gen #\(rotated.wire.threadGeneration) · with handoff)")
+                        : self.t("已无感重置为空白上下文（第 \(rotated.wire.threadGeneration) 代）", "Reset to blank context (Gen #\(rotated.wire.threadGeneration))")
+                    self.showToast(note)
+                    self.refreshLocalState()
+                case .success(nil):
+                    break
+                case .failure(let error):
+                    self.showToast(error.localizedDescription)
+                }
+            }
+        }
+    }
+
     func requestDisconnect(_ id: String) {
         pendingDisconnect = bindingsById[id]
     }
@@ -1225,16 +1371,17 @@ struct GravdexRootView: View {
             } }.allowsHitTesting(false).animation(.easeOut(duration: 0.2), value: vm.toastMessage)
         }
         .alert(item: $vm.pendingDisconnect) { wire in
-            let path = "\(wire.cwd)/gravdex/\(wire.id)/"
-            let warning = vm.runningThreadIds.contains(wire.codex_thread_id)
+            let live = vm.bindingsById[wire.id] ?? wire
+            let path = "\(live.cwd)/gravdex/\(live.id)/"
+            let warning = (vm.runningJob(for: live) != nil || vm.runningThreadIds.contains(live.codex_thread_id))
                 ? t("\n\n当前任务将继续，结束后会释放 Codex 会话。", "\n\nThe current task will finish before Codex releases the thread.") : ""
             return Alert(
                 title: Text(t("断开连线并删除记录？", "Disconnect and delete history?")),
-                message: Text("\(vm.agyTitle(for: wire)) ↔ \(wire.codex_title)\n\n" +
+                message: Text("\(vm.agyTitle(for: live)) ↔ \(live.codex_title)\n\n" +
                     t("将永久删除下方目录，包括本次对话、任务、统计和连线设置。两端的原始会话会保留。",
                       "This permanently deletes the folder below, including this wire’s messages, tasks, statistics and settings. Both original sessions are kept.") +
                     "\n\n" + path + warning),
-                primaryButton: .destructive(Text(t("断开并删除", "Disconnect and Delete"))) { vm.confirmDisconnect(wire) },
+                primaryButton: .destructive(Text(t("断开并删除", "Disconnect and Delete"))) { vm.confirmDisconnect(live) },
                 secondaryButton: .cancel(Text(t("取消", "Cancel"))))
         }
         .sheet(item: $vm.wireEditor) { editor in

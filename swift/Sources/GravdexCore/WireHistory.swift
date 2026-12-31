@@ -37,8 +37,13 @@ final class WireHistory {
         _ = try Self.check(jobs, directory: true)
         _ = try Self.check(telemetry, directory: false)
         _ = try Self.check(telemetry.appendingPathExtension("lock"), directory: false)
-        let store = stores[jobs] ?? JobFileStore(dir: jobs, wire: wire)
-        stores[jobs] = store
+        let store: JobFileStore
+        if let existing = stores[jobs], existing.matchesWire(wire) {
+            store = existing
+        } else {
+            store = JobFileStore(dir: jobs, wire: wire)
+            stores[jobs] = store
+        }
         return Files(jobs: store, telemetry: telemetry)
     }
 
@@ -169,6 +174,8 @@ final class WireHistory {
             try writeRules(wire, in: folder)
             try GravdexPaths.atomicWrite(data, to: meta, mode: 0o600, createParent: false)
             if let stamp = FileStamp(meta) { metadata[folder] = (stamp, wire, digest) }
+            if cached?.id == wire.id { cached = nil }
+            stores.removeValue(forKey: folder.appendingPathComponent("jobs", isDirectory: true))
             routes[wire.id] = SessionBinding(id: wire.id, agy_conversation_id: wire.agy_conversation_id,
                 agy_title: "", codex_thread_id: wire.codex_thread_id, codex_title: "", cwd: wire.cwd,
                 enabled: wire.enabled, historyHash: digest)
@@ -256,7 +263,7 @@ final class WireHistory {
         let messages = data.split(separator: 10).suffix(limit).compactMap { line -> BridgeMessage? in
             guard let message = try? decoder.decode(BridgeMessage.self, from: line),
                   message.binding_id == id, message.agy_conversation_id == wire.agy_conversation_id,
-                  message.codex_thread_id == wire.codex_thread_id else { return nil }
+                  let msgTid = message.codex_thread_id, wire.ownsThread(msgTid) else { return nil }
             return message
         }
         cached = (id, stamp, limit, messages)

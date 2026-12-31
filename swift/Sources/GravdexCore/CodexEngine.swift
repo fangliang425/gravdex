@@ -126,6 +126,9 @@ final class CodexEngine: @unchecked Sendable {
     private var threadChannels: [String: ThreadEventChannel] = [:]
     private var activeWireIDs: [String: String] = [:]
     private var activeTurnOwners: [String: TurnOwner] = [:]
+    private var wireLocks: [String: (lock: NSLock, users: Int)] = [:]
+    private var rotatingWires = Set<String>()
+    private let rotationQueue = DispatchQueue(label: "Gravdex.context-rotation", qos: .utility)
     private var threadLocks: [String: (lock: NSLock, users: Int)] = [:]
     private var persistentThreads: [String: PersistentThreadMeta] = [:]
     private let ownershipQueue = DispatchQueue(label: "Gravdex.thread-ownership", qos: .utility, attributes: .concurrent)
@@ -164,6 +167,7 @@ final class CodexEngine: @unchecked Sendable {
     private var diskModelCache: (files: ProjectDirectorySnapshot, stamp: FileStamp, options: [CodexModelOption])?
     private var modelCache: (time: TimeInterval, options: [CodexModelOption])?
     private var threadsCatalogCache: (fetchedMono: TimeInterval, catalogRevision: UInt64, items: [CodexThreadInfo])?
+    private var recentCreatedThreads: [String: CodexThreadInfo] = [:]
     private var threadsRefreshing: DispatchGroup?
     private var threadListSupportsStateDbOnly = true
     private var mcpListening: Bool = false
@@ -925,6 +929,9 @@ final class CodexEngine: @unchecked Sendable {
         lifecycleLock.lock()
         terminateProcLocked()
         lifecycleLock.unlock()
+        // Drain any queued background context rotation after process teardown so shutdown
+        // never races with disk writes or temp directory cleanup.
+        rotationQueue.sync {}
     }
 
     private func sendJSON(_ obj: [String: Any], expected: Process? = nil, allowDuringInit: Bool = false) throws {
@@ -1348,26 +1355,17 @@ final class CodexEngine: @unchecked Sendable {
         let catalogSnapshot = codexCatalog.snapshot()
         stateLock.lock()
         let cached = threadsCatalogCache
-        let memSet = Set(persistentThreads.keys)
         if !force, let c = cached,
            c.catalogRevision == catalogSnapshot.revision,
            (nowMono - c.fetchedMono) < 12.0 {
             stateLock.unlock()
-            return Array(c.items.lazy.filter { GravdexFmt.isProjectDirectory($0.cwd) }.prefix(max(0, limit)).map { item in
-                var updated = item
-                updated.active_in_memory = memSet.contains(item.id)
-                return updated
-            })
+            return mergeSynthesizedThreads(rpcItems: c.items, limit: limit, catalogSnapshot: catalogSnapshot)
         }
         if let group = threadsRefreshing {
             stateLock.unlock()
             group.wait()
-            let (fresh, liveMem) = stateLock.withLock { (threadsCatalogCache, Set(persistentThreads.keys)) }
-            return Array((fresh?.items ?? []).lazy.filter { GravdexFmt.isProjectDirectory($0.cwd) }.prefix(max(0, limit)).map { item in
-                var updated = item
-                updated.active_in_memory = liveMem.contains(item.id)
-                return updated
-            })
+            let fresh = stateLock.withLock { threadsCatalogCache }
+            return mergeSynthesizedThreads(rpcItems: fresh?.items ?? [], limit: limit, catalogSnapshot: codexCatalog.snapshot())
         }
         let group = DispatchGroup()
         group.enter()
@@ -1460,18 +1458,133 @@ final class CodexEngine: @unchecked Sendable {
             }.map(\.info)
         } catch {
             recordDiag(source: "codex", level: "warn", message: "Failed to list Codex threads: \(error.localizedDescription)")
-            let currentMemSet = stateLock.withLock { Set(persistentThreads.keys) }
-            return Array((cached?.items ?? []).lazy.filter { GravdexFmt.isProjectDirectory($0.cwd) }.prefix(max(0, limit)).map { item in
-                var updated = item
-                updated.active_in_memory = currentMemSet.contains(item.id)
-                return updated
-            })
+            return mergeSynthesizedThreads(rpcItems: cached?.items ?? [], limit: limit, catalogSnapshot: codexCatalog.snapshot())
         }
         let doneMono = ProcessInfo.processInfo.systemUptime
+        let latestCatalog = codexCatalog.snapshot()
         stateLock.lock()
-        threadsCatalogCache = (doneMono, catalogSnapshot.revision, items)
+        threadsCatalogCache = (doneMono, latestCatalog.revision, items)
         stateLock.unlock()
-        return Array(items.prefix(max(0, limit)))
+        return mergeSynthesizedThreads(rpcItems: items, limit: limit, catalogSnapshot: latestCatalog)
+    }
+
+    /// Merges bound zero-turn / off-page threads and freshly created zero-turn threads omitted by
+    /// Codex `thread/list` (which hides threads until their first user turn) without extra RPCs.
+    private func mergeSynthesizedThreads(
+        rpcItems: [CodexThreadInfo],
+        limit: Int,
+        catalogSnapshot: CodexCatalog.Snapshot
+    ) -> [CodexThreadInfo] {
+        let cap = max(0, limit)
+        guard cap > 0 else { return [] }
+        let currentBindings = bindingStore.loadDocument().bindings
+        let boundIds = Set(currentBindings.map(\.codex_thread_id))
+        let rpcIds = Set(rpcItems.map(\.id))
+
+        let (memSet, persistentCopy, recentCopy) = stateLock.withLock { () -> (Set<String>, [String: PersistentThreadMeta], [CodexThreadInfo]) in
+            if !recentCreatedThreads.isEmpty {
+                recentCreatedThreads = recentCreatedThreads.filter { tid, _ in
+                    !rpcIds.contains(tid) && catalogSnapshot.stateThreads[tid]?.archived != true
+                }
+            }
+            return (Set(persistentThreads.keys), persistentThreads, Array(recentCreatedThreads.values))
+        }
+
+        var merged: [(order: Int, info: CodexThreadInfo)] = []
+        merged.reserveCapacity(rpcItems.count + currentBindings.count + recentCopy.count)
+        var seen = Set<String>()
+        for (idx, item) in rpcItems.enumerated() {
+            guard catalogSnapshot.stateThreads[item.id]?.archived != true else { continue }
+            guard GravdexFmt.isProjectDirectory(item.cwd) else { continue }
+            guard seen.insert(item.id).inserted else { continue }
+            var updated = item
+            updated.active_in_memory = memSet.contains(item.id)
+            merged.append((idx, updated))
+        }
+
+        let needsBoundSynthesis = currentBindings.contains { !seen.contains($0.codex_thread_id) }
+        var agyProjects: [String: String] = [:]
+        var defaults: CodexDefaults?
+        if needsBoundSynthesis {
+            for project in bindingStore.loadProjects().values where !project.path.isEmpty {
+                agyProjects[GravdexFmt.normPath(project.path)] = project.name
+            }
+        }
+
+        var nextOrder = rpcItems.count
+        for wire in currentBindings {
+            let tid = wire.codex_thread_id
+            guard !seen.contains(tid) else { continue }
+            let stateThread = catalogSnapshot.stateThreads[tid]
+            let isLiveOwned = persistentCopy[tid] != nil
+            let isRotatedWire = wire.last_rotated_at != nil
+            let isNonArchivedInStateDb = stateThread != nil && stateThread?.archived == false
+            // Only synthesize threads corroborated by Codex state DB, live ownership, or Gravdex rotation.
+            guard isLiveOwned || isRotatedWire || isNonArchivedInStateDb else { continue }
+            if stateThread?.archived == true && !isLiveOwned { continue }
+
+            let effectiveCwd = (stateThread?.cwd.nonempty).flatMap { GravdexFmt.isProjectDirectory($0) ? $0 : nil } ?? wire.cwd
+            guard GravdexFmt.isProjectDirectory(effectiveCwd) else { continue }
+            let normCwd = GravdexFmt.normPath(effectiveCwd)
+            let projectName = codexCatalog.projectName(forCwd: effectiveCwd, fallbackAgyProjects: agyProjects, snapshot: catalogSnapshot)
+            let updatedAt = max(
+                stateThread?.updatedAt ?? 0,
+                wire.last_rotated_at.flatMap(GravdexFmt.parseISO)?.timeIntervalSince1970 ?? 0,
+                wire.updated_at.flatMap(GravdexFmt.parseISO)?.timeIntervalSince1970 ?? 0,
+                wire.created_at.flatMap(GravdexFmt.parseISO)?.timeIntervalSince1970 ?? 0
+            )
+            let liveMeta = persistentCopy[tid]
+            let defs: CodexDefaults
+            if let existing = defaults {
+                defs = existing
+            } else {
+                let loaded = CodexDiscovery.readCodexDefaults(url: configURL)
+                defaults = loaded
+                defs = loaded
+            }
+            let model = liveMeta?.model.nonempty ?? wire.model?.nonempty ?? defs.model
+            let effort = liveMeta?.reasoningEffort.nonempty ?? wire.reasoning_effort?.nonempty ?? defs.reasoningEffort
+            let title = wire.codex_title.nonempty ?? String(tid.prefix(8))
+            let info = CodexThreadInfo(
+                normCwd: normCwd,
+                id: tid,
+                name: title,
+                preview: "",
+                cwd: effectiveCwd,
+                project_name: projectName,
+                model: model,
+                reasoning_effort: effort,
+                branch: "",
+                updated_at: updatedAt,
+                active_in_memory: memSet.contains(tid)
+            )
+            merged.append((nextOrder, info))
+            nextOrder += 1
+            seen.insert(tid)
+        }
+
+        for recent in recentCopy {
+            guard !seen.contains(recent.id) else { continue }
+            guard catalogSnapshot.stateThreads[recent.id]?.archived != true else { continue }
+            guard GravdexFmt.isProjectDirectory(recent.cwd) else { continue }
+            var copy = recent
+            copy.active_in_memory = memSet.contains(recent.id)
+            merged.append((nextOrder, copy))
+            nextOrder += 1
+            seen.insert(recent.id)
+        }
+
+        merged.sort {
+            $0.info.updated_at != $1.info.updated_at ? $0.info.updated_at > $1.info.updated_at : $0.order < $1.order
+        }
+        let sorted = merged.map(\.info)
+        guard sorted.count > cap else { return sorted }
+        var result = Array(sorted.prefix(cap))
+        var included = Set(result.map(\.id))
+        for item in sorted.dropFirst(cap) where boundIds.contains(item.id) && included.insert(item.id).inserted {
+            result.append(item)
+        }
+        return result
     }
 
     func createCodexThread(cwd: String, name: String, model: String? = nil, effort: String? = nil) throws -> CodexThreadInfo {
@@ -1512,13 +1625,22 @@ final class CodexEngine: @unchecked Sendable {
         for project in bindingStore.loadProjects().values where !project.path.isEmpty {
             agyProjects[GravdexFmt.normPath(project.path)] = project.name
         }
-        return CodexThreadInfo(
+        let info = CodexThreadInfo(
             normCwd: GravdexFmt.normPath(targetCwd),
             id: tid, name: cleanName, preview: "", cwd: targetCwd,
             project_name: codexCatalog.projectName(forCwd: targetCwd, fallbackAgyProjects: agyProjects),
             model: effModel, reasoning_effort: effEffort, branch: "",
             updated_at: Date().timeIntervalSince1970, active_in_memory: false
         )
+        stateLock.withLock {
+            if recentCreatedThreads.count >= 32,
+               let oldest = recentCreatedThreads.min(by: { $0.value.updated_at < $1.value.updated_at })?.key {
+                recentCreatedThreads.removeValue(forKey: oldest)
+            }
+            recentCreatedThreads[tid] = info
+            threadsCatalogCache = nil
+        }
+        return info
     }
 
     // MARK: - Native Codex thread ownership
@@ -1660,27 +1782,37 @@ final class CodexEngine: @unchecked Sendable {
     }
 
     func disconnectWire(_ wire: SessionBinding) throws {
-        let tid = wire.codex_thread_id
         let result = Result { try bindingStore.deleteBinding(id: wire.id) }
-        // Never interrupt an in-flight turn. Decline any awaiting approval so the turn can finish and release the thread.
-        dismissApprovals(threadId: tid, decision: .decline)
-        let lock = threadLock(for: tid)
-        if lock.try() {
-            defer { lock.unlock(); releaseThreadLock(tid) }
-            if !bindingStore.loadDocument().bindings.contains(where: { $0.codex_thread_id == tid }) {
-                try unsubscribe(tid)
+        stateLock.withLock { threadsCatalogCache = nil }
+        let deletedThreadId: String?
+        if case .success(let deleted) = result { deletedThreadId = deleted.codex_thread_id }
+        else { deletedThreadId = nil }
+        let threadIds: [String] = deletedThreadId.map { [$0] } ?? [wire.codex_thread_id]
+        // Never interrupt an in-flight turn. Decline any awaiting approval so the turn can finish and release the thread,
+        // but never disturb a thread currently owned by another active wire.
+        let remainingBindings = bindingStore.loadDocument().bindings
+        for tid in threadIds {
+            if !remainingBindings.contains(where: { $0.codex_thread_id == tid }) {
+                dismissApprovals(threadId: tid, decision: .decline)
             }
-        } else {
-            ownershipQueue.async { [weak self] in
-                guard let self else { return }
-                lock.lock()
-                defer { lock.unlock(); self.releaseThreadLock(tid) }
-                if !self.bindingStore.loadDocument().bindings.contains(where: { $0.codex_thread_id == tid }) {
-                    try? self.unsubscribe(tid)
+            let lock = threadLock(for: tid)
+            if lock.try() {
+                defer { lock.unlock(); releaseThreadLock(tid) }
+                if !bindingStore.loadDocument().bindings.contains(where: { $0.codex_thread_id == tid }) {
+                    try unsubscribe(tid)
+                }
+            } else {
+                ownershipQueue.async { [weak self] in
+                    guard let self else { return }
+                    lock.lock()
+                    defer { lock.unlock(); self.releaseThreadLock(tid) }
+                    if !self.bindingStore.loadDocument().bindings.contains(where: { $0.codex_thread_id == tid }) {
+                        try? self.unsubscribe(tid)
+                    }
                 }
             }
         }
-        try result.get()
+        _ = try result.get()
     }
 
     func scheduleOwnershipRecovery(after delay: TimeInterval = 1) {
@@ -1708,7 +1840,9 @@ final class CodexEngine: @unchecked Sendable {
             defer { releaseThreadLock(tid) }
             guard lock.try() else { retry = true; continue }
             defer { lock.unlock() }
-            guard bindingStore.activeIDs.contains(wire.id) else { continue }
+            guard bindingStore.loadDocument().bindings.contains(where: {
+                $0.id == wire.id && $0.codex_thread_id == tid && $0.historyHash == nil
+            }) else { continue }
             do { try claimThread(tid, cwd: wire.cwd) }
             catch {
                 retry = true
@@ -1748,7 +1882,7 @@ final class CodexEngine: @unchecked Sendable {
             return ["action": "close", "thread_id": tid, "closed": existed]
         case "reset":
             lifecycleLock.lock()
-            guard stateLock.withLock({ threadLocks.isEmpty && threadChannels.isEmpty && liveCalls.isEmpty && activeJobThreads == 0 }),
+            guard stateLock.withLock({ threadLocks.isEmpty && wireLocks.isEmpty && rotatingWires.isEmpty && threadChannels.isEmpty && liveCalls.isEmpty && activeJobThreads == 0 }),
                   bindingStore.loadDocument().bindings.isEmpty else {
                 lifecycleLock.unlock()
                 throw NSError(domain: "GravdexBinding", code: 409, userInfo: [NSLocalizedDescriptionKey:
@@ -1832,6 +1966,22 @@ final class CodexEngine: @unchecked Sendable {
         return false
     }
 
+    private func wireLock(for key: String) -> NSLock {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let entry = wireLocks[key] ?? (NSLock(), 0)
+        wireLocks[key] = (entry.lock, entry.users + 1)
+        return entry.lock
+    }
+
+    private func releaseWireLock(_ key: String) {
+        stateLock.withLock {
+            guard let entry = wireLocks[key] else { return }
+            if entry.users == 1 { wireLocks.removeValue(forKey: key) }
+            else { wireLocks[key] = (entry.lock, entry.users - 1) }
+        }
+    }
+
     private func threadLock(for key: String) -> NSLock {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -1848,6 +1998,284 @@ final class CodexEngine: @unchecked Sendable {
         }
     }
 
+    // MARK: - Seamless Codex Context Rotation & Archiving
+
+    func archiveCodexThread(_ threadId: String) throws {
+        guard !threadId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        try ensureStarted()
+        _ = try sendRequest(method: "thread/archive", params: ["threadId": threadId], timeout: 10.0)
+        stateLock.withLock {
+            recentCreatedThreads.removeValue(forKey: threadId)
+            threadsCatalogCache = nil
+        }
+    }
+
+    func unarchiveCodexThread(_ threadId: String) throws {
+        guard !threadId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        try ensureStarted()
+        _ = try sendRequest(method: "thread/unarchive", params: ["threadId": threadId], timeout: 10.0)
+        stateLock.withLock { threadsCatalogCache = nil }
+        notifyUI(immediate: true)
+    }
+
+    func isRotatingContext(bindingId: String) -> Bool {
+        stateLock.withLock { rotatingWires.contains(bindingId) }
+    }
+
+    func rotatingWireIds() -> Set<String> {
+        stateLock.withLock { rotatingWires }
+    }
+
+    /// Seamlessly rotates a wire to a fresh zero-context Codex thread without disrupting
+    /// Antigravity's wire identity, hooks, inline cards, or historical transcript.
+    @discardableResult
+    func rotateWireContext(
+        bindingId: String,
+        carrySummary: Bool? = nil,
+        archiveOld: Bool? = nil,
+        reason: String = "manual",
+        expectedThreadId: String? = nil,
+        allowBusySkip: Bool = false
+    ) throws -> CodexContextRotationResult? {
+        let busyError = NSError(domain: "GravdexBinding", code: 409, userInfo: [NSLocalizedDescriptionKey:
+            GravdexL10n.text("当前连线正在执行任务，请等待完成后再重置上下文。", "This wire has an active task. Wait for it to finish before resetting context.")])
+
+        let wLock = wireLock(for: bindingId)
+        defer { releaseWireLock(bindingId) }
+        guard wLock.try() else {
+            if allowBusySkip { return nil }
+            throw busyError
+        }
+        defer { wLock.unlock() }
+
+        guard let rawWire = bindingStore.loadDocument().bindings.first(where: { $0.id == bindingId }) else {
+            if allowBusySkip { return nil }
+            throw NSError(domain: "GravdexBinding", code: 404, userInfo: [NSLocalizedDescriptionKey: GravdexL10n.text("连线不存在或已断开。", "Session wire not found or disconnected.")])
+        }
+        guard rawWire.enabled else {
+            if allowBusySkip { return nil }
+            throw NSError(domain: "GravdexBinding", code: 403, userInfo: [NSLocalizedDescriptionKey: GravdexL10n.text("该连线已暂停，无法重置上下文。", "Wire is paused; enable it before resetting context.")])
+        }
+        // Validate workspace/conversation enablement, uniqueness, and valid project directory.
+        let wire: SessionBinding
+        do {
+            guard let resolved = try bindingStore.resolveBinding(agyId: rawWire.agy_conversation_id, cwd: rawWire.cwd),
+                  resolved.id == bindingId else {
+                if allowBusySkip { return nil }
+                throw NSError(domain: "GravdexBinding", code: 403, userInfo: [NSLocalizedDescriptionKey: GravdexL10n.text("当前连线或工作区已停用，无法重置上下文。", "Wire or workspace is disabled; cannot reset context.")])
+            }
+            wire = resolved
+        } catch {
+            if allowBusySkip { return nil }
+            throw error
+        }
+
+        let oldTid = wire.codex_thread_id
+        if let expectedThreadId, oldTid != expectedThreadId {
+            return nil
+        }
+
+        // Enforce workspace policy (.codex-mcp-policy.json) so rotation never breaks pinned-thread
+        // or codex_disabled workspaces.
+        let policyURL = quotaURL.deletingLastPathComponent().appendingPathComponent("codex-mcp-policy.json")
+        let policy = try PolicyEngine.loadPolicy(cwd: wire.cwd, globalURL: policyURL)
+        if policy?.codex_disabled == true {
+            if allowBusySkip { return nil }
+            throw NSError(domain: "GravdexPolicy", code: 403, userInfo: [
+                NSLocalizedDescriptionKey: "Policy violation: Codex collaboration is disabled for this workspace (.codex-mcp-policy.json).",
+            ])
+        }
+        if policy?.use_gravdex_bindings != true,
+           policy?.enforce_pinned_thread == true,
+           let pinned = policy?.pinned_thread_id?.trimmingCharacters(in: .whitespaces), !pinned.isEmpty {
+            if allowBusySkip { return nil }
+            throw NSError(domain: "GravdexPolicy", code: 400, userInfo: [
+                NSLocalizedDescriptionKey: "Policy violation: workspace pins thread_id '\(pinned)'; context rotation is disabled.",
+            ])
+        }
+
+        let canStart: Bool = stateLock.withLock {
+            guard !shuttingDown, !rotatingWires.contains(bindingId) else { return false }
+            let hasBusyJob = jobs.values.contains { $0.binding_id == bindingId && $0.status == "running" }
+            let hasLiveCall = liveCalls.values.contains { $0.binding_id == bindingId && $0.status == "running" }
+            let hasApproval = pendingApprovals.contains { $0.request.threadId == oldTid || $0.request.bindingId == bindingId }
+            guard !hasBusyJob && !hasLiveCall && !hasApproval else { return false }
+            rotatingWires.insert(bindingId)
+            return true
+        }
+        guard canStart else {
+            if allowBusySkip { return nil }
+            throw busyError
+        }
+        notifyUI(immediate: true)
+        defer {
+            stateLock.withLock { _ = rotatingWires.remove(bindingId) }
+            notifyUI(immediate: true)
+        }
+
+        let oldLock = threadLock(for: oldTid)
+        defer { releaseThreadLock(oldTid) }
+        guard oldLock.try() else {
+            if allowBusySkip { return nil }
+            throw busyError
+        }
+        defer { oldLock.unlock() }
+
+        let shouldCarrySummary = carrySummary ?? wire.carryHandoffSummary
+        let handoff: String?
+        if shouldCarrySummary {
+            let messages = bindingStore.listMessages(bindingId: wire.id, limit: 16)
+            let recentJobs = (try? scopedJobs(for: wire, limit: 8).1) ?? []
+            handoff = CodexContextPolicy.buildHandoffSummary(wire: wire, messages: messages, jobs: recentJobs)
+        } else {
+            handoff = nil
+        }
+
+        try ensureStarted()
+        guard let process = stateLock.withLock({ (!shuttingDown && procReady) ? proc : nil }) else {
+            throw CancellationError()
+        }
+        let defs = CodexDiscovery.readCodexDefaults(url: configURL)
+        let effModel = wire.model?.nonempty ?? policy?.default_model?.nonempty ?? defs.model
+        let effEffort = wire.reasoning_effort?.nonempty ?? policy?.default_reasoning_effort?.nonempty ?? defs.reasoningEffort
+        let startRes = try sendRequest(
+            method: "thread/start",
+            params: [
+                "cwd": wire.cwd,
+                "approvalPolicy": "never",
+                "sandbox": "workspace-write",
+                "model": effModel,
+            ],
+            timeout: 20.0,
+            expected: process
+        )
+        let newTid = ((startRes["thread"] as? [String: Any])?["id"] as? String) ?? ""
+        guard !newTid.isEmpty, newTid != oldTid else {
+            throw NSError(domain: "GravdexCodex", code: 500, userInfo: [NSLocalizedDescriptionKey:
+                GravdexL10n.text("Codex thread/start 未返回有效的新线程 ID。", "Codex thread/start did not return a valid new thread ID.")])
+        }
+        // Hold newLock across both binding commit and persistentThreads publication so a concurrent
+        // disconnectWire cannot observe persistentThreads[newTid] == nil and skip unsubscribing it.
+        // Lock ordering remains acyclic: wLock -> oldLock -> newLock (newTid is a freshly minted ID).
+        let newLock = threadLock(for: newTid)
+        newLock.lock()
+        defer {
+            newLock.unlock()
+            releaseThreadLock(newTid)
+        }
+        let nextGen = wire.threadGeneration + 1
+        let nextTitle = CodexContextPolicy.nextThreadTitle(current: wire.codex_title, generation: nextGen)
+        _ = try? sendRequest(method: "thread/name/set", params: ["threadId": newTid, "name": nextTitle], timeout: 10.0, expected: process)
+
+        func rollbackNewThread() {
+            _ = try? sendRequest(method: "thread/unsubscribe", params: ["threadId": newTid], timeout: 5.0, expected: process)
+            _ = try? sendRequest(method: "thread/archive", params: ["threadId": newTid], timeout: 5.0, expected: process)
+            stateLock.withLock {
+                persistentThreads.removeValue(forKey: newTid)
+                threadsCatalogCache = nil
+            }
+        }
+
+        // Verify the pinned server process is still alive and not shutting down before committing to disk.
+        guard stateLock.withLock({ proc === process && procReady && !shuttingDown }) else {
+            rollbackNewThread()
+            throw CancellationError()
+        }
+
+        // Commit binding rotation BEFORE publishing newTid in persistentThreads so no concurrent
+        // manageThreads(action: "close") can observe newTid as an unbound thread and unsubscribe it.
+        let updatedWire: SessionBinding
+        do {
+            updatedWire = try bindingStore.rotateCodexThread(
+                id: wire.id,
+                expectedOldThreadId: oldTid,
+                newThreadId: newTid,
+                newTitle: nextTitle,
+                handoffSummary: handoff
+            )
+        } catch {
+            rollbackNewThread()
+            throw error
+        }
+
+        stateLock.withLock {
+            if proc === process && procReady && !shuttingDown {
+                persistentThreads[newTid] = PersistentThreadMeta(
+                    threadId: newTid, model: effModel, reasoningEffort: effEffort, cwd: wire.cwd, turnCount: 0
+                )
+            }
+            threadsCatalogCache = nil
+        }
+
+        // Release old thread from app-server memory and optionally archive it cleanly.
+        try? unsubscribe(oldTid)
+        let shouldArchive = archiveOld ?? updatedWire.autoArchiveRotated
+        var archivedOld = false
+        if shouldArchive {
+            do {
+                try archiveCodexThread(oldTid)
+                archivedOld = true
+            } catch {
+                recordDiag(source: "bridge", level: "warn", message: "Rotated \(wire.id) to \(newTid.prefix(8)), but failed to archive old thread \(oldTid.prefix(8)): \(error.localizedDescription)")
+            }
+        }
+        stateLock.withLock { threadsCatalogCache = nil }
+        recordDiag(
+            source: "bridge",
+            level: "info",
+            message: "Rotated Codex context (\(reason)): \(oldTid.prefix(8)) -> \(newTid.prefix(8)) (gen #\(updatedWire.threadGeneration), archived=\(archivedOld), handoff=\(handoff != nil))"
+        )
+        notifyUI(immediate: true)
+
+        var agyProjects: [String: String] = [:]
+        for project in bindingStore.loadProjects().values where !project.path.isEmpty {
+            agyProjects[GravdexFmt.normPath(project.path)] = project.name
+        }
+        let threadInfo = CodexThreadInfo(
+            normCwd: GravdexFmt.normPath(wire.cwd),
+            id: newTid,
+            name: nextTitle,
+            preview: "",
+            cwd: wire.cwd,
+            project_name: codexCatalog.projectName(forCwd: wire.cwd, fallbackAgyProjects: agyProjects),
+            model: effModel,
+            reasoning_effort: effEffort,
+            branch: "",
+            updated_at: Date().timeIntervalSince1970,
+            active_in_memory: true
+        )
+        return CodexContextRotationResult(
+            wire: updatedWire,
+            previousThreadId: oldTid,
+            newThread: threadInfo,
+            archivedOldThread: archivedOld,
+            carriedHandoff: handoff != nil,
+            reason: reason
+        )
+    }
+
+    private func scheduleAutoContextRotation(bindingId: String, expectedThreadId: String) {
+        rotationQueue.async { [weak self] in
+            guard let self else { return }
+            guard !self.stateLock.withLock({ self.shuttingDown }) else { return }
+            guard let current = self.bindingStore.loadDocument().bindings.first(where: { $0.id == bindingId }),
+                  current.codex_thread_id == expectedThreadId,
+                  current.shouldAutoRotate else { return }
+            do {
+                _ = try self.rotateWireContext(
+                    bindingId: bindingId,
+                    carrySummary: nil,
+                    archiveOld: nil,
+                    reason: "auto",
+                    expectedThreadId: expectedThreadId,
+                    allowBusySkip: true
+                )
+            } catch {
+                self.recordDiag(source: "bridge", level: "warn", message: "Auto context rotation skipped for \(bindingId): \(error.localizedDescription)")
+            }
+        }
+    }
+
     private typealias EffectiveTaskParams = (model: String, effort: String, tier: String, permissionMode: CodexPermissionMode, effectiveSandbox: String, policy: WorkspacePolicy?, threadId: String, preventConcurrent: Bool, binding: SessionBinding)
     typealias TaskResult = (dict: [String: Any], files: [ChangedFile], diffStat: String, tokens: TokenUsage?, durationMs: Int, text: String, threadId: String, turnId: String?, model: String, effort: String, tier: String?)
 
@@ -1859,7 +2287,7 @@ final class CodexEngine: @unchecked Sendable {
         let policyURL = quotaURL.deletingLastPathComponent().appendingPathComponent("codex-mcp-policy.json")
         guard let binding = try bindingStore.resolveBinding(agyId: agyId, cwd: cwd),
               expectedWire == nil || binding.id == expectedWire,
-              threadId == nil || binding.codex_thread_id == threadId else { throw POSIXError(.EACCES) }
+              threadId == nil || binding.ownsThread(threadId!) else { throw POSIXError(.EACCES) }
         let policy = try PolicyEngine.loadPolicy(cwd: binding.cwd, globalURL: policyURL)
         if binding.rules.discussionOnly == true && !question {
             throw NSError(domain: "GravdexBinding", code: 403, userInfo: [NSLocalizedDescriptionKey: WireRules.discussionRestriction])
@@ -1897,6 +2325,23 @@ final class CodexEngine: @unchecked Sendable {
         notifyUI()
     }
 
+    private typealias ExecutedTurn = (
+        text: String,
+        threadId: String,
+        turnId: String?,
+        model: String,
+        effort: String,
+        tier: String?,
+        permissionMode: CodexPermissionMode,
+        effectiveSandbox: String,
+        durationMs: Int,
+        tokens: TokenUsage?,
+        compactions: Int,
+        lastContextTokens: Int?,
+        contextWindowTokens: Int?,
+        consumedHandoff: Bool
+    )
+
     private func executeTurn(
         prompt: String,
         cwd: String,
@@ -1912,7 +2357,7 @@ final class CodexEngine: @unchecked Sendable {
         owner: TurnOwner,
         onProgress: ((String, String?, String) -> Void)? = nil,
         onMilestone: ((String, String) -> Void)? = nil
-    ) throws -> (text: String, threadId: String, turnId: String?, model: String, effort: String, tier: String?, permissionMode: CodexPermissionMode, effectiveSandbox: String, durationMs: Int, tokens: TokenUsage?) {
+    ) throws -> ExecutedTurn {
         let t0 = ProcessInfo.processInfo.systemUptime
         let jobId: String?
         let callId: String?
@@ -2012,11 +2457,15 @@ final class CodexEngine: @unchecked Sendable {
             updateRunningJob(jobId) { j, _ in j.effective_sandbox = effectiveSandbox }
         }
 
+        let pendingHandoff = latestWire.pending_handoff?.nonempty
+        let basePrompt = CodexContextPolicy.wrapPromptWithHandoff(handoff: pendingHandoff, prompt: prompt)
+        let finalPrompt = binding.rules.discussionOnly
+            ? "仅参与方案讨论，提供反例、取舍和建议。不要执行命令、修改文件或承担实施任务。\n\n" + basePrompt
+            : basePrompt
+
         var turnParams: [String: Any] = [
             "threadId": activeTid,
-            "input": [["type": "text", "text": binding.rules.discussionOnly
-                ? "仅参与方案讨论，提供反例、取舍和建议。不要执行命令、修改文件或承担实施任务。\n\n" + prompt
-                : prompt]],
+            "input": [["type": "text", "text": finalPrompt]],
             "cwd": cwd,
             "approvalPolicy": policyOverrides.approvalPolicy,
             "sandboxPolicy": policyOverrides.sandboxPolicy,
@@ -2084,6 +2533,10 @@ final class CodexEngine: @unchecked Sendable {
         var streamedText = ""
         var finalAgentText = ""
         var lastTokens: TokenUsage?
+        var lastContextTokens: Int?
+        var modelContextWindow: Int?
+        var legacyCompactions = 0
+        var itemCompactions = 0
         var lastActivity = ProcessInfo.processInfo.systemUptime
         var commentaryItems = Set<String>()
         var turnFailedErr: String?
@@ -2139,6 +2592,13 @@ final class CodexEngine: @unchecked Sendable {
                         if let t = item["text"] as? String, !t.isEmpty {
                             finalAgentText = t
                         }
+                    } else if kind == "contextCompaction" {
+                        if completed { itemCompactions += 1 }
+                        let label = completed
+                            ? GravdexL10n.text("Codex 已压缩上下文", "Codex compacted context")
+                            : GravdexL10n.text("Codex 正在压缩上下文…", "Codex compacting context…")
+                        onMilestone?("compaction", label)
+                        if onMilestone == nil { onProgress?(activeTid, turnId, label) }
                     } else if kind != "userMessage" {
                         let label = describeItem(kind: kind, item: item, completed: completed)
                         if let callId {
@@ -2207,9 +2667,22 @@ final class CodexEngine: @unchecked Sendable {
                 if let msg = (params["message"] as? String)?.nonempty {
                     recordDiag(source: "approval", level: "warn", message: msg)
                 }
+            } else if method == "thread/compacted" {
+                legacyCompactions += 1
             } else if method == "thread/tokenUsage/updated" {
                 let tu = (params["tokenUsage"] as? [String: Any]) ?? [:]
                 lastTokens = TokenUsage.fromAny(tu["last"] ?? tu["total"])
+                if let lastBreakdown = TokenUsage.fromAny(tu["last"]), lastBreakdown.total_tokens > 0 {
+                    lastContextTokens = lastBreakdown.total_tokens
+                }
+                if let rawWin = tu["modelContextWindow"] ?? tu["model_context_window"],
+                   let num = rawWin as? NSNumber,
+                   CFGetTypeID(num) != CFBooleanGetTypeID() {
+                    let d = num.doubleValue
+                    if d.isFinite && floor(d) == d, let win = Int(exactly: num), win > 0 {
+                        modelContextWindow = win
+                    }
+                }
             } else if method == "turn/completed" {
                 let turnObj = (params["turn"] as? [String: Any]) ?? [:]
                 let st = (turnObj["status"] as? String) ?? "completed"
@@ -2244,7 +2717,10 @@ final class CodexEngine: @unchecked Sendable {
                 NSLocalizedDescriptionKey: GravdexL10n.text("Codex 已结束，但没有返回最终答复。", "Codex finished without a final answer.")
             ])
         }
-        return (text, activeTid, turnId, model, effort, serviceTier, effectiveMode, effectiveSandbox, durationMs, lastTokens)
+        return (
+            text, activeTid, turnId, model, effort, serviceTier, effectiveMode, effectiveSandbox,
+            durationMs, lastTokens, max(legacyCompactions, itemCompactions), lastContextTokens, modelContextWindow, pendingHandoff != nil
+        )
     }
 
     // Acknowledging an interrupt does not mean the process has stopped writing.
@@ -2283,17 +2759,35 @@ final class CodexEngine: @unchecked Sendable {
         let targetCwd = b.cwd
         let callId = "sync-" + UUID().uuidString.lowercased()
         let started = ProcessInfo.processInfo.systemUptime
+        var activeTid = resolved.threadId
+        var autoRotateCandidate: (bindingId: String, threadId: String)? = nil
+        defer {
+            if let cand = autoRotateCandidate {
+                scheduleAutoContextRotation(bindingId: cand.bindingId, expectedThreadId: cand.threadId)
+            }
+        }
         do {
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: targetCwd, isDirectory: &isDir), isDir.boolValue else { throw POSIXError(.ENOTDIR) }
-            let lockKey = resolved.threadId
-            let tLock = threadLock(for: lockKey)
-            defer { releaseThreadLock(lockKey) }
+            let wLock = wireLock(for: b.id)
+            defer { releaseWireLock(b.id) }
+            wLock.lock()
+            defer { wLock.unlock() }
+
+            // Re-read the wire after acquiring wireLock so any concurrent rotation finishes
+            // cleanly and this turn transparently uses the freshly rotated Codex thread.
+            guard let liveWire = try bindingStore.resolveBinding(agyId: b.agy_conversation_id, cwd: targetCwd),
+                  liveWire.id == b.id, liveWire.rules == b.rules else {
+                throw NSError(domain: "GravdexBinding", code: 403, userInfo: [NSLocalizedDescriptionKey: GravdexL10n.text("任务排队期间连线已切换，请重新派发。", "Wire changed while queued; please dispatch again.")])
+            }
+            activeTid = liveWire.codex_thread_id
+            let tLock = threadLock(for: activeTid)
+            defer { releaseThreadLock(activeTid) }
             tLock.lock()
             defer { tLock.unlock() }
 
             _ = try bindingStore.appendMessage(
-                bindingId: b.id, agyId: b.agy_conversation_id, codexId: resolved.threadId,
+                bindingId: b.id, agyId: b.agy_conversation_id, codexId: activeTid,
                 direction: "agy_to_codex", content: prompt, status: "sent",
                 model: resolved.model, effort: resolved.effort
             )
@@ -2302,8 +2796,8 @@ final class CodexEngine: @unchecked Sendable {
             let res = try executeTurn(
                 prompt: prompt, cwd: targetCwd, sandbox: "read-only",
                 model: resolved.model, effort: resolved.effort, serviceTier: resolved.tier,
-                permissionMode: resolved.permissionMode, policy: resolved.policy,
-                threadId: resolved.threadId, binding: resolved.binding,
+                permissionMode: liveWire.permissionMode, policy: resolved.policy,
+                threadId: activeTid, binding: liveWire,
                 timeoutSec: timeoutSec, owner: .synchronous(callId)
             )
             defer { finishLiveCall(callId, text: res.text, tokens: res.tokens) }
@@ -2319,19 +2813,26 @@ final class CodexEngine: @unchecked Sendable {
                 status: looksLikeNeedsInput(res.text) ? "needs_input" : "completed",
                 model: res.model, effort: res.effort, durationMs: res.durationMs
             )
+            if let updated = try? bindingStore.recordThreadMetrics(
+                id: b.id, threadId: res.threadId, completedTurn: true,
+                compactionsDelta: res.compactions, lastContextTokens: res.lastContextTokens,
+                contextWindowTokens: res.contextWindowTokens, clearHandoff: res.consumedHandoff
+            ), updated.shouldAutoRotate {
+                autoRotateCandidate = (b.id, res.threadId)
+            }
             notifyUI()
             return [
                 "status": "completed", "thread_id": res.threadId, "turn_id": res.turnId ?? "",
                 "model": res.model, "reasoning_effort": res.effort, "service_tier": res.tier ?? "",
-                "permission_mode": resolved.permissionMode.rawValue,
+                "permission_mode": res.permissionMode.rawValue,
                 "effective_sandbox": "read-only", "sandbox": "read-only", "cwd": targetCwd, "duration_ms": res.durationMs,
                 "token_usage": res.tokens?.toDict() as Any, "text": res.text,
             ]
         } catch {
             defer { finishLiveCall(callId, error: error) }
             let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
-            telemetryStore.appendRecord(bindingId: resolved.binding.id, callId: callId, tool: "codex_ask", status: "failed", model: resolved.model, effort: resolved.effort, serviceTier: resolved.tier, sandbox: "read-only", cwd: targetCwd, threadId: resolved.threadId, jobId: nil, durationMs: ms, tokenUsage: nil, promptPreview: prompt, summaryPreview: "", steps: [], changedFiles: [], diffStat: "", error: error.localizedDescription)
-            _ = try? bindingStore.appendMessage(bindingId: b.id, agyId: b.agy_conversation_id, codexId: b.codex_thread_id, direction: "codex_to_agy", content: error.localizedDescription, status: "failed", durationMs: ms)
+            telemetryStore.appendRecord(bindingId: resolved.binding.id, callId: callId, tool: "codex_ask", status: "failed", model: resolved.model, effort: resolved.effort, serviceTier: resolved.tier, sandbox: "read-only", cwd: targetCwd, threadId: activeTid, jobId: nil, durationMs: ms, tokenUsage: nil, promptPreview: prompt, summaryPreview: "", steps: [], changedFiles: [], diffStat: "", error: error.localizedDescription)
+            _ = try? bindingStore.appendMessage(bindingId: b.id, agyId: b.agy_conversation_id, codexId: activeTid, direction: "codex_to_agy", content: error.localizedDescription, status: "failed", durationMs: ms)
             throw error
         }
     }
@@ -2371,6 +2872,12 @@ final class CodexEngine: @unchecked Sendable {
         let canonCwd = GravdexFmt.normPath(cwd)
         let ownerId = jobId ?? "sync-" + UUID().uuidString.lowercased()
         let b = resolved.binding
+        var syncAutoRotateCandidate: (bindingId: String, threadId: String)? = nil
+        defer {
+            if jobId == nil, let cand = syncAutoRotateCandidate {
+                scheduleAutoContextRotation(bindingId: cand.bindingId, expectedThreadId: cand.threadId)
+            }
+        }
         let acquiredLock = jobId == nil && sandbox == "workspace-write" && resolved.preventConcurrent
         if acquiredLock {
             let writer = try WorkspaceWriter(cwd: canonCwd, ownerId: ownerId)
@@ -2387,33 +2894,61 @@ final class CodexEngine: @unchecked Sendable {
             }
         }
 
+        let wLock = wireLock(for: b.id)
+        defer { releaseWireLock(b.id) }
+        wLock.lock()
+        do { try checkJob(jobId) } catch {
+            wLock.unlock()
+            throw error
+        }
+        let liveWire: SessionBinding
+        do {
+            guard let refreshed = try bindingStore.resolveBinding(agyId: b.agy_conversation_id, cwd: cwd),
+                  refreshed.id == b.id, refreshed.rules == b.rules else {
+                throw NSError(domain: "GravdexBinding", code: 403, userInfo: [NSLocalizedDescriptionKey: GravdexL10n.text("任务排队期间连线已切换，请重新派发。", "Wire changed while queued; please dispatch again.")])
+            }
+            liveWire = refreshed
+        } catch {
+            wLock.unlock()
+            throw error
+        }
+        let activeTid = liveWire.codex_thread_id
+        if let jobId, activeTid != resolved.threadId {
+            updateRunningJob(jobId) { j, _ in j.thread_id = activeTid }
+        }
+
         if jobId == nil {
-            _ = try bindingStore.appendMessage(
-                bindingId: b.id, agyId: b.agy_conversation_id, codexId: resolved.threadId,
-                direction: bridgeDirection, content: prompt, status: "sent",
-                model: resolved.model, effort: resolved.effort
-            )
+            do {
+                _ = try bindingStore.appendMessage(
+                    bindingId: b.id, agyId: b.agy_conversation_id, codexId: activeTid,
+                    direction: bridgeDirection, content: prompt, status: "sent",
+                    model: resolved.model, effort: resolved.effort
+                )
+            } catch {
+                wLock.unlock()
+                throw error
+            }
             notifyUI()
         }
 
-        let lockKey = resolved.threadId
-        let tLock = threadLock(for: lockKey)
-        defer { releaseThreadLock(lockKey) }
+        let tLock = threadLock(for: activeTid)
+        defer { releaseThreadLock(activeTid) }
         tLock.lock()
         do { try checkJob(jobId) } catch {
             tLock.unlock()
+            wLock.unlock()
             throw error
         }
         let started = ProcessInfo.processInfo.systemUptime
         var steps: [JobStep] = []
         let beforeMap = GitAudit.snapshotStatus(cwd: cwd)
-        let turnResult: (text: String, threadId: String, turnId: String?, model: String, effort: String, tier: String?, permissionMode: CodexPermissionMode, effectiveSandbox: String, durationMs: Int, tokens: TokenUsage?)
+        let turnResult: ExecutedTurn
         do {
             turnResult = try executeTurn(
                 prompt: prompt, cwd: cwd, sandbox: sandbox,
                 model: resolved.model, effort: resolved.effort, serviceTier: resolved.tier,
-                permissionMode: resolved.permissionMode, policy: resolved.policy,
-                threadId: resolved.threadId, binding: resolved.binding,
+                permissionMode: liveWire.permissionMode, policy: resolved.policy,
+                threadId: activeTid, binding: liveWire,
                 timeoutSec: timeoutSec, owner: jobId.map(TurnOwner.background) ?? .synchronous(ownerId),
                 onProgress: onProgress, onMilestone: { kind, label in
                     steps.append(JobStep(ts: GravdexFmt.nowISO(), kind: kind, label: label))
@@ -2422,18 +2957,19 @@ final class CodexEngine: @unchecked Sendable {
             )
         } catch {
             tLock.unlock()
+            wLock.unlock()
             defer { if jobId == nil { finishLiveCall(ownerId, error: error) } }
             try checkJob(jobId)
             let failedMs = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
             telemetryStore.appendRecord(bindingId: resolved.binding.id, callId: jobId == nil ? ownerId : nil,
                 tool: jobId == nil ? "codex_run_task" : "codex_start_task", status: "failed",
                 model: resolved.model, effort: resolved.effort, serviceTier: resolved.tier, sandbox: resolved.effectiveSandbox, cwd: cwd,
-                threadId: resolved.threadId, jobId: jobId, durationMs: failedMs, tokenUsage: nil,
+                threadId: activeTid, jobId: jobId, durationMs: failedMs, tokenUsage: nil,
                 promptPreview: prompt, summaryPreview: "", steps: steps, changedFiles: [], diffStat: "", error: error.localizedDescription
             )
             if jobId == nil {
                 _ = try? bindingStore.appendMessage(
-                    bindingId: b.id, agyId: b.agy_conversation_id, codexId: resolved.threadId,
+                    bindingId: b.id, agyId: b.agy_conversation_id, codexId: activeTid,
                     direction: "codex_to_agy", content: error.localizedDescription, status: "failed",
                     model: resolved.model, effort: resolved.effort, durationMs: failedMs
                 )
@@ -2445,8 +2981,24 @@ final class CodexEngine: @unchecked Sendable {
         defer {
             if jobId == nil { finishLiveCall(ownerId, text: turnResult.text, files: files, diff: diffStat, tokens: turnResult.tokens) }
         }
+        // Record metrics and clear one-shot pending_handoff BEFORE releasing wireLock/threadLock
+        // so a queued turn on the same wire never double-injects the handoff preamble.
+        do {
+            try checkJob(jobId)
+            if let updated = try? bindingStore.recordThreadMetrics(
+                id: b.id, threadId: turnResult.threadId, completedTurn: true,
+                compactionsDelta: turnResult.compactions, lastContextTokens: turnResult.lastContextTokens,
+                contextWindowTokens: turnResult.contextWindowTokens, clearHandoff: turnResult.consumedHandoff
+            ), updated.shouldAutoRotate {
+                syncAutoRotateCandidate = (b.id, turnResult.threadId)
+            }
+        } catch {
+            tLock.unlock()
+            wLock.unlock()
+            throw error
+        }
         tLock.unlock()
-        try checkJob(jobId)
+        wLock.unlock()
 
         telemetryStore.appendRecord(bindingId: resolved.binding.id, callId: jobId == nil ? ownerId : nil,
             tool: jobId == nil ? "codex_run_task" : "codex_start_task", status: "completed",
@@ -2565,6 +3117,7 @@ final class CodexEngine: @unchecked Sendable {
         let jobThread = Thread { [weak self] in
             guard let self = self else { return }
             var terminalJob: (JobRecord, UInt64)?
+            var completedThreadForAutoRotate: String? = nil
             defer {
                 self.stateLock.lock()
                 self.activeJobThreads = max(0, self.activeJobThreads - 1)
@@ -2599,6 +3152,9 @@ final class CodexEngine: @unchecked Sendable {
                 }
                 for s in sems { s.signal() }
                 self.notifyUI(immediate: true)
+                if let rotTid = completedThreadForAutoRotate {
+                    self.scheduleAutoContextRotation(bindingId: b.id, expectedThreadId: rotTid)
+                }
             }
             do {
                 try self.checkJob(jid)
@@ -2658,6 +3214,10 @@ final class CodexEngine: @unchecked Sendable {
                     jobId: jid, model: res.model, effort: res.effort,
                     durationMs: res.durationMs, changedFilesCount: res.files.count
                 )
+                if let latest = self.bindingStore.loadDocument().bindings.first(where: { $0.id == b.id }),
+                   latest.codex_thread_id == res.threadId, latest.shouldAutoRotate {
+                    completedThreadForAutoRotate = res.threadId
+                }
             } catch {
                 let reason = GravdexFmt.redactSensitive(error.localizedDescription)
                 self.stateLock.lock()
@@ -2677,7 +3237,7 @@ final class CodexEngine: @unchecked Sendable {
                 guard terminalJob != nil else { return }
                 self.recordDiag(source: "job", level: "error", message: "Job \(jid) failed: \(error.localizedDescription)")
                 _ = try? self.bindingStore.appendMessage(
-                    bindingId: b.id, agyId: b.agy_conversation_id, codexId: resolved.threadId,
+                    bindingId: b.id, agyId: b.agy_conversation_id, codexId: terminalJob?.0.thread_id ?? resolved.threadId,
                     direction: "codex_to_agy", content: GravdexL10n.text("执行失败：\(error.localizedDescription)", "Execution failed: \(error.localizedDescription)"),
                     status: "failed", jobId: jid, model: resolved.model, effort: resolved.effort
                 )

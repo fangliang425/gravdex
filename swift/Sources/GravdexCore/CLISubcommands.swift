@@ -101,13 +101,28 @@ public enum CLISubcommands {
             let elapsed = ProcessInfo.processInfo.systemUptime - start
             var found = false
             let record: JobRecord?
-            do { record = try files.readValidatedJob(jobId) }
-            catch { return report("failed", "Invalid job record", 1) }
+            if let bindings = store.bindings, let binding {
+                // Serialize refreshing the binding snapshot and validating the job file under the
+                // same bindingsURL flock as rotateCodexThread so a concurrent rotation cannot race.
+                let readResult: Result<JobRecord?, Error>
+                do {
+                    readResult = try bindings.withHistory(binding) { history in
+                        Result { try history.jobs.readValidatedJob(jobId) }
+                    }
+                } catch {
+                    return report("denied", "Missing or mismatched conversation", 2)
+                }
+                do { record = try readResult.get() }
+                catch { return report("failed", "Invalid job record", 1) }
+            } else {
+                do { record = try files.readValidatedJob(jobId) }
+                catch { return report("failed", "Invalid job record", 1) }
+            }
             if let job = record {
                 if job.binding_id != nil || binding != nil {
                     guard let binding, binding == job.binding_id, let conversation, let bindings = store.bindings,
                           let wire = try? bindings.resolveBinding(agyId: conversation, cwd: job.cwd),
-                          wire.id == binding, wire.codex_thread_id == job.thread_id else {
+                          wire.id == binding, job.thread_id.map(wire.ownsThread) == true else {
                         return report("denied", "Missing or mismatched conversation", 2)
                     }
                 }
@@ -363,8 +378,13 @@ public enum CLISubcommands {
         }
         do {
             let wire = try store.preparedWire(conversation: caller.id, cwd: caller.cwd)
-            for (field, expected) in [("agy_conversation_id", caller.id), ("thread_id", wire.codex_thread_id), ("binding_id", wire.id)] {
+            for (field, expected) in [("agy_conversation_id", caller.id), ("binding_id", wire.id)] {
                 if let supplied = inner[field], supplied as? String != expected {
+                    return deny("Conflicting Codex or Antigravity session identity")
+                }
+            }
+            if let suppliedThread = inner["thread_id"] {
+                guard let tid = suppliedThread as? String, wire.ownsThread(tid) else {
                     return deny("Conflicting Codex or Antigravity session identity")
                 }
             }
