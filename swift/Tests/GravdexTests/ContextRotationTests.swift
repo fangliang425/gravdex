@@ -38,10 +38,20 @@ import Testing
     }
 
     @Test func contextPolicyHandoffSanitizationRecoveryAndColdReloadPersistence() throws {
-        #expect(CodexContextPolicy.nextThreadTitle(current: "Feature Work", generation: 2) == "Feature Work (#2)")
-        #expect(CodexContextPolicy.nextThreadTitle(current: "Feature Work (#2)", generation: 3) == "Feature Work (#3)")
-        #expect(CodexContextPolicy.nextThreadTitle(current: "Feature (#abc)", generation: 2) == "Feature (#abc) (#2)")
-        #expect(CodexContextPolicy.nextThreadTitle(current: "   ", generation: 2) == "Codex (#2)")
+        #expect(CodexContextPolicy.nextThreadTitle(current: "Feature Work", generation: 2) == "Feature Work")
+        #expect(CodexContextPolicy.nextThreadTitle(current: "Feature Work (#2)", generation: 3) == "Feature Work")
+        #expect(CodexContextPolicy.nextThreadTitle(current: "Feature Work (#2) (#3)", generation: 4) == "Feature Work")
+        #expect(CodexContextPolicy.nextThreadTitle(current: "Feature (#abc)", generation: 2) == "Feature (#abc)")
+        #expect(CodexContextPolicy.nextThreadTitle(current: "foo(#2)", generation: 3) == "foo(#2)")
+        #expect(CodexContextPolicy.nextThreadTitle(current: "Part (#1)", generation: 3) == "Part (#1)")
+        #expect(CodexContextPolicy.nextThreadTitle(current: "Task (#0)", generation: 3) == "Task (#0)")
+        #expect(CodexContextPolicy.nextThreadTitle(current: "Ref (#007)", generation: 3) == "Ref (#007)")
+        #expect(CodexContextPolicy.nextThreadTitle(current: "Section (#Ⅱ)", generation: 3) == "Section (#Ⅱ)")
+        #expect(CodexContextPolicy.nextThreadTitle(current: "   ", generation: 2) == "Codex")
+        #expect(CodexContextPolicy.nextThreadTitle(current: " (#2)", generation: 3) == "Codex")
+        #expect(CodexContextPolicy.stripGenerationSuffix("Advisor (#3)") == "Advisor")
+        #expect(CodexContextPolicy.stripGenerationSuffix("foo(#2)") == "foo(#2)")
+        #expect(CodexContextPolicy.stripGenerationSuffix(" (#3)") == "")
 
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -919,19 +929,21 @@ import Testing
             && vm.bindings.first?.autoArchiveRotated == false
             && vm.bindings.first?.carryHandoffSummary == false)
         let toggleDeadline = ProcessInfo.processInfo.systemUptime + 4
+        var sawToggleToast = vm.toastMessage != nil
         while ProcessInfo.processInfo.systemUptime < toggleDeadline {
+            if vm.toastMessage != nil { sawToggleToast = true }
             let persisted = makeStore(in: dir).loadDocument().bindings.first(where: { $0.id == wire.id })
             if persisted?.autoRotateContext == false
                 && persisted?.autoArchiveRotated == false
                 && persisted?.carryHandoffSummary == false
-                && vm.toastMessage != nil { break }
+                && sawToggleToast { break }
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         let persistedAfterToggles = try #require(makeStore(in: dir).loadDocument().bindings.first(where: { $0.id == wire.id }))
         #expect(persistedAfterToggles.autoRotateContext == false
             && persistedAfterToggles.autoArchiveRotated == false
             && persistedAfterToggles.carryHandoffSummary == false)
-        #expect(vm.toastMessage != nil)
+        #expect(sawToggleToast)
 
         // 4. Re-enable autoArchive and test vm.rotateWireContext end-to-end (updates bindings, codexThreads, persistentThreads, toast).
         vm.updateContextSettings(persistedAfterToggles, autoRotate: nil, autoArchive: true)
@@ -1183,6 +1195,10 @@ import Testing
         db.execute("INSERT INTO threads VALUES ('t1', ?, 'proj-auto', 0, NULL, 1000)", (proj_path,))
         db.execute("INSERT INTO threads VALUES ('t-unassigned', ?, NULL, 0, NULL, 1000)", (proj_path,))
         db.execute("INSERT INTO threads VALUES ('t-stale-rot', ?, NULL, 0, NULL, 1000)", (proj_path,))
+        db.execute("INSERT INTO threads VALUES ('t-unrotated', ?, 'proj-auto', 0, NULL, 1000)", (proj_path,))
+        db.execute("INSERT INTO threads VALUES ('t-custom-rename', ?, 'proj-auto', 0, NULL, 1000)", (proj_path,))
+        db.execute("INSERT INTO threads VALUES ('t-custom-num', ?, 'proj-auto', 0, NULL, 1000)", (proj_path,))
+        db.execute("INSERT INTO threads VALUES ('t-codex-only-suffix', ?, 'proj-auto', 0, NULL, 1000)", (proj_path,))
         db.commit()
         db.close()
         """#
@@ -1202,6 +1218,7 @@ import Testing
         let rpcLog = dir.appendingPathComponent("desktop-rpc.jsonl")
         let failPrimeFlag = dir.appendingPathComponent("fail-prime")
         let rejectProjectIdFlag = dir.appendingPathComponent("reject-project-id")
+        let failNameSetFlag = dir.appendingPathComponent("fail-name-set")
         let program = #"""
         #!/usr/bin/python3
         import json, pathlib, sys, time
@@ -1212,6 +1229,10 @@ import Testing
             "t1": {"id": "t1", "cwd": str(root / "auto-trading-system"), "projectId": "proj-auto", "name": "Advisor", "preview": "initial", "archived": False, "updatedAt": 1000},
             "t-unassigned": {"id": "t-unassigned", "cwd": str(root / "auto-trading-system"), "projectId": None, "name": "Legacy", "preview": "legacy", "archived": False, "updatedAt": 1001},
             "t-stale-rot": {"id": "t-stale-rot", "cwd": str(root / "auto-trading-system"), "projectId": None, "name": "Advisor (#3)", "preview": "", "archived": False, "updatedAt": 1002},
+            "t-unrotated": {"id": "t-unrotated", "cwd": str(root / "auto-trading-system"), "projectId": "proj-auto", "name": "Issue (#42)", "preview": "bug", "archived": False, "updatedAt": 1003},
+            "t-custom-rename": {"id": "t-custom-rename", "cwd": str(root / "auto-trading-system"), "projectId": "proj-auto", "name": "Custom Renamed", "preview": "renamed", "archived": False, "updatedAt": 1004},
+            "t-custom-num": {"id": "t-custom-num", "cwd": str(root / "auto-trading-system"), "projectId": "proj-auto", "name": "Ticket (#99)", "preview": "ticket", "archived": False, "updatedAt": 1005},
+            "t-codex-only-suffix": {"id": "t-codex-only-suffix", "cwd": str(root / "auto-trading-system"), "projectId": "proj-auto", "name": "Scout (#4)", "preview": "scout", "archived": False, "updatedAt": 1006},
         }
         exp_enabled = False
         for line in sys.stdin:
@@ -1244,6 +1265,9 @@ import Testing
                 print(json.dumps({"id": req["id"], "result": {"thread": {"id": tid, "cwd": params.get("cwd", ""), "projectId": params.get("projectId")}}}), flush=True)
             elif method == "thread/name/set":
                 tid = params.get("threadId", "")
+                if (root / "fail-name-set").exists():
+                    print(json.dumps({"id": req["id"], "error": {"code": -32000, "message": "temporary-rename-failure"}}), flush=True)
+                    continue
                 if tid in threads: threads[tid]["name"] = params.get("name", "")
                 print(json.dumps({"id": req["id"], "result": {}}), flush=True)
             elif method == "thread/metadata/update":
@@ -1253,8 +1277,8 @@ import Testing
                 print(json.dumps({"id": req["id"], "result": {"thread": threads.get(tid, {"id": tid})}}), flush=True)
             elif method == "thread/resume":
                 tid = params.get("threadId", "")
-                t = threads.get(tid, {"id": tid, "cwd": str(root / "auto-trading-system"), "projectId": None, "preview": "existing"})
-                print(json.dumps({"id": req["id"], "result": {"thread": {"id": tid, "cwd": t["cwd"], "projectId": t.get("projectId"), "preview": t.get("preview", "")}}}), flush=True)
+                t = threads.get(tid, {"id": tid, "cwd": str(root / "auto-trading-system"), "projectId": None, "name": "", "preview": "existing"})
+                print(json.dumps({"id": req["id"], "result": {"thread": {"id": tid, "cwd": t["cwd"], "projectId": t.get("projectId"), "name": t.get("name", ""), "preview": t.get("preview", "")}}}), flush=True)
             elif method == "thread/archive":
                 tid = params.get("threadId", "")
                 if tid in threads: threads[tid]["archived"] = True
@@ -1315,10 +1339,12 @@ import Testing
         // Warm model options so fastestPrimeEffort sees gpt-6.3-astra supports "low" even though wire uses "xhigh".
         _ = engine.listModelOptions(force: true)
 
-        // 1. Default rotateWireContext (primeThread: true) assigns projectId="proj-auto", primes with read-only low-effort turn BEFORE archiving t1,
+        // 1. Default rotateWireContext (primeThread: true) keeps the exact original title ("Advisor", NO " (#2)"),
+        //    assigns projectId="proj-auto", primes with read-only low-effort turn BEFORE archiving t1,
         //    auto-cancels any unexpected approval during silent priming (zero GUI leak), absorbs handoff cleanly, and makes t2 IMMEDIATELY visible!
         let rot1 = try #require(try engine.rotateWireContext(bindingId: wire.id, carrySummary: true, archiveOld: true, reason: "manual"))
-        #expect(rot1.wire.codex_thread_id == "t2" && rot1.primedThread == true && rot1.archivedOldThread == true && rot1.carriedHandoff == true)
+        #expect(rot1.wire.codex_thread_id == "t2" && rot1.wire.codex_title == "Advisor" && rot1.newThread.name == "Advisor")
+        #expect(rot1.primedThread == true && rot1.archivedOldThread == true && rot1.carriedHandoff == true)
         #expect(rot1.wire.pending_handoff == nil && rot1.wire.generationTurnCount == 0)
         #expect(engine.listPendingApprovals().isEmpty)
 
@@ -1348,8 +1374,10 @@ import Testing
         )
         _ = try engine.ask(prompt: "ping-legacy", cwd: projectDir.path, model: nil, effort: nil, threadId: nil, agyId: legacyWire.agy_conversation_id)
 
-        // 5. Previously rotated 0-turn wire (project_id=NULL, preview="") self-heals on restoreWireOwnership():
-        //    repairs projectId AND runs one-shot startup priming so it immediately reappears in Codex Desktop!
+        // 5. Previously rotated 0-turn wire (project_id=NULL, preview="", legacy title "Advisor (#3)") self-heals on restoreWireOwnership():
+        //    restores original title "Advisor" in BOTH Codex and bindings.json, repairs projectId, AND primes once!
+        //    Meanwhile an unrotated wire named "Issue (#42)" stays untouched, and a manually renamed rotated wire
+        //    preserves its custom Codex title instead of overwriting Codex.
         let staleWireBase = try store.upsertBinding(
             agyId: "a-stale", agyTitle: "StaleRot", codexId: "t-old-stale", codexTitle: "Advisor (#2)",
             cwd: projectDir.path, model: "gpt-6.3-astra", effort: "xhigh"
@@ -1361,11 +1389,80 @@ import Testing
             newTitle: "Advisor (#3)",
             handoffSummary: "Recovered handoff"
         )
+        let unrotatedWire = try store.upsertBinding(
+            agyId: "a-unrotated", agyTitle: "Bug42", codexId: "t-unrotated", codexTitle: "Issue (#42)",
+            cwd: projectDir.path, model: "gpt-6.3-astra", effort: "high"
+        )
+        let customRenameBase = try store.upsertBinding(
+            agyId: "a-custom", agyTitle: "Custom", codexId: "t-old-custom", codexTitle: "Old (#2)",
+            cwd: projectDir.path, model: "gpt-6.3-astra", effort: "high"
+        )
+        _ = try store.rotateCodexThread(
+            id: customRenameBase.id,
+            expectedOldThreadId: "t-old-custom",
+            newThreadId: "t-custom-rename",
+            newTitle: "Old (#3)",
+            handoffSummary: nil
+        )
+        // Pre-claim t-custom-rename via ask() BEFORE restoreWireOwnership() to prove fast-path preserves manual renames!
+        _ = try engine.ask(prompt: "pre-claim-custom", cwd: projectDir.path, model: nil, effort: nil, threadId: nil, agyId: "a-custom")
+
+        // Rotated wire whose clean title is "Advisor", manually renamed in Codex Desktop to "Ticket (#99)" (different base):
+        // MUST NOT strip or overwrite Codex!
+        let customNumBase = try store.upsertBinding(
+            agyId: "a-custom-num", agyTitle: "CustomNum", codexId: "t-old-cnum", codexTitle: "Advisor",
+            cwd: projectDir.path, model: "gpt-6.3-astra", effort: "high"
+        )
+        _ = try store.rotateCodexThread(
+            id: customNumBase.id,
+            expectedOldThreadId: "t-old-cnum",
+            newThreadId: "t-custom-num",
+            newTitle: "Advisor",
+            handoffSummary: nil
+        )
+
+        // Rotated wire whose bindings.json is ALREADY clean ("Scout"), while Codex still has "Scout (#4)":
+        // Attempt 1 fails thread/name/set -> bindings.json stays intact, observed name stays "Scout (#4)",
+        // and attempt 2 retry succeeds on the SAME process (via cached observedThreadNames)!
+        let codexOnlyBase = try store.upsertBinding(
+            agyId: "a-codex-only", agyTitle: "Scout", codexId: "t-old-scout", codexTitle: "Scout",
+            cwd: projectDir.path, model: "gpt-6.3-astra", effort: "high"
+        )
+        _ = try store.rotateCodexThread(
+            id: codexOnlyBase.id,
+            expectedOldThreadId: "t-old-scout",
+            newThreadId: "t-codex-only-suffix",
+            newTitle: "Scout",
+            handoffSummary: nil
+        )
+
+        // Attempt 1 with thread/name/set failing: startup prime repair completes, yet bindings.json MUST NOT drop
+        // the legacy title before Codex rename succeeds!
+        try Data().write(to: failNameSetFlag)
         engine.restoreWireOwnership()
         try waitUntil {
             store.loadDocument().bindings.first(where: { $0.id == staleWireBase.id })?.pending_handoff == nil
                 && engine.listCodexThreads(limit: 50, force: true).contains { $0.id == "t-stale-rot" && !$0.preview.isEmpty }
         }
+        let unhealedAfterFail = try #require(store.loadDocument().bindings.first(where: { $0.id == staleWireBase.id }))
+        #expect(unhealedAfterFail.codex_title == "Advisor (#3)")
+        try FileManager.default.removeItem(at: failNameSetFlag)
+
+        // Attempt 2 retry on the SAME process (hitting persistentThreads fast path via observedThreadNames):
+        // restores BOTH t-stale-rot ("Advisor (#3)" -> "Advisor") AND t-codex-only-suffix (Codex "Scout (#4)" -> "Scout")
+        // while preserving unrotated titles and manual renames!
+        engine.restoreWireOwnership()
+        let healedStale = try #require(store.loadDocument().bindings.first(where: { $0.id == staleWireBase.id }))
+        #expect(healedStale.codex_title == "Advisor")
+        let keptUnrotated = try #require(store.loadDocument().bindings.first(where: { $0.id == unrotatedWire.id }))
+        #expect(keptUnrotated.codex_title == "Issue (#42)")
+        let syncedCustom = try #require(store.loadDocument().bindings.first(where: { $0.id == customRenameBase.id }))
+        #expect(syncedCustom.codex_title == "Custom Renamed")
+        let keptCustomNum = try #require(store.loadDocument().bindings.first(where: { $0.id == customNumBase.id }))
+        #expect(keptCustomNum.codex_title == "Advisor")
+        let visibleAfterRetry = engine.listCodexThreads(limit: 50, force: true)
+        #expect(visibleAfterRetry.contains { $0.id == "t-codex-only-suffix" && $0.name == "Scout" })
+        #expect(visibleAfterRetry.contains { $0.id == "t-custom-num" && $0.name == "Ticket (#99)" })
 
         // Inspect exact RPC ordering and payloads!
         let rpcs = try Data(contentsOf: rpcLog).split(separator: 10).compactMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
@@ -1411,5 +1508,145 @@ import Testing
         #expect(stalePrimeTurns.count == 1)
         let stalePrimeText = (((stalePrimeTurns.first?["params"] as? [String: Any])?["input"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
         #expect(stalePrimeText.contains("Recovered handoff"))
+
+        // Verify exact thread/name/set calls: rot1 & rot2 keep "Advisor", stale rotated wire & codex-only suffix restored,
+        // unrotated "Issue (#42)", pre-claimed "Custom Renamed", and manual "Ticket (#99)" are NOT overwritten!
+        let nameSets = rpcs.filter { $0["method"] as? String == "thread/name/set" }.compactMap { $0["params"] as? [String: Any] }
+        #expect(nameSets.contains { $0["threadId"] as? String == "t2" && $0["name"] as? String == "Advisor" })
+        #expect(nameSets.contains { $0["threadId"] as? String == "t3" && $0["name"] as? String == "Advisor" })
+        #expect(nameSets.contains { $0["threadId"] as? String == "t-stale-rot" && $0["name"] as? String == "Advisor" })
+        #expect(nameSets.contains { $0["threadId"] as? String == "t-codex-only-suffix" && $0["name"] as? String == "Scout" })
+        #expect(!nameSets.contains { $0["threadId"] as? String == "t-unrotated" })
+        #expect(!nameSets.contains { $0["threadId"] as? String == "t-custom-rename" })
+        #expect(!nameSets.contains { $0["threadId"] as? String == "t-custom-num" })
+    }
+
+    @Test func startupPrimeRepairUncertainTimeoutWaitsForQuiescenceBeforeQueuedAsk() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let exe = dir.appendingPathComponent("codex-quiescent-stub")
+        let primeStarted = dir.appendingPathComponent("prime-started")
+        let holdActive = dir.appendingPathComponent("hold-active")
+        let rpcLog = dir.appendingPathComponent("quiescent-rpc.jsonl")
+        let stub = #"""
+        #!/usr/bin/python3
+        import json, pathlib, sys
+        root = pathlib.Path(__file__).parent
+        log = root / "quiescent-rpc.jsonl"
+        for line in sys.stdin:
+            req = json.loads(line)
+            if "id" not in req: continue
+            m = req["method"]
+            params = req.get("params") or {}
+            with log.open("a") as f:
+                f.write(json.dumps({"method": m, "params": params}) + "\n")
+            if m == "account/read":
+                print(json.dumps({"id": req["id"], "result": {"account": {"type": "chatgpt"}}}), flush=True)
+            elif m == "thread/resume":
+                tid = params.get("threadId", "t-q")
+                print(json.dumps({"id": req["id"], "result": {"thread": {"id": tid, "cwd": str(root), "name": "Q", "preview": ""}}}), flush=True)
+            elif m == "thread/read":
+                tid = params.get("threadId", "t-q")
+                st = "active" if (root / "hold-active").exists() else "idle"
+                print(json.dumps({"id": req["id"], "result": {"thread": {"id": tid, "status": {"type": st}}}}), flush=True)
+            elif m == "turn/start":
+                tid = params.get("threadId", "t-q")
+                text = ((params.get("input") or [{}])[0] or {}).get("text", "")
+                turn_id = f"turn-{req['id']}"
+                print(json.dumps({"id": req["id"], "result": {"turn": {"id": turn_id}}}), flush=True)
+                if "[Gravdex] Fresh context initialized" in text:
+                    (root / "prime-started").touch()
+                    # Intentionally withhold turn/completed so primeRotatedThread hits .failedUncertain!
+                    continue
+                # Queued Antigravity turn must NEVER start while hold-active is still true!
+                if (root / "hold-active").exists():
+                    print(json.dumps({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "failed", "error": {"message": "collision-while-active"}}}}), flush=True)
+                    continue
+                print(json.dumps({"method": "item/completed", "params": {"threadId": tid, "item": {"type": "agentMessage", "phase": "final_answer", "text": "clean-after-quiescent"}}}), flush=True)
+                print(json.dumps({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed"}}}), flush=True)
+            else:
+                print(json.dumps({"id": req["id"], "result": {}}), flush=True)
+        """#
+        try Data(stub.utf8).write(to: exe)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: exe.path)
+
+        let store = makeStore(in: dir)
+        let base = try store.upsertBinding(agyId: "a-q", agyTitle: "Q", codexId: "t-old", codexTitle: "Q", cwd: dir.path, model: "gpt-6.3-astra", effort: "high")
+        _ = try store.rotateCodexThread(id: base.id, expectedOldThreadId: "t-old", newThreadId: "t-q", newTitle: "Q", handoffSummary: nil)
+
+        let engine = makeEngine(in: dir, store: store, exe: exe)
+        engine.primeTimeoutSec = 0.25
+        engine.primeDrainSec = 0.2
+        defer {
+            try? FileManager.default.removeItem(at: holdActive)
+            engine.shutdown()
+        }
+
+        try Data().write(to: holdActive)
+        engine.restoreWireOwnership()
+        try waitUntil { FileManager.default.fileExists(atPath: primeStarted.path) }
+
+        // Dispatch a concurrent Antigravity ask() while startup prime repair is timing out and polling quiescence.
+        let askLock = NSLock()
+        var askReply: [String: Any]?
+        var askErr: Error?
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global().async {
+            defer { group.leave() }
+            do {
+                let res = try engine.ask(prompt: "user-turn-after-prime", cwd: dir.path, model: nil, effort: nil, threadId: nil, agyId: "a-q")
+                askLock.withLock { askReply = res }
+            } catch {
+                askLock.withLock { askErr = error }
+            }
+        }
+
+        // Wait until awaitThreadQuiescentAfterUncertainPrime has polled thread/read at least once while active,
+        // proving ask() is still blocked on wireLock and did NOT collide!
+        try waitUntil {
+            guard let data = try? Data(contentsOf: rpcLog) else { return false }
+            let text = String(decoding: data, as: UTF8.self)
+            return text.contains("\"thread/read\"")
+        }
+        #expect(askLock.withLock { askReply == nil && askErr == nil })
+
+        // Release active flag -> quiescence confirms idle -> queued ask() executes cleanly with zero collision!
+        try FileManager.default.removeItem(at: holdActive)
+        group.wait()
+        #expect(askErr == nil)
+        #expect(askReply?["text"] as? String == "clean-after-quiescent")
+    }
+
+    @MainActor @Test func mainWindowBehaviorStaysNormalAndNonFloating() {
+        _ = NSApplication.shared
+        let behavior = GravdexAppDelegate.mainWindowCollectionBehavior
+        #expect(behavior.contains(.managed))
+        #expect(behavior.contains(.participatesInCycle))
+        #expect(behavior.contains(.fullScreenPrimary))
+        #expect(!behavior.contains(.fullScreenAuxiliary))
+        #expect(!behavior.contains(.canJoinAllSpaces))
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 240),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: true
+        )
+        window.isReleasedWhenClosed = false
+        window.level = .floating
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        GravdexAppDelegate.configureMainWindowBehavior(window)
+        #expect(window.level == .normal)
+        #expect(window.collectionBehavior == behavior)
+
+        // Rapid back-to-back showMainWindow calls within the 50ms settle window must NOT bypass the remaining delay.
+        var readyAt: TimeInterval = 0
+        let first = GravdexAppDelegate.presentationDelay(wasRegular: false, now: 100.00, readyAt: &readyAt)
+        #expect(abs(first - 0.05) < 0.0001 && abs(readyAt - 100.05) < 0.0001)
+        let rapidSecond = GravdexAppDelegate.presentationDelay(wasRegular: true, now: 100.01, readyAt: &readyAt)
+        #expect(abs(rapidSecond - 0.04) < 0.0001)
+        let settledThird = GravdexAppDelegate.presentationDelay(wasRegular: true, now: 100.06, readyAt: &readyAt)
+        #expect(settledThird == 0)
     }
 }

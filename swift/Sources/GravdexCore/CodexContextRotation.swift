@@ -25,24 +25,37 @@ enum CodexContextPolicy {
         return handoffTagRegex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "[gravdex_handoff_tag]")
     }
 
-    /// Strips a trailing ` (#N)` generation suffix and appends the next generation number.
-    static func nextThreadTitle(current: String, generation: Int) -> String {
-        let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
-        let base: String
-        if let open = trimmed.range(of: " (#", options: .backwards),
-           trimmed.hasSuffix(")"),
-           open.upperBound < trimmed.index(before: trimmed.endIndex) {
-            let digits = trimmed[open.upperBound..<trimmed.index(before: trimmed.endIndex)]
-            if !digits.isEmpty && digits.allSatisfy(\.isNumber) {
-                base = String(trimmed[..<open.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            } else {
-                base = trimmed
-            }
-        } else {
-            base = trimmed
+    private static func isLegacyGenerationNumber(_ digits: Substring) -> Bool {
+        guard !digits.isEmpty,
+              digits.first != "0",
+              digits.unicodeScalars.allSatisfy({ $0.value >= 0x30 && $0.value <= 0x39 }),
+              let value = Int(digits),
+              value >= 2 else {
+            return false
         }
-        let cleanBase = base.isEmpty ? "Codex" : base
-        return generation <= 1 ? cleanBase : "\(cleanBase) (#\(generation))"
+        return true
+    }
+
+    /// Removes any legacy trailing ` (#N)` (ASCII integer >= 2) generation suffixes while preserving the base thread title.
+    static func stripGenerationSuffix(_ current: String) -> String {
+        var working = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        while let open = working.range(of: "(#", options: .backwards),
+              working.hasSuffix(")"),
+              open.upperBound < working.index(before: working.endIndex) {
+            let precededByBoundary = open.lowerBound == working.startIndex
+                || working[working.index(before: open.lowerBound)].isWhitespace
+            guard precededByBoundary else { break }
+            let digits = working[open.upperBound..<working.index(before: working.endIndex)]
+            guard isLegacyGenerationNumber(digits) else { break }
+            working = String(working[..<open.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return working
+    }
+
+    /// Preserves the original Codex thread title across context rotations without appending a ` (#N)` suffix.
+    static func nextThreadTitle(current: String, generation: Int) -> String {
+        let cleanBase = stripGenerationSuffix(current)
+        return cleanBase.isEmpty ? "Codex" : cleanBase
     }
 
     /// Synthesizes a compact, secret-redacted local handoff summary in O(1) time with zero extra LLM calls.

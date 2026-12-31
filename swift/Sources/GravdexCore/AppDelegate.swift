@@ -70,6 +70,30 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     private var lastQuotaColumns: [StatusBarQuotaColumn]?
     private var cachedQuotaImage: NSImage?
     private var bindRetryTimer: Timer?
+    private var presentationToken: UInt64 = 0
+    private var regularPolicyReadyAt: TimeInterval = 0
+    private var hideAfterFullScreenExit = false
+
+    static let mainWindowCollectionBehavior: NSWindow.CollectionBehavior = [.managed, .participatesInCycle, .fullScreenPrimary]
+
+    static func configureMainWindowBehavior(_ window: NSWindow) {
+        if window.level != .normal { window.level = .normal }
+        if !window.styleMask.contains(.fullScreen) {
+            window.collectionBehavior = mainWindowCollectionBehavior
+        }
+    }
+
+    static func presentationDelay(
+        wasRegular: Bool,
+        now: TimeInterval,
+        readyAt: inout TimeInterval,
+        settleSeconds: TimeInterval = 0.05
+    ) -> TimeInterval {
+        if !wasRegular {
+            readyAt = now + settleSeconds
+        }
+        return max(0, readyAt - now)
+    }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(reopenWindow(_:)), name: GravdexMeta.reopenNotificationName, object: nil)
@@ -153,6 +177,7 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             return .terminateCancel
         }
 
+        presentationToken &+= 1
         popover.animates = false
         popover.performClose(nil)
         popover.animates = true
@@ -200,6 +225,10 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             cleanupBeforeExit()
             return .terminateNow
         }
+        if mainWindow?.isVisible != true && NSApp.activationPolicy() == .regular {
+            regularPolicyReadyAt = 0
+            NSApp.setActivationPolicy(.accessory)
+        }
         return .terminateCancel
     }
 
@@ -210,6 +239,9 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     private func cleanupBeforeExit() {
         guard !didCleanup else { return }
         didCleanup = true
+        presentationToken &+= 1
+        hideAfterFullScreenExit = false
+        regularPolicyReadyAt = 0
         removePopoverMonitors()
         DistributedNotificationCenter.default().removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
@@ -284,7 +316,6 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             self?.updateStatusBar()
         }
         vm.onOpenMainWindow = { [weak self] tab in
-            self?.popover.performClose(nil)
             self?.showMainWindow(tab: tab)
         }
         vm.onQuitRequested = {
@@ -363,71 +394,107 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     }
 
     func showMainWindow(tab: MainTab?) {
+        guard !didCleanup && !quitAlertVisible else { return }
         if let t = tab {
             vm.selectTab(t)
         }
-        if mainWindow == nil {
-            let hosting = NSHostingController(rootView: GravdexRootView(vm: vm))
-            let win = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 1220, height: 820),
-                styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-                backing: .buffered,
-                defer: false
-            )
-            // CRITICAL: prevent AppKit from over-releasing NSWindow on close under ARC
-            win.isReleasedWhenClosed = false
-            win.title = "Gravdex"
-            win.titleVisibility = .hidden
-            win.titlebarAppearsTransparent = true
-            win.isMovableByWindowBackground = false
-            win.minSize = NSSize(width: 940, height: 640)
-            win.contentViewController = hosting
-            win.delegate = self
-            if !win.setFrameUsingName("GravdexMainWindowV4") { win.center() }
-            let bounds = win.frame
-            let screen = NSScreen.screens.max { a, b in
-                let x = a.visibleFrame.intersection(bounds), y = b.visibleFrame.intersection(bounds)
-                return x.width * x.height < y.width * y.height
-            }
-            if let visible = screen?.visibleFrame {
-                let w = min(bounds.width, visible.width), h = min(bounds.height, visible.height)
-                let x = max(visible.minX, min(bounds.minX, visible.maxX - w))
-                let y = max(visible.minY, min(bounds.minY, visible.maxY - h))
-                win.setFrame(NSRect(x: x, y: y, width: w, height: h), display: false)
-            }
-            win.setFrameAutosaveName("GravdexMainWindowV4")
-            mainWindow = win
+        hideAfterFullScreenExit = false
+        if popover.isShown {
+            popover.animates = false
+            popover.performClose(nil)
+            popover.animates = true
         }
-        NSApp.setActivationPolicy(.regular)
-        if let win = mainWindow {
+        presentationToken &+= 1
+        let token = presentationToken
+        let now = ProcessInfo.processInfo.systemUptime
+        let wasRegular = NSApp.activationPolicy() == .regular
+        if !wasRegular {
+            // Switch to `.regular` BEFORE instantiating or ordering `mainWindow` so WindowServer
+            // never tags the console with accessory-app overlay semantics atop full-screen Spaces.
+            NSApp.setActivationPolicy(.regular)
+        }
+        let delay = Self.presentationDelay(wasRegular: wasRegular, now: now, readyAt: &regularPolicyReadyAt)
+        let present: @MainActor @Sendable () -> Void = { [weak self] in
+            guard let self, !self.didCleanup, !self.quitAlertVisible, self.presentationToken == token else { return }
+            if self.mainWindow == nil {
+                let hosting = NSHostingController(rootView: GravdexRootView(vm: self.vm))
+                let win = NSWindow(
+                    contentRect: NSRect(x: 0, y: 0, width: 1220, height: 820),
+                    styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                    backing: .buffered,
+                    defer: false
+                )
+                // CRITICAL: prevent AppKit from over-releasing NSWindow on close under ARC
+                win.isReleasedWhenClosed = false
+                win.title = "Gravdex"
+                win.titleVisibility = .hidden
+                win.titlebarAppearsTransparent = true
+                win.isMovableByWindowBackground = false
+                Self.configureMainWindowBehavior(win)
+                win.minSize = NSSize(width: 940, height: 640)
+                win.contentViewController = hosting
+                win.delegate = self
+                if !win.setFrameUsingName("GravdexMainWindowV4") { win.center() }
+                let bounds = win.frame
+                let screen = NSScreen.screens.max { a, b in
+                    let x = a.visibleFrame.intersection(bounds), y = b.visibleFrame.intersection(bounds)
+                    return x.width * x.height < y.width * y.height
+                }
+                if let visible = screen?.visibleFrame {
+                    let w = min(bounds.width, visible.width), h = min(bounds.height, visible.height)
+                    let x = max(visible.minX, min(bounds.minX, visible.maxX - w))
+                    let y = max(visible.minY, min(bounds.minY, visible.maxY - h))
+                    win.setFrame(NSRect(x: x, y: y, width: w, height: h), display: false)
+                }
+                win.setFrameAutosaveName("GravdexMainWindowV4")
+                self.mainWindow = win
+            }
+            guard let win = self.mainWindow else { return }
+            Self.configureMainWindowBehavior(win)
             if win.isMiniaturized { win.deminiaturize(nil) }
             win.makeKeyAndOrderFront(nil)
-            syncVisibility(win)
-            DispatchQueue.main.async { [weak self, weak win] in
-                guard let win, win.isVisible, !win.isMiniaturized else { return }
-                win.makeKeyAndOrderFront(nil)
-                NSApp.activate(ignoringOtherApps: true)
-                self?.syncVisibility(win)
-            }
+            NSApp.activate(ignoringOtherApps: true)
+            self.syncVisibility(win)
         }
-        NSApp.activate(ignoringOtherApps: true)
+        if delay <= 0 {
+            present()
+        } else {
+            // Allow WindowServer a brief settle tick after `.accessory -> .regular` before ordering
+            // the window so it joins the normal desktop Space and yields behind other apps cleanly.
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: present)
+        }
+    }
+
+    private func hideMainWindowToMenuBar(_ window: NSWindow) {
+        hideAfterFullScreenExit = false
+        window.orderOut(nil)
+        syncVisibility(window)
+        regularPolicyReadyAt = 0
+        NSApp.setActivationPolicy(.accessory)
     }
 
     public func windowShouldClose(_ sender: NSWindow) -> Bool {
         // Hide back to menu bar without tearing down NSWindow/SwiftUI hierarchy (zero crash, instant reopen)
-        sender.orderOut(nil)
-        syncVisibility(sender)
-        NSApp.setActivationPolicy(.accessory)
+        presentationToken &+= 1
+        if sender.styleMask.contains(.fullScreen) {
+            hideAfterFullScreenExit = true
+            sender.toggleFullScreen(nil)
+            return false
+        }
+        hideMainWindowToMenuBar(sender)
         return false
     }
 
     public func windowWillClose(_ notification: Notification) {
         if let closing = notification.object as? NSWindow, closing === mainWindow {
+            presentationToken &+= 1
+            hideAfterFullScreenExit = false
+            regularPolicyReadyAt = 0
             if vm.isMainWindowVisible { vm.isMainWindowVisible = false }
             mainWindow?.delegate = nil
             mainWindow = nil
+            NSApp.setActivationPolicy(.accessory)
         }
-        NSApp.setActivationPolicy(.accessory)
     }
 
     private func syncVisibility(_ window: NSWindow?) {
@@ -438,7 +505,12 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
     public func windowDidDeminiaturize(_ notification: Notification) { syncVisibility(mainWindow) }
     public func windowDidChangeOcclusionState(_ notification: Notification) { syncVisibility(mainWindow) }
     public func windowDidEnterFullScreen(_ notification: Notification) { if !vm.fullScreen { vm.fullScreen = true } }
-    public func windowDidExitFullScreen(_ notification: Notification) { if vm.fullScreen { vm.fullScreen = false } }
+    public func windowDidExitFullScreen(_ notification: Notification) {
+        if vm.fullScreen { vm.fullScreen = false }
+        if hideAfterFullScreenExit, let win = mainWindow {
+            hideMainWindowToMenuBar(win)
+        }
+    }
 
     public nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
@@ -514,7 +586,10 @@ public final class GravdexAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             popover.performClose(sender)
         } else {
             guard ProcessInfo.processInfo.systemUptime - lastClose >= 0.15 else { return }
-            NSApp.activate(ignoringOtherApps: true)
+            let mainVisible = mainWindow.map { $0.isVisible && !$0.isMiniaturized } ?? false
+            if !mainVisible {
+                NSApp.activate(ignoringOtherApps: true)
+            }
             popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
         }

@@ -2271,6 +2271,23 @@ final class BindingStore {
     }
 
     @discardableResult
+    func updateCodexTitle(id: String, expectedThreadId: String, title: String) throws -> SessionBinding? {
+        let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
+        return try lock.withLock {
+            try editDocument { doc in
+                guard let i = doc.bindings.firstIndex(where: { $0.id == id }) else { return nil }
+                guard doc.bindings[i].codex_thread_id == expectedThreadId else { return doc.bindings[i] }
+                if doc.bindings[i].codex_title != clean {
+                    doc.bindings[i].codex_title = clean
+                    doc.bindings[i].updated_at = GravdexFmt.nowISO()
+                }
+                return doc.bindings[i]
+            }
+        }
+    }
+
+    @discardableResult
     func recordThreadMetrics(
         id: String,
         threadId: String,
